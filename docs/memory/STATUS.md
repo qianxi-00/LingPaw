@@ -3,10 +3,20 @@
 > **维护铁律**：每次会话开工第一顺位先读本文件；每完成一个里程碑、新增权威文件或敲定关键决策，必须先更新本文件再结束交接。
 
 - **最后更新**：2026-12-17
-- **当前阶段**：`Phase 1 · M1 完成（进入 M2–M3 感知管线、S19 规则快照与 TurnDirective 离线回放引擎）`
-- **当前活跃分支**：`feat/m2-m3-match-engine`（M0-A / M0-B / M0-C / M1 均已合入 `dev`；远程：`https://github.com/qianxi-00/LingPaw`）
+- **当前阶段**：`Phase 1 · M2–M3 完成（进入 M4A 首局闭环预检与联调）`
+- **当前活跃分支**：`feat/m4a-live-match`（M0-A / M0-B / M0-C / M1 / M2–M3 均已合入 `dev`；远程：`https://github.com/qianxi-00/LingPaw`）
 - **目标对局版本与模式**：国服《金铲铲之战》（`com.tencent.jkchess`）**「棱彩音乐盛典」（2026-12-03 开启 / S19 Prismatic Tour）— 匹配 · 标准匹配**
 - **阶段目标（MVP 北极星）**：Windows 10/11 + MuMu 模拟器 12 下，在单局显式人工授权前提下，LingPaw 安全受控、低成本独立打完《金铲铲之战》完整对局并挂载基础陪伴/急停舞台。
+
+---
+
+## 已完成（Phase 1 · M2–M3 感知管线、S19 规则快照与 `TurnDirective` 对局闭环引擎）
+
+全离线质量门禁 100% 通过（Python `pytest` **137 passed 连续 2 次全绿**、`ruff` 0 告警、`mypy --strict` 32 文件 0 错；Electron `pnpm test` **10 passed**）：
+
+- [x] **版本化 16:9 布局与 S19「棱彩音乐盛典」规则快照**（`profiles/jcc_16_9.json`、`profiles/jcc_s19_prism_music_rules_snapshot.json`、`lingpaw/perception/models.py`）：全量元数据头（`jcc/cn/S19_prism_music/2026-12/standard_match`）、归一化按钮/商店/备战席/4×7 六角棋盘/10 装备槽/3 选框与安全夹紧框、4 套 S19 核心阵容与 8 散件/10 基础成装配方、及确定性 `build_state_snapshot()` 目标签名桥接。
+- [x] **路径 A 变化门控、安全锚点与混合多模态观测器**（`lingpaw/perception/change_gate.py`、`observer.py`）：`ChangeGate`（`320×180` 灰度 MAE + `150 ms` 防抖）、`SafeAnchorResolver`（兼容 `1920×1080` 与 `1920×1092`，动态锚点严格夹紧在白名单框内）、`HybridGameObserver`（`reasoning_effort: "none"` + JPEG `image_url` + `HARD_STOPPED` 敏感词硬覆盖 + `< 0.55` 低置信度 `PAUSED_UNKNOWN` 覆盖 + 消耗品/窃贼手套分类覆盖 + 密钥脱敏）。
+- [x] **`TurnDirective` 规划器、本地规则引擎、四态核验与全流程编排**（`lingpaw/agent/{planner,rule_engine,verifier,match_loop}.py`）：`4.0s` 硬超时 + `pet_comment[:120]` 截断与确定性兜底；严格状态白名单、`t_rem <= 10s/4s` 动态剪枝、超人口安全撤回禁盲卖核心卡、消耗品/窃贼手套过滤、版本化 3 张自动合星；`FourStateVerifier` 与 `UncertainTracker` 严禁 `Uncertain` 下盲目重发扣费动作；`MatchOrchestrator` 100% 经 `BrainRuntime -> SingleConsumerActionExecutor -> IdempotentTouchGuard` 派发并落盘 `SixClocksLogger` JSONL，端到端离线回放覆盖 `AUTHORIZED -> END_SCREEN -> IDLE` 自动吊销授权与零续排。
 
 ---
 
@@ -69,7 +79,7 @@ Python + Electron 跨进程实连与双端门禁 100% 通过（Python `pytest` *
 
 ## 下一步执行计划（按 [`docs/plans/phase1-mvp-plan.md`](../plans/phase1-mvp-plan.md) §6 推进）
 
-已完成 M0-A / M0-B / M0-C / M1 并合入 `dev`，进入 **M2–M3**：
+已完成 M0-A / M0-B / M0-C / M1 / M2–M3 并合入 `dev`，进入 **M4A**：
 
-1. **M2–M3 · 路径 A 感知、S19 规则快照与 `TurnDirective` 对局闭环引擎（下一步）**：交付归一化 16:9 槽位配置与「棱彩音乐盛典」版本化规则快照（`profiles/`）、`ChangeGate` + `SafeAnchorResolver` + `HybridGameObserver`（`reasoning_effort: "none"` + 敏感界面硬停机/低置信度暂停）、`TurnDirectivePlanner`、`LocalRuleEngine`（白名单 + `t_rem` 动态剪枝 + 超人口安全撤回 + 消耗品/窃贼手套过滤）、`FourStateVerifier`（`Uncertain` 禁盲重发）与 `MatchOrchestrator` 离线全流程回放。
-2. **M4 · 基础完整对局（双阶验收）**：锁定 `1920×1080` 后执行实机首局闭环（M4A）与连续 5 局独立授权初步稳定性验收（M4B）。
+1. **M4A · 首局闭环只读预检与实机联调（下一步）**：加固 `match_loop.py` 实机运行遥测与 CLI 单局心跳保活（保持 `--with-ws` 严格 `2.5s` 看门狗与 `NativeInputGuard` 100% 布防），先执行零触控 `--preflight` 实机大厅观测校准，随后在人工显式单局授权下完成首局完整闭环。
+2. **M4B · 连续 5 局独立授权初步稳定性验收**：每局独立人工授权触发，逐局披露 `Six Clocks` 耗时分布、网关真实账单与安全门禁指标。
