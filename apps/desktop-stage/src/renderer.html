@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self';"
+  />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LingPaw Control Bar</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+    }
+
+    body {
+      font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+      background: #121722;
+      color: #edf2f7;
+      overflow: hidden;
+      width: 560px;
+    }
+
+    .bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      height: 84px;
+      padding: 10px 14px;
+      border: 1px solid #283347;
+      border-radius: 10px;
+      background: linear-gradient(180deg, #1a2233 0%, #121722 100%);
+      -webkit-app-region: drag;
+    }
+
+    .status-block {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .status-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: nowrap;
+    }
+
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #64748b;
+      flex-shrink: 0;
+      box-shadow: 0 0 0 2px rgba(100, 116, 139, 0.25);
+    }
+
+    .dot.connected {
+      background: #22c55e;
+      box-shadow: 0 0 8px rgba(34, 197, 94, 0.7);
+    }
+
+    .dot.stopped {
+      background: #ef4444;
+      box-shadow: 0 0 8px rgba(239, 68, 68, 0.8);
+    }
+
+    .title {
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.4px;
+      color: #f8fafc;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+      border: 1px solid transparent;
+    }
+
+    .badge-phase {
+      background: #1e293b;
+      color: #93c5fd;
+      border-color: #334155;
+    }
+
+    .badge-grant-off {
+      background: #1f2430;
+      color: #94a3b8;
+      border-color: #334155;
+    }
+
+    .badge-grant-on {
+      background: rgba(34, 197, 94, 0.16);
+      color: #86efac;
+      border-color: rgba(34, 197, 94, 0.45);
+    }
+
+    .meta-line {
+      font-size: 11px;
+      color: #94a3b8;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+      -webkit-app-region: no-drag;
+    }
+
+    button {
+      border: none;
+      border-radius: 8px;
+      font-family: inherit;
+      font-weight: 700;
+      cursor: pointer;
+      transition: transform 0.08s ease, opacity 0.15s ease;
+    }
+
+    button:active:not(:disabled) {
+      transform: scale(0.97);
+    }
+
+    button:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
+
+    .btn-grant {
+      padding: 10px 12px;
+      font-size: 12px;
+      background: #2563eb;
+      color: #ffffff;
+    }
+
+    .btn-grant:hover:not(:disabled) {
+      background: #1d4ed8;
+    }
+
+    .btn-stop {
+      padding: 10px 14px;
+      font-size: 13px;
+      background: #dc2626;
+      color: #ffffff;
+      box-shadow: 0 0 12px rgba(220, 38, 38, 0.45);
+    }
+
+    .btn-stop:hover:not(:disabled) {
+      background: #b91c1c;
+    }
+
+    .alert-banner {
+      display: none;
+      padding: 10px 14px;
+      min-height: 92px;
+      border-left: 4px solid #f59e0b;
+      background: #271f12;
+      color: #fef3c7;
+      gap: 10px;
+      align-items: center;
+      justify-content: space-between;
+      -webkit-app-region: no-drag;
+    }
+
+    .alert-banner.visible {
+      display: flex;
+    }
+
+    .alert-banner.hard-stopped {
+      border-left-color: #ef4444;
+      background: #2b1216;
+      color: #fee2e2;
+    }
+
+    .alert-copy {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .alert-title {
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .alert-desc {
+      font-size: 11px;
+      line-height: 1.35;
+      opacity: 0.92;
+      word-break: break-word;
+    }
+
+    .btn-resume {
+      padding: 8px 12px;
+      font-size: 12px;
+      background: #f59e0b;
+      color: #111827;
+      flex-shrink: 0;
+    }
+
+    .btn-resume:hover {
+      background: #d97706;
+    }
+
+    .manual-reset-tag {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 6px 10px;
+      border-radius: 6px;
+      background: rgba(239, 68, 68, 0.22);
+      color: #fecaca;
+      border: 1px solid rgba(239, 68, 68, 0.55);
+      flex-shrink: 0;
+    }
+  </style>
+</head>
+<body>
+  <div class="bar" id="control-bar">
+    <div class="status-block">
+      <div class="status-row">
+        <span class="dot" id="conn-dot" title="连接状态"></span>
+        <span class="title">LingPaw</span>
+        <span class="badge badge-phase" id="phase-badge">Disconnected</span>
+        <span class="badge badge-grant-off" id="grant-badge">未授权</span>
+      </div>
+      <div class="meta-line" id="meta-line">等待连接 Brain (ws://127.0.0.1:8765/v1/session) · Esc 随时急停</div>
+    </div>
+    <div class="actions">
+      <button class="btn-grant" id="btn-grant" type="button" disabled>授权一局</button>
+      <button class="btn-stop" id="btn-stop" type="button">急停 STOP</button>
+    </div>
+  </div>
+
+  <div class="alert-banner" id="alert-banner" role="alert">
+    <div class="alert-copy">
+      <div class="alert-title" id="alert-title">安全提示</div>
+      <div class="alert-desc" id="alert-desc"></div>
+    </div>
+    <button class="btn-resume" id="btn-resume" type="button">恢复继续</button>
+    <span class="manual-reset-tag" id="manual-reset-tag" hidden>需人工复核重置</span>
+  </div>
+
+  <script src="./renderer.js"></script>
+</body>
+</html>

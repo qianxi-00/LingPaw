@@ -42,9 +42,15 @@ class LingPawSettings(BaseSettings):
     vision_fallback_model: str = ""
     paddle_ocr_api_token: SecretStr | None = None
 
-    # Logging / Capture
+    # Logging / Capture / Runs
     lingpaw_log_level: str = "INFO"
     lingpaw_captures_dir: Path = Field(default=Path("captures/m0a"))
+    lingpaw_runs_dir: Path = Field(default=Path("runs"))
+
+    # Brain Loopback WebSocket Server (M1)
+    brain_host: str = "127.0.0.1"
+    brain_port: int = Field(default=8765, ge=1, le=65535)
+    lingpaw_owner_token: SecretStr | None = None
 
     @field_validator(
         "mumu_ipc_dll_path",
@@ -52,6 +58,7 @@ class LingPawSettings(BaseSettings):
         "llm_api_key",
         "vision_fallback_api_key",
         "paddle_ocr_api_token",
+        "lingpaw_owner_token",
         mode="before",
     )
     @classmethod
@@ -71,6 +78,7 @@ class LingPawSettings(BaseSettings):
             self.llm_api_key,
             self.vision_fallback_api_key,
             self.paddle_ocr_api_token,
+            self.lingpaw_owner_token,
         )
         raw = {
             secret.get_secret_value()
@@ -84,6 +92,12 @@ class LingPawSettings(BaseSettings):
         if self.lingpaw_captures_dir.is_absolute():
             return self.lingpaw_captures_dir
         return (REPO_ROOT / self.lingpaw_captures_dir).resolve()
+
+    def resolved_runs_dir(self) -> Path:
+        """Resolve runs directory relative to repository root when not absolute."""
+        if self.lingpaw_runs_dir.is_absolute():
+            return self.lingpaw_runs_dir
+        return (REPO_ROOT / self.lingpaw_runs_dir).resolve()
 
 
 @lru_cache(maxsize=1)

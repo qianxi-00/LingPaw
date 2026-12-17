@@ -1,0 +1,17 @@
+{
+  "name": "@lingpaw/desktop-stage",
+  "version": "0.1.0",
+  "private": true,
+  "description": "LingPaw M1 minimal Electron desktop control stage",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "electron": "^35.1.5"
+  }
+}
