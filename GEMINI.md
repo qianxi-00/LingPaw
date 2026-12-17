@@ -1,3 +1,3 @@
 # Gemini / Antigravity Entrypoint
 
-Read [`AGENTS.md`](AGENTS.md) for all repository rules, context pointers, and guardrails, then read [`docs/STATUS.md`](docs/STATUS.md) for current project state.
+Read [`AGENTS.md`](AGENTS.md) for all repository rules, directory responsibilities, and safety guardrails, then read [`docs/memory/STATUS.md`](docs/memory/STATUS.md) for current project state.

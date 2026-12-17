@@ -20,7 +20,17 @@
   - **L0 静默萌宠态**：零截屏、零录音，纯粹桌面陪伴。
   - **L1 观战嘴替态**：看懂局势，情绪播报与吐槽，绝不碰键鼠。
   - **L2 战术指路态**：屏幕透明覆盖层实时画圈、连线与标注，把操作权留给人类。
-  - **L3 授权托管态**：人机共玩/回合制代操，支持模拟器后台触控，物理鼠标移动 >6px 或按 `Esc` 毫秒级还权。
+  - **L3 授权托管态**：单局显式授权下的人机共玩/回合制代操，支持模拟器后台触控，物理鼠标移动 >6px、按键或单次 `Esc` 立即还权。
+
+## 文档导航（Agent-First Docs）
+
+完整的架构决策、详细实施方案（`v2.1`）与实时状态已按职责规范化归档于 [`docs/`](docs/README.md)：
+
+- **实时状态看板**：[`docs/memory/STATUS.md`](docs/memory/STATUS.md)
+- **Phase 1 MVP 权威实施方案（v2.1）**：[`docs/plans/phase1-mvp-plan.md`](docs/plans/phase1-mvp-plan.md)
+- **架构决策记录（ADR-001 ~ ADR-008）**：[`docs/adr/DECISIONS.md`](docs/adr/DECISIONS.md)
+- **产品愿景与 PRD**：[`docs/specs/VISION_AND_PRD.md`](docs/specs/VISION_AND_PRD.md)
+- **上游源码与生态核验**：[`docs/research/ecosystem-research.md`](docs/research/ecosystem-research.md)
 
 ## 当前阶段（Phase 0 · 前置调研与架构规划）
 
@@ -42,7 +52,8 @@ LingPaw 定位为**开源具身桌面伙伴、无障碍辅助与回合制/单机
 
 ## 致谢与生态参考
 
-- [`saadkamal/opensky`](https://github.com/saadkamal/opensky)（MIT）—— 跨平台桌面控制与多模型驱动底座灵感来源
+- [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall)（MIT）—— Python Brain、强 Schema 本地协议、`ChangeGate` 与 `Six Clocks` 动作级延迟追踪设计参考
+- [`saadkamal/opensky`](https://github.com/saadkamal/opensky)（MIT）—— Electron Windows 桌面透明覆盖层、安全接管与多模型驱动底座灵感来源
 - [`moeru-ai/airi`](https://github.com/moeru-ai/airi)（MIT）—— 开源桌宠桌面端架构参考
 - [`Genymobile/scrcpy`](https://github.com/Genymobile/scrcpy)（Apache-2.0） / [`MaaXYZ/MaaFramework`](https://github.com/MaaXYZ/MaaFramework)（LGPL-3.0）—— 安卓模拟器低延迟画面捕获与触控生态参考
 
