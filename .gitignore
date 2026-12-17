@@ -35,6 +35,7 @@ logs/
 tmp/
 .cache/
 captures/
+runs/
 screenshots/
 recordings/
 models/

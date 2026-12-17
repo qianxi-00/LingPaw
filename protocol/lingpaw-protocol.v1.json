@@ -1,0 +1,385 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lingpaw.local/protocol/lingpaw-protocol.v1.json",
+  "title": "LingPaw Brain-Stage WebSocket Protocol v1.0",
+  "description": "Strict loopback WebSocket contract (ws://127.0.0.1:8765/v1/session) between Python Brain and Electron Stage. HMAC-SHA256 formulas (UTF-8 message, UTF-8 LINGPAW_OWNER_TOKEN key, lowercase 64-char hex digest): hello => HMAC_SHA256(key, 'hello:' + client_nonce + ':' + str(hello.ts_ms)); hello_ack => HMAC_SHA256(key, 'hello_ack:' + client_nonce + ':' + server_nonce + ':' + str(hello_ack.ts_ms)).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "type", "seq", "ts_ms", "payload"],
+  "properties": {
+    "version": {
+      "const": "1.0"
+    },
+    "type": {
+      "type": "string",
+      "enum": [
+        "hello",
+        "hello_ack",
+        "heartbeat",
+        "heartbeat_ack",
+        "grant_single_match",
+        "emergency_stop",
+        "resume_from_pause",
+        "state_update",
+        "safety_alert",
+        "action_event",
+        "error"
+      ]
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "ts_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "payload": {
+      "type": "object"
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "type": { "const": "hello" },
+        "payload": { "$ref": "#/$defs/HelloPayload" }
+      }
+    },
+    {
+      "properties": {
+        "type": { "const": "hello_ack" },
+        "payload": { "$ref": "#/$defs/HelloAckPayload" }
+      }
+    },
+    {
+      "properties": {
+        "type": { "const": "heartbeat" },
+        "payload": { "$ref": "#/$defs/HeartbeatPayload" }
+      }
+    },
+    {
+      "properties": {
+        "type": { "const": "heartbeat_ack" },
+        "payload": { "$ref": "#/$defs/HeartbeatAckPayload" }
+      }
+    },
+    {
+      "properties": {
+        "type": { "const": "grant_single_match" },
+        "payload": { "$ref": "#/$defs/GrantSingleMatchPayload" }
+      }
+    },
+    {
+      "properties": {
+        "type": { "const": "emergency_stop" },
+        "payload": { "$ref": "#/$defs/EmergencyStopPayload" }
+      }
+    },
+    {
+      "properties": {
+        "type": { "const": "resume_from_pause" },
+        "payload": { "$ref": "#/$defs/ResumeFromPausePayload" }
+      }
+    },
+    {
+      "properties": {
+        "type": { "const": "state_update" },
+        "payload": { "$ref": "#/$defs/StateUpdatePayload" }
+      }
+    },
+    {
+      "properties": {
+        "type": { "const": "safety_alert" },
+        "payload": { "$ref": "#/$defs/SafetyAlertPayload" }
+      }
+    },
+    {
+      "properties": {
+        "type": { "const": "action_event" },
+        "payload": { "$ref": "#/$defs/ActionEventPayload" }
+      }
+    },
+    {
+      "properties": {
+        "type": { "const": "error" },
+        "payload": { "$ref": "#/$defs/ErrorPayload" }
+      }
+    }
+  ],
+  "$defs": {
+    "HelloPayload": {
+      "type": "object",
+      "description": "Stage -> Brain handshake. hmac_sha256 = hex(HMAC-SHA256(LINGPAW_OWNER_TOKEN, f'hello:{client_nonce}:{ts_ms}')).",
+      "additionalProperties": false,
+      "required": ["client_nonce", "client_version", "hmac_sha256"],
+      "properties": {
+        "client_nonce": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128
+        },
+        "client_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "hmac_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "HelloAckPayload": {
+      "type": "object",
+      "description": "Brain -> Stage mutual handshake reply. hmac_sha256 = hex(HMAC-SHA256(LINGPAW_OWNER_TOKEN, f'hello_ack:{client_nonce}:{server_nonce}:{ts_ms}')).",
+      "additionalProperties": false,
+      "required": [
+        "server_nonce",
+        "hmac_sha256",
+        "session_counter",
+        "heartbeat_interval_ms",
+        "heartbeat_timeout_ms"
+      ],
+      "properties": {
+        "server_nonce": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128
+        },
+        "hmac_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "session_counter": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "heartbeat_interval_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 10000,
+          "default": 1000
+        },
+        "heartbeat_timeout_ms": {
+          "type": "integer",
+          "minimum": 200,
+          "maximum": 30000,
+          "default": 2500
+        }
+      }
+    },
+    "HeartbeatPayload": {
+      "type": "object",
+      "description": "Stage -> Brain periodic heartbeat (default every 1000ms).",
+      "additionalProperties": false,
+      "required": ["client_ts_ms"],
+      "properties": {
+        "client_ts_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "HeartbeatAckPayload": {
+      "type": "object",
+      "description": "Brain -> Stage heartbeat acknowledgement.",
+      "additionalProperties": false,
+      "required": ["session_counter", "phase", "grant_active"],
+      "properties": {
+        "session_counter": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "phase": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "grant_active": {
+          "type": "boolean"
+        }
+      }
+    },
+    "GrantSingleMatchPayload": {
+      "type": "object",
+      "description": "Stage -> Brain explicit human authorization for exactly one match.",
+      "additionalProperties": false,
+      "required": ["match_label"],
+      "properties": {
+        "match_label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        }
+      }
+    },
+    "EmergencyStopPayload": {
+      "type": "object",
+      "description": "Stage -> Brain immediate stop request.",
+      "additionalProperties": false,
+      "required": ["reason"],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        }
+      }
+    },
+    "ResumeFromPausePayload": {
+      "type": "object",
+      "description": "Stage -> Brain operator confirmation to resume from PausedUnknown.",
+      "additionalProperties": false,
+      "required": ["note"],
+      "properties": {
+        "note": {
+          "type": "string",
+          "maxLength": 200
+        }
+      }
+    },
+    "StateUpdatePayload": {
+      "type": "object",
+      "description": "Brain -> Stage authoritative state snapshot push.",
+      "additionalProperties": false,
+      "required": [
+        "phase",
+        "session_counter",
+        "grant_active",
+        "grant_id",
+        "is_stopped",
+        "last_stop_reason",
+        "frame_id",
+        "state_revision"
+      ],
+      "properties": {
+        "phase": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "session_counter": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "grant_active": {
+          "type": "boolean"
+        },
+        "grant_id": {
+          "type": ["string", "null"],
+          "maxLength": 128
+        },
+        "is_stopped": {
+          "type": "boolean"
+        },
+        "last_stop_reason": {
+          "type": ["string", "null"],
+          "maxLength": 200
+        },
+        "frame_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "state_revision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "SafetyAlertPayload": {
+      "type": "object",
+      "description": "Brain -> Stage alert for PausedUnknown or HardStopped requiring human attention.",
+      "additionalProperties": false,
+      "required": [
+        "severity",
+        "phase",
+        "reason",
+        "description",
+        "requires_manual_reset"
+      ],
+      "properties": {
+        "severity": {
+          "type": "string",
+          "enum": ["paused_unknown", "hard_stopped"]
+        },
+        "phase": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "requires_manual_reset": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ActionEventPayload": {
+      "type": "object",
+      "description": "Brain -> Stage per-action execution and four-state verification update.",
+      "additionalProperties": false,
+      "required": [
+        "match_id",
+        "action_id",
+        "action_name",
+        "verify_status",
+        "cancel_reason",
+        "session_counter"
+      ],
+      "properties": {
+        "match_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "action_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "action_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "verify_status": {
+          "type": "string",
+          "enum": ["verified", "rejected", "uncertain", "cancelled"]
+        },
+        "cancel_reason": {
+          "type": ["string", "null"],
+          "maxLength": 120
+        },
+        "session_counter": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "ErrorPayload": {
+      "type": "object",
+      "description": "Brain -> Stage protocol or authentication error.",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        }
+      }
+    }
+  }
+}

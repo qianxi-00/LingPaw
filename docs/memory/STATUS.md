@@ -3,10 +3,20 @@
 > **维护铁律**：每次会话开工第一顺位先读本文件；每完成一个里程碑、新增权威文件或敲定关键决策，必须先更新本文件再结束交接。
 
 - **最后更新**：2026-12-17
-- **当前阶段**：`Phase 1 · M0-C 完成（进入 M1 协议契约、Brain WS 服务与 Electron 最小托管条）`
-- **当前活跃分支**：`feat/m1-protocol-and-stage`（M0-A / M0-B / M0-C 均已合入 `dev`；远程：`https://github.com/qianxi-00/LingPaw`）
+- **当前阶段**：`Phase 1 · M1 完成（进入 M2–M3 感知管线、S19 规则快照与 TurnDirective 离线回放引擎）`
+- **当前活跃分支**：`feat/m2-m3-match-engine`（M0-A / M0-B / M0-C / M1 均已合入 `dev`；远程：`https://github.com/qianxi-00/LingPaw`）
 - **目标对局版本与模式**：国服《金铲铲之战》（`com.tencent.jkchess`）**「棱彩音乐盛典」（2026-12-03 开启 / S19 Prismatic Tour）— 匹配 · 标准匹配**
 - **阶段目标（MVP 北极星）**：Windows 10/11 + MuMu 模拟器 12 下，在单局显式人工授权前提下，LingPaw 安全受控、低成本独立打完《金铲铲之战》完整对局并挂载基础陪伴/急停舞台。
+
+---
+
+## 已完成（Phase 1 · M1 协议契约、Brain WS 服务与 Electron 最小托管条）
+
+Python + Electron 跨进程实连与双端门禁 100% 通过（Python `pytest` **110 passed**、`ruff` 0 告警、`mypy --strict` 23 文件 0 错；Electron `pnpm test` **10 passed**，Python↔Node 字节级 HMAC-SHA256 与实时 Loopback WS E2E 全绿）：
+
+- [x] **单一真源 WebSocket 协议 v1**（`protocol/lingpaw-protocol.v1.json`）：JSON Schema Draft 2020-12，顶层信封与全部 11 类消息载荷均强制 `additionalProperties: false`；锁定 `hello` / `hello_ack` 双向 HMAC-SHA256 握手公式并向 `.gitignore` 加入 `runs/`。
+- [x] **Python Brain Loopback 服务与 Six Clocks 日志**（`packages/brain/lingpaw/server/`）：`ws_server.py` 强制 Loopback 与双向 HMAC（非法关闭码 `4401`/`4403`），支持单局授权/急停/恢复与断连即时 `trigger_emergency_stop("ws_disconnected")`（配合 `2.5s` 心跳看门狗，断连或挂起均 `< 50 ms` 中止拖拽且残留触点 `= 0`）；`six_clocks.py` 逐动作脱敏落盘 `runs/<match_id>.jsonl`。
+- [x] **Electron 最小托管控制条**（`apps/desktop-stage/`）：无框置顶控制条创建即启 `setContentProtection(true)` 防截屏自遮挡，严格 `contextIsolation: true` / `nodeIntegration: false` / `sandbox: true`；实现纯 JS 严格 Schema 校验与恒定时间 HMAC 客户端、授权一局/急停 STOP 按钮、`Escape` 快捷键及 `safety_alert` 告警横幅。
 
 ---
 
@@ -59,7 +69,7 @@
 
 ## 下一步执行计划（按 [`docs/plans/phase1-mvp-plan.md`](../plans/phase1-mvp-plan.md) §6 推进）
 
-已完成 M0-A / M0-B / M0-C 全部安全前置验证并合入 `dev`，进入 **M1**：
+已完成 M0-A / M0-B / M0-C / M1 并合入 `dev`，进入 **M2–M3**：
 
-1. **M1 · 完整安全执行器 + 最小托管壳（下一步）**：交付 `protocol/lingpaw-protocol.v1.json`（严格 `additionalProperties: false` + 双向 HMAC-SHA256 握手）、Python Brain Loopback FastAPI/WS 服务与 `SixClocksLogger`（脱敏落盘 gitignored `runs/`）、以及 Electron 最小托管控制条（`setContentProtection(true)`、单局授权、显式急停与 `2.5s` 心跳/断连保护）。
-2. **M2 → M4**：固定 `1920×1080` 后开展路径 A 感知与「棱彩音乐盛典」最小静态规则快照（M2）、`TurnDirective`（`reasoning_effort: "none"`）本地刷牌闭环与四态核验离线回放（M3）、首局闭环与连续 5 局独立授权初步稳定性验收（M4A/M4B）。
+1. **M2–M3 · 路径 A 感知、S19 规则快照与 `TurnDirective` 对局闭环引擎（下一步）**：交付归一化 16:9 槽位配置与「棱彩音乐盛典」版本化规则快照（`profiles/`）、`ChangeGate` + `SafeAnchorResolver` + `HybridGameObserver`（`reasoning_effort: "none"` + 敏感界面硬停机/低置信度暂停）、`TurnDirectivePlanner`、`LocalRuleEngine`（白名单 + `t_rem` 动态剪枝 + 超人口安全撤回 + 消耗品/窃贼手套过滤）、`FourStateVerifier`（`Uncertain` 禁盲重发）与 `MatchOrchestrator` 离线全流程回放。
+2. **M4 · 基础完整对局（双阶验收）**：锁定 `1920×1080` 后执行实机首局闭环（M4A）与连续 5 局独立授权初步稳定性验收（M4B）。
