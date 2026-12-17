@@ -3,10 +3,21 @@
 > **维护铁律**：每次会话开工第一顺位先读本文件；每完成一个里程碑、新增权威文件或敲定关键决策，必须先更新本文件再结束交接。
 
 - **最后更新**：2026-12-17
-- **当前阶段**：`Phase 1 · M0-A 完成（待用户确认后进入 M0-B）`
-- **当前活跃分支**：`feat/m0a-readonly-probe`（自 `dev` 检出，待合并前复核提交；远程：`https://github.com/qianxi-00/LingPaw`）
+- **当前阶段**：`Phase 1 · M0-B 完成（进入 M0-C 受控空白界面输入与释放验证）`
+- **当前活跃分支**：`feat/m0c-controlled-touch`（M0-A 与 M0-B 均已合入 `dev`；远程：`https://github.com/qianxi-00/LingPaw`）
 - **目标对局版本与模式**：国服《金铲铲之战》（`com.tencent.jkchess`）**「棱彩音乐盛典」（2026-12-03 开启 / S19 Prismatic Tour）— 匹配 · 标准匹配**
 - **阶段目标（MVP 北极星）**：Windows 10/11 + MuMu 模拟器 12 下，在单局显式人工授权前提下，LingPaw 安全受控、低成本独立打完《金铲铲之战》完整对局并挂载基础陪伴/急停舞台。
+
+---
+
+## 已完成（Phase 1 · M0-B 最小安全机制离线验收）
+
+全离线 Mock 驱动验证通过（零 MuMu DLL 触控调用），离线质量门禁 `pytest` **94 passed（连续 2 次全绿，零线程泄漏）**、`ruff` 0 告警、`mypy --strict` 17 文件 0 错：
+
+- [x] **无锁优先 `StopSignal` 与单局授权令牌**（`lingpaw/safety/models.py`、`stop_signal.py`）：`trigger_stop()` 在进入 `_counter_lock` 前即无锁置位 `event` 并在锁内二次置位以消除并发 `reset_for_new_session()` 竞态；`SingleMatchGrantManager` 在 `END_SCREEN`/`IDLE`/`STOPPED`/`HARD_STOPPED` 自动吊销单局授权。
+- [x] **独立 Win32 原生输入监听线程**（`lingpaw/safety/native_input_guard.py`）：专用 `HWND_MESSAGE` 线程注册 `WM_INPUT`（`RIDEV_INPUTSINK` 键鼠）并校验 `hDevice != 0`、累计相对位移 `> 6px`、单次 `Esc`/任意物理键/物理鼠标按键，配 `WM_TIMER` `GetCursorPos` 冗余校核与 x64 ctypes 结构体 ABI 校验。
+- [x] **幂等触点守卫与单消费者原子限流执行器**（`lingpaw/safety/touch_guard.py`、`action_executor.py`）：`IdempotentTouchGuard` 幂等释放且不因首按失败污染 `active_contacts`，`release_all_active()` 独立于限流器并重试一次；`SingleConsumerActionExecutor` 在单一消费线程内原子执行 `<= 3次/1000ms`（`>= 340ms`）限流、派发前状态/目标/有效期/`> 150ms` 快照刷新复核及分段可中断触控（拖拽中途急停 `< 50 ms`、急停后新增正常动作 `= 0`、残留触点 `= 0`）。
+- [x] **五单元线程隔离运行时骨架**（`lingpaw/runtime/five_unit_runtime.py`）：落地 `HeartbeatWatchdog`（默认 `2.5s`）、`NativeInputGuard`、`VisualPerceptionPool`、`AsyncPlanner` 与 `SingleConsumerActionExecutor` 的 `BrainRuntime` 编排，验证 4 条独立 OS 线程隔离与 AsyncIO 事件循环零阻塞。
 
 ---
 
@@ -36,8 +47,7 @@
 
 ## 下一步执行计划（按 [`docs/plans/phase1-mvp-plan.md`](../plans/phase1-mvp-plan.md) §6 推进）
 
-完成 `feat/m0a-readonly-probe` 终验与提交合入 `dev` 后，按安全依赖顺序进入 **M0-B**：
+已完成 M0-A 与 M0-B 离线验收并合入 `dev`，按安全依赖顺序进入 **M0-C**：
 
-1. **M0-B · 最小安全机制离线验收（下一步）**：从 `dev` 拉新分支，落地五单元线程骨架、Python 独立原生输入监听线程（`WM_INPUT` `hDevice != 0` + 累计位移 `> 6px` / 单次 `Esc` / 任意物理按键）、无锁 `StopSignal`、单消费者原子滚动窗限流器（`<= 3次/1000ms`，`>= 340ms`）与幂等 `IdempotentTouchGuard`，完成 Mock 驱动离线并发压测与 `< 50 ms` 急停验证。
-2. **M0-C · 受控空白界面输入与释放验证**：挂载 M0-B 安全机制，在安卓“指针位置/空白画板”受控非游戏界面实测点击、分段拖拽、拖拽中途急停与触点零残留释放，确认最终模拟器驱动实现与抬手冷却需求。
-3. **M1 → M4**：依次推进完整安全执行器与 Electron 最小托管条（M1）、固定 `1920×1080` 后开展路径 A 感知与「棱彩音乐盛典」最小静态规则快照（M2）、`TurnDirective`（`reasoning_effort: "none"`）本地刷牌闭环与四态核验离线回放（M3）、首局闭环与连续 5 局独立授权初步稳定性验收（M4A/M4B）。
+1. **M0-C · 受控空白界面输入与释放验证（下一步）**：挂载 M0-B 安全机制（含前台非游戏守卫），在安卓受控非游戏界面开启 `pointer_location` 实测未按下 `touch_up` 返回码、点击/分段拖拽、拖拽中途急停（`< 50 ms`、新增动作 `= 0`、残留触点 `= 0`）与长拖拽后抬手冷却需求，归档 `docs/research/reports/m0c-input-safety-report.md` 并敲定 ADR-005 驱动实现。
+2. **M1 → M4**：依次推进完整安全执行器与 Electron 最小托管条（M1）、固定 `1920×1080` 后开展路径 A 感知与「棱彩音乐盛典」最小静态规则快照（M2）、`TurnDirective`（`reasoning_effort: "none"`）本地刷牌闭环与四态核验离线回放（M3）、首局闭环与连续 5 局独立授权初步稳定性验收（M4A/M4B）。
