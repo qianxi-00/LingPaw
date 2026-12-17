@@ -1,0 +1,59 @@
+# Secrets & local config
+.env
+.env.*
+!.env.example
+*.local.json
+*.local.yaml
+*.local.yml
+
+# Node / Electron / pnpm
+node_modules/
+dist/
+build/
+out/
+release/
+.electron/
+*.tsbuildinfo
+npm-debug.log*
+pnpm-debug.log*
+
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Rust (future native capture module)
+target/
+
+# Runtime artifacts, recordings, screenshots, and local model weights
+logs/
+*.log
+tmp/
+.cache/
+captures/
+screenshots/
+recordings/
+models/
+weights/
+*.onnx
+*.bin
+*.gguf
+*.pt
+*.pth
+
+# Pet assets downloaded locally (keep bundled CC0/MIT assets explicitly tracked)
+pets/local/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
