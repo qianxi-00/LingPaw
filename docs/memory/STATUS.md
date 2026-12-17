@@ -3,10 +3,22 @@
 > **维护铁律**：每次会话开工第一顺位先读本文件；每完成一个里程碑、新增权威文件或敲定关键决策，必须先更新本文件再结束交接。
 
 - **最后更新**：2026-12-17
-- **当前阶段**：`Phase 1 · M0-B 完成（进入 M0-C 受控空白界面输入与释放验证）`
-- **当前活跃分支**：`feat/m0c-controlled-touch`（M0-A 与 M0-B 均已合入 `dev`；远程：`https://github.com/qianxi-00/LingPaw`）
+- **当前阶段**：`Phase 1 · M0-C 完成（进入 M1 协议契约、Brain WS 服务与 Electron 最小托管条）`
+- **当前活跃分支**：`feat/m1-protocol-and-stage`（M0-A / M0-B / M0-C 均已合入 `dev`；远程：`https://github.com/qianxi-00/LingPaw`）
 - **目标对局版本与模式**：国服《金铲铲之战》（`com.tencent.jkchess`）**「棱彩音乐盛典」（2026-12-03 开启 / S19 Prismatic Tour）— 匹配 · 标准匹配**
 - **阶段目标（MVP 北极星）**：Windows 10/11 + MuMu 模拟器 12 下，在单局显式人工授权前提下，LingPaw 安全受控、低成本独立打完《金铲铲之战》完整对局并挂载基础陪伴/急停舞台。
+
+---
+
+## 已完成（Phase 1 · M0-C 受控空白界面输入与释放验证）
+
+完整实测数据、DLL 返回码契约与急停延迟统计已归档于唯一真源报告 [`docs/research/reports/m0c-input-safety-report.md`](../research/reports/m0c-input-safety-report.md)：
+
+- [x] **MuMu 12 IPC 触控驱动与受控探针**（`lingpaw/drivers/mumu_ipc.py`、`m0c_touch_probe.py`）：落地 `MuMuIpcDriver(EmulatorDriver)`（1-based `nemu_input_event_finger_touch_down`/`up` + `post_drag_cooldown_s` 可校准旋钮）及挂载完整 M0-B 安全栈的受控探针（fail-closed 前台非游戏守卫拦截 `com.tencent.jkchess`/支付/未知包名，`finally` 无条件恢复 `pointer_location=0`）；离线门禁 `pytest` **101 passed**、`ruff`、`mypy --strict`（19 文件 0 错）全绿。
+- [x] **实机受控界面 5 项门禁全通过**（`app.lawnchair`，`all_gates_passed=true`，已独立 ADB 复核 `pointer_location=0`）：
+  - 未按下 `touch_up(1)` 原生返回 `rc=0`（`0.0763 ms`）；3 次非对称点击与 12 步拖拽均 `rc=0`、坐标方向正确（误差 `(1, 1) px`）且抬手零残留；
+  - 5 轮拖拽中途急停：停机到释放 **Min `0.1516 ms` / P50 `0.1875 ms` / P95 `0.2931 ms` / Max `0.3120 ms`**（远低于 `< 50 ms` 目标），**急停后新增正常动作 `= 0`**、**残留活动触点 `= 0`**、排队动作 `10/10 CANCELLED`；
+  - 长拖拽紧接点击 `0 ms` 与 `100 ms` 冷却均 `3/3` 命中，默认 `post_drag_cooldown_s=0.0`；敲定 **ADR-005 主驱动为 `MuMuIpcDriver`**。
 
 ---
 
@@ -47,7 +59,7 @@
 
 ## 下一步执行计划（按 [`docs/plans/phase1-mvp-plan.md`](../plans/phase1-mvp-plan.md) §6 推进）
 
-已完成 M0-A 与 M0-B 离线验收并合入 `dev`，按安全依赖顺序进入 **M0-C**：
+已完成 M0-A / M0-B / M0-C 全部安全前置验证并合入 `dev`，进入 **M1**：
 
-1. **M0-C · 受控空白界面输入与释放验证（下一步）**：挂载 M0-B 安全机制（含前台非游戏守卫），在安卓受控非游戏界面开启 `pointer_location` 实测未按下 `touch_up` 返回码、点击/分段拖拽、拖拽中途急停（`< 50 ms`、新增动作 `= 0`、残留触点 `= 0`）与长拖拽后抬手冷却需求，归档 `docs/research/reports/m0c-input-safety-report.md` 并敲定 ADR-005 驱动实现。
-2. **M1 → M4**：依次推进完整安全执行器与 Electron 最小托管条（M1）、固定 `1920×1080` 后开展路径 A 感知与「棱彩音乐盛典」最小静态规则快照（M2）、`TurnDirective`（`reasoning_effort: "none"`）本地刷牌闭环与四态核验离线回放（M3）、首局闭环与连续 5 局独立授权初步稳定性验收（M4A/M4B）。
+1. **M1 · 完整安全执行器 + 最小托管壳（下一步）**：交付 `protocol/lingpaw-protocol.v1.json`（严格 `additionalProperties: false` + 双向 HMAC-SHA256 握手）、Python Brain Loopback FastAPI/WS 服务与 `SixClocksLogger`（脱敏落盘 gitignored `runs/`）、以及 Electron 最小托管控制条（`setContentProtection(true)`、单局授权、显式急停与 `2.5s` 心跳/断连保护）。
+2. **M2 → M4**：固定 `1920×1080` 后开展路径 A 感知与「棱彩音乐盛典」最小静态规则快照（M2）、`TurnDirective`（`reasoning_effort: "none"`）本地刷牌闭环与四态核验离线回放（M3）、首局闭环与连续 5 局独立授权初步稳定性验收（M4A/M4B）。

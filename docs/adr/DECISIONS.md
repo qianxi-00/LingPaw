@@ -29,11 +29,11 @@
   2. **进程内五单元线程隔离（防阻塞急停）**：严格隔离 `AsyncIO 通信线程`、`独立原生输入监听线程`（`WM_INPUT` Raw Input / 专用轻量钩子）、`视觉感知工作线程池`、`异步规划器` 与 `唯一动作执行线程`，严禁同步 DLL、分段拖拽或 OCR 阻塞通信与急停回路。
   3. **桌宠与标注覆盖层（Electron）**：M1 先交付最小托管控制条（含 `setContentProtection(true)`、单局授权钮、急停钮），M6 扩展完整透明桌宠窗、`lingpaw-asset://` 沙箱资源协议与 L2 战术涂鸦层。
 
-## ADR-005：安卓模拟器首选 MuMu 12（具体触控驱动实现由 M0 实测决定）
-- **状态**：`Accepted (Driver Implementation Subject to M0-A/C Probe)`（2026-12-17）
+## ADR-005：安卓模拟器首选 MuMu 12（主触控驱动已由 M0-C 实测锁定为 `MuMuIpcDriver`）
+- **状态**：`Accepted (MuMuIpcDriver Verified Primary by M0-C)`（2026-12-17）
 - **决策**：
   - 首选 **MuMu 模拟器 12**（默认基准 **`1920×1080` 16:9 横屏 / DPI 280**，归一化 ROI 兼容任意 16:9；开启 ADB，关闭“应用后台保活运行”），采用后台触控避免持续抢占宿主机物理鼠标。
-  - 本机预检已实证 `D:\MuMu\nx_main\sdk\external_renderer_ipc.dll`（x64）存在 11 个标准导出符号、1080p 抓帧 P50 `5.11 ms` 且为 `RGBA + 垂直翻转`；`M0-A` 补齐 200 帧统计与游戏全场景采样，`M0-C` 挂载最小安全守卫后在受控空白界面验证 `nemu_input_event_finger_touch_down`/`up` 与幂等释放，同时保留统一 `EmulatorDriver` 接口下的 `scrcpy sdk` / `adbutils` 兜底实现。
+  - 经 **M0-C 实机受控界面验收**（[`m0c-input-safety-report.md`](../research/reports/m0c-input-safety-report.md)）：`MuMuIpcDriver`（`external_renderer_ipc.dll` 1-based `finger_touch_down`/`up`）原生 0-幂等（未按下 `touch_up` 返回 `rc=0`）、点击/12 步拖拽误差 `(1, 1) px` 且方向准确、5 轮拖拽中途急停延迟 P50 `0.19 ms` / Max `0.31 ms`（急停后新增动作 `= 0`、残留触点 `= 0`）、`0 ms` 拖拽后冷却无丢点，正式锁定为 Phase 1 主驱动（仍保留 `EmulatorDriver` 接口抽象供后续 `scrcpy`/`adbutils` 兜底扩展）。
 
 ## ADR-006：模型分层与 `TurnDirective` 回合战术意图机制
 - **状态**：`Accepted (Gateway Parameters Subject to M0-A Probe)`（2026-12-17）
