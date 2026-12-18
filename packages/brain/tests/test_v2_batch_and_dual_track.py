@@ -233,28 +233,46 @@ def test_satchel_gate_blocks_blind_equip_and_filters_consumables() -> None:
     assert batch_closed.steps[0].is_barrier is True
     assert batch_closed.dropped_steps == 2
 
-    # B. satchel_open=True filters 装备拆卸器 & 窃贼手套 while allowing 反曲之弓 with 250ms hover!
+    # B. 2x5 item_slots have zero overlap with buttons.satchel; satchel/far-board drags rejected;
+    #    same-row left/right columns & explicit item_slot map precisely!
+    satchel_pt = slot_map.buttons["satchel"].point
+    for slot_pt in slot_map.item_slots:
+        dist = ((slot_pt.nx - satchel_pt.nx) ** 2 + (slot_pt.ny - satchel_pt.ny) ** 2) ** 0.5
+        assert dist >= 0.040
+
     obs_open = _compact_obs(
         satchel_open=True,
         items=["装备拆卸器", "反曲之弓", "窃贼手套"],
         steps=[
-            # Slot 0 -> 装备拆卸器 (consumable -> blocked!)
+            # Satchel toggle button (26, 130) -> HARD-BLOCKED!
             BatchStepSpec(
                 op=BatchStepOp.DRAG, x1=26, y1=130, x2=505, y2=385, purpose="equip_item"
             ),
-            # Slot 1 -> 反曲之弓 (valid -> allowed with drop_hover_ms=250!)
+            # Far board coordinate (400, 400) -> HARD-BLOCKED!
+            BatchStepSpec(
+                op=BatchStepOp.DRAG, x1=400, y1=400, x2=505, y2=385, purpose="equip_item"
+            ),
+            # Left column slot 0 (32, 225) -> 装备拆卸器 (consumable -> blocked!)
+            BatchStepSpec(
+                op=BatchStepOp.DRAG, x1=32, y1=225, x2=505, y2=385, purpose="equip_item"
+            ),
+            # Explicit item_slot=0 -> 装备拆卸器 (consumable -> blocked!)
+            BatchStepSpec(
+                op=BatchStepOp.DRAG, item_slot=0, x2=505, y2=385, purpose="equip_item"
+            ),
+            # Right column slot 1 (75, 225) -> 反曲之弓 (valid -> allowed with drop_hover_ms=250!)
             BatchStepSpec(
                 op=BatchStepOp.DRAG,
-                x1=26,
-                y1=185,
+                x1=75,
+                y1=225,
                 x2=505,
                 y2=385,
                 drop_hover_ms=100,
                 purpose="equip_item",
             ),
-            # Slot 2 -> 窃贼手套 (filtered!)
+            # Row 1 left column slot 2 (32, 305) -> 窃贼手套 (filtered!)
             BatchStepSpec(
-                op=BatchStepOp.DRAG, x1=26, y1=240, x2=505, y2=385, purpose="equip_item"
+                op=BatchStepOp.DRAG, x1=32, y1=305, x2=505, y2=385, purpose="equip_item"
             ),
         ],
     )
@@ -262,10 +280,29 @@ def test_satchel_gate_blocks_blind_equip_and_filters_consumables() -> None:
     assert len(batch_open.steps) == 1
     step = batch_open.steps[0]
     assert step.action.name == "equip_item"
+    assert step.meta["item_slot"] == 1
     assert step.meta["item_name"] == "反曲之弓"
+    expected_sx, expected_sy = slot_map.item_slots[1].to_pixels(1920, 1092)
+    assert (step.action.x, step.action.y) == (expected_sx, expected_sy)
     assert step.action.pickup_hold_ms == UNITY_DRAG_PICKUP_HOLD_MS
     assert step.action.drag_steps == UNITY_DRAG_STEPS
     assert step.action.drop_hover_ms == UNITY_EQUIP_DROP_HOVER_MS
+
+    # Explicit item_slot=1 without x1/y1 also auto-fills exact right-column pixel start!
+    obs_explicit = _compact_obs(
+        satchel_open=True,
+        items=["装备拆卸器", "反曲之弓"],
+        steps=[
+            BatchStepSpec(op=BatchStepOp.DRAG, item_slot=1, x2=505, y2=385, purpose="equip_item"),
+        ],
+    )
+    batch_explicit = translator.translate(obs_explicit, grant_active=True)
+    assert len(batch_explicit.steps) == 1
+    exp_step = batch_explicit.steps[0]
+    assert exp_step.meta["item_slot"] == 1
+    assert exp_step.meta["item_name"] == "反曲之弓"
+    assert (exp_step.action.x, exp_step.action.y) == (expected_sx, expected_sy)
+    assert exp_step.action.drop_hover_ms == UNITY_EQUIP_DROP_HOVER_MS
 
 
 # ---------------------------------------------------------------------------
@@ -667,6 +704,107 @@ def test_single_action_uncertain_guard_blocks_duplicate_without_locking_round() 
             assert guard.consecutive_distinct_uncertain_batches == 3
 
 
+def test_single_action_uncertain_guard_reobserve_unlock_and_move_unit_exempt() -> None:
+    slot_map = load_slot_map()
+    rules = load_rules_snapshot()
+    translator = BatchTranslator(slot_map, rules)
+    verifier = BatchLedgerVerifier()
+    guard = SingleActionUncertainGuard(max_consecutive_distinct_batches=3)
+
+    # 1. refresh_shop UNCERTAIN at state_revision=5 -> locked on same rev,
+    #    unlocked on newer confident prep obs!
+    before_ref = _compact_obs(
+        round_str="4-1",
+        gold=30,
+        steps=[BatchStepSpec(op=BatchStepOp.SLOT_TAP, target="refresh_shop")],
+    )
+    b_ref = translator.translate(before_ref, grant_active=True)
+    t_ref = BatchExecutionTrace(
+        batch=b_ref,
+        step_traces=(StepExecutionTrace(0, b_ref.steps[0], _ok_record("r1"), "r1", False),),
+    )
+    after_ref = _compact_obs(round_str="4-1", gold=None)  # gold temporarily unreadable -> UNCERTAIN
+    v_ref = verifier.verify_batch(t_ref, before_ref, after_ref)
+    assert v_ref.steps[0].status is VerifyStatus.UNCERTAIN
+    assert guard.record_batch(v_ref, state_revision=5) is False
+    assert guard.is_blocked("refresh_shop:refresh_shop", is_resource=True) is True
+
+    # Same state_revision=5 MUST NOT unlock (zero blind retry on cached/same frame!)
+    assert guard.on_fresh_confident_observation(
+        _compact_obs(round_str="4-1", gold=28, conf=0.95),
+        state_revision=5,
+    ) == 0
+    assert (
+        translator.translate(
+            before_ref,
+            grant_active=True,
+            blocked_op_keys=guard.blocked_op_keys(),
+        ).steps
+        == ()
+    )
+
+    # Newer state_revision=6 with low confidence or gold=None MUST NOT unlock!
+    assert guard.on_fresh_confident_observation(
+        _compact_obs(round_str="4-1", gold=28, conf=0.70),
+        state_revision=6,
+    ) == 0
+    assert guard.on_fresh_confident_observation(
+        _compact_obs(round_str="4-1", gold=None, conf=0.95),
+        state_revision=6,
+    ) == 0
+    assert guard.is_blocked("refresh_shop:refresh_shop", is_resource=True) is True
+
+    # Newer state_revision=6 with conf >= 0.80 and gold is not None UNLOCKS refresh_shop!
+    released = guard.on_fresh_confident_observation(
+        _compact_obs(round_str="4-1", gold=28, conf=0.92),
+        state_revision=6,
+    )
+    assert released == 1
+    assert guard.is_blocked("refresh_shop:refresh_shop", is_resource=True) is False
+    b_ref_again = translator.translate(
+        before_ref,
+        grant_active=True,
+        blocked_op_keys=guard.blocked_op_keys(),
+    )
+    assert len(b_ref_again.steps) == 1
+    assert b_ref_again.steps[0].op_key == "refresh_shop:refresh_shop"
+
+    # 2. 3 distinct full-board move_unit repositions returning UNCERTAIN NEVER trip PAUSED_UNKNOWN!
+    guard.reset()
+    for idx, (x1, x2) in enumerate(((315, 505), (378, 568), (442, 632)), start=1):
+        obs_mv = _compact_obs(
+            round_str="4-1",
+            lvl=7,
+            board_cnt=7,
+            steps=[
+                BatchStepSpec(
+                    op=BatchStepOp.DRAG,
+                    x1=x1,
+                    y1=385,
+                    x2=x2,
+                    y2=595,
+                    purpose="move_unit",
+                )
+            ],
+        )
+        b_mv = translator.translate(obs_mv, grant_active=True)
+        t_mv = BatchExecutionTrace(
+            batch=b_mv,
+            step_traces=(
+                StepExecutionTrace(0, b_mv.steps[0], _ok_record(f"mv{idx}"), f"mv{idx}", False),
+            ),
+        )
+        v_mv = verifier.verify_batch(
+            t_mv,
+            obs_mv,
+            _compact_obs(round_str="4-1", lvl=7, board_cnt=7),
+        )
+        assert v_mv.steps[0].status is VerifyStatus.UNCERTAIN
+        assert guard.record_batch(v_mv, state_revision=10 + idx) is False
+    assert guard.needs_recalibration is False
+    assert guard.consecutive_distinct_uncertain_batches == 0
+
+
 # ---------------------------------------------------------------------------
 # 6. R-V2-07 & R-V2-09: guide_search + CompGuideSanitizer + DirectMagpieStrategist
 # ---------------------------------------------------------------------------
@@ -1050,10 +1188,53 @@ async def test_m4_mechanics_smoke_offline_all_five_cases(tmp_path: Path) -> None
         saved = json.loads(out.read_text(encoding="utf-8"))
         assert saved["all_passed"] is True
         assert len(saved["results"]) == 5
+
+        # Verify satchel_equip dragged strictly from slot_map.item_slots[1] (not satchel)!
+        expected_slot1 = slot_map.item_slots[1].to_pixels(1920, 1092)
+        satchel_px = slot_map.buttons["satchel"].point.to_pixels(1920, 1092)
+        drag_starts = [
+            (ev[3], ev[4])
+            for ev in driver.events
+            if ev[1] == "touch_down" and (ev[3], ev[4]) == expected_slot1
+        ]
+        assert len(drag_starts) >= 1
+        assert expected_slot1 != satchel_px
+
+        # Full-board drag_unit UNCERTAIN appends diagnostic hint
+        full_board_obs = _ScriptedV2Observer(
+            [
+                (_compact_obs(lvl=5, board_cnt=5), None),
+                (_compact_obs(lvl=5, board_cnt=5), None),
+            ]
+        )
+        full_res = await run_mechanics_smoke(
+            ("drag_unit",),
+            runtime=runtime,
+            observer=full_board_obs,
+            slot_map=slot_map,
+            rules=rules,
+            snapshot_holder=holder,
+            settle_s=0.0,
+            drag_coords=(260.0, 695.0, 505.0, 385.0),
+        )
+        assert full_res.all_passed is False
+        assert "board_cnt >= lvl" in full_res.results[0].details
     finally:
         await runtime.stop()
 
-    # Smoke CLI parser defaults to manual mode and requires --test
-    smoke_args = build_smoke_arg_parser().parse_args(["--test", "all", "--live"])
+    # Smoke CLI parser defaults to manual mode and parses --orb-xy / --drag-coords
+    smoke_args = build_smoke_arg_parser().parse_args(
+        [
+            "--test",
+            "all",
+            "--live",
+            "--orb-xy",
+            "450,380",
+            "--drag-coords",
+            "260,695,505,385",
+        ]
+    )
     assert smoke_args.takeover_mode == "manual"
     assert smoke_args.test == "all"
+    assert smoke_args.orb_xy == "450,380"
+    assert smoke_args.drag_coords == "260,695,505,385"

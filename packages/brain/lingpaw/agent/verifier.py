@@ -660,14 +660,23 @@ class BatchLedgerVerifier:
         return VerifyStatus.UNCERTAIN
 
 
+_REOBSERVE_UNLOCKABLE_PREFIXES: Final[tuple[str, ...]] = (
+    "buy_xp:",
+    "refresh_shop:",
+    "buy_shop_slot:",
+    "equip_item:",
+)
+
+
 class SingleActionUncertainGuard:
     """Single-action UNCERTAIN guard preventing blind retries without paralyzing the round.
 
     - Records at most 1 UNCERTAIN batch count per batch;
     - Blocks repeating the exact same ``(op, target)`` (``op_key``) resource action while
       ``UNCERTAIN`` (zero blind retries), while NEVER locking out other distinct actions;
+    - Releases temporary resource locks once a newer, high-confidence prep observation arrives;
     - Signals recalibration pause ONLY after ``max_consecutive_distinct_batches`` (default 3)
-      consecutive *distinct* all-uncertain batches.
+      consecutive *distinct* all-uncertain batches containing resource/irreversible actions.
     """
 
     def __init__(self, *, max_consecutive_distinct_batches: int = 3) -> None:
@@ -677,7 +686,7 @@ class SingleActionUncertainGuard:
                 f"got {max_consecutive_distinct_batches}"
             )
         self._max_distinct = max_consecutive_distinct_batches
-        self._blocked_keys: set[str] = set()
+        self._blocked_keys: dict[str, int] = {}
         self._distinct_uncertain_batches: list[frozenset[str]] = []
 
     @property
@@ -694,13 +703,43 @@ class SingleActionUncertainGuard:
 
     def blocked_op_keys(self) -> frozenset[str]:
         """Return currently blocked ``op_key``s (only exact UNCERTAIN resource actions)."""
-        return frozenset(self._blocked_keys)
+        return frozenset(self._blocked_keys.keys())
 
     def is_blocked(self, op_key: str, *, is_resource: bool = True) -> bool:
         """Return True iff repeating this exact resource ``op_key`` is currently blocked."""
         return is_resource and op_key in self._blocked_keys
 
-    def record_batch(self, result: BatchVerificationResult) -> bool:
+    def on_fresh_confident_observation(
+        self,
+        obs: CompactObservation,
+        *,
+        state_revision: int | None = None,
+        min_conf: float = 0.80,
+    ) -> int:
+        """Release temporary resource locks once a fresh high-confidence prep state is observed."""
+        if (
+            obs.conf < min_conf
+            or obs.phase not in (MatchPhase.PVE_PREP, MatchPhase.PVP_PREP)
+            or obs.gold is None
+        ):
+            return 0
+
+        to_release = [
+            key
+            for key, locked_rev in self._blocked_keys.items()
+            if key.startswith(_REOBSERVE_UNLOCKABLE_PREFIXES)
+            and (state_revision is None or state_revision > locked_rev)
+        ]
+        for key in to_release:
+            self._blocked_keys.pop(key, None)
+        return len(to_release)
+
+    def record_batch(
+        self,
+        result: BatchVerificationResult,
+        *,
+        state_revision: int = 0,
+    ) -> bool:
         """Record at most 1 batch outcome; return True iff recalibration pause is required."""
         non_cancelled = [
             sv
@@ -711,30 +750,31 @@ class SingleActionUncertainGuard:
             return self.needs_recalibration
 
         any_definitive = False
-        uncertain_keys: set[str] = set()
+        uncertain_resource_keys: set[str] = set()
         for sv in non_cancelled:
             if sv.status is VerifyStatus.UNCERTAIN:
-                uncertain_keys.add(sv.op_key)
                 if sv.is_resource:
-                    self._blocked_keys.add(sv.op_key)
+                    self._blocked_keys[sv.op_key] = state_revision
+                    uncertain_resource_keys.add(sv.op_key)
             elif sv.status in (VerifyStatus.VERIFIED, VerifyStatus.REJECTED):
                 any_definitive = True
-                self._blocked_keys.discard(sv.op_key)
+                self._blocked_keys.pop(sv.op_key, None)
 
         if any_definitive:
             self._distinct_uncertain_batches.clear()
-        else:
-            # All non-cancelled steps in this batch were UNCERTAIN -> record at most 1 entry
-            # and count ONLY distinct batch signatures toward recalibration!
-            sig = frozenset(uncertain_keys)
-            if sig and sig not in self._distinct_uncertain_batches:
+        elif uncertain_resource_keys:
+            # All non-cancelled steps in this batch were UNCERTAIN and at least one involved
+            # a resource/irreversible op -> count ONLY distinct resource signatures toward
+            # recalibration (non-resource board repositions/orbs never trip PAUSED_UNKNOWN).
+            sig = frozenset(uncertain_resource_keys)
+            if sig not in self._distinct_uncertain_batches:
                 self._distinct_uncertain_batches.append(sig)
 
         return self.needs_recalibration
 
     def clear_blocked_key(self, op_key: str) -> None:
         """Unblock a specific ``op_key`` once re-observed or resolved."""
-        self._blocked_keys.discard(op_key)
+        self._blocked_keys.pop(op_key, None)
 
     def reset(self) -> None:
         """Reset blocked keys and consecutive distinct uncertain batch streak (e.g. new round)."""

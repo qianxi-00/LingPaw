@@ -451,6 +451,10 @@ class BrainRuntime:
         return self._takeover_mode
 
     @property
+    def escape_hotkey(self) -> str | None:
+        return self._input_guard.active_escape_hotkey
+
+    @property
     def thought_pill(self) -> str | None:
         return self._thought_pill
 

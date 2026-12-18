@@ -171,7 +171,7 @@ def test_protocol_schema_builders_and_additional_properties_rejection() -> None:
     assert build_heartbeat_ack(seq=1, session_counter=1, phase="idle", grant_active=False)[
         "type"
     ] == "heartbeat_ack"
-    assert build_state_update(
+    state_msg = build_state_update(
         seq=2,
         phase="pvp_prep",
         session_counter=1,
@@ -181,7 +181,11 @@ def test_protocol_schema_builders_and_additional_properties_rejection() -> None:
         last_stop_reason=None,
         frame_id=10,
         state_revision=10,
-    )["type"] == "state_update"
+        takeover_mode="manual",
+        escape_hotkey="Ctrl+Alt+Pause",
+    )
+    assert state_msg["type"] == "state_update"
+    assert state_msg["payload"]["escape_hotkey"] == "Ctrl+Alt+Pause"
     assert build_safety_alert(
         seq=3,
         severity="paused_unknown",

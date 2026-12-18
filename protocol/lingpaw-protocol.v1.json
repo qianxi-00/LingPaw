@@ -295,6 +295,10 @@
         "takeover_mode": {
           "type": "string",
           "enum": ["manual", "strict"]
+        },
+        "escape_hotkey": {
+          "type": ["string", "null"],
+          "maxLength": 32
         }
       }
     },

@@ -5,10 +5,15 @@ function isHardStoppedPhase(value) {
   return value.trim().toLowerCase().replace(/[\s_-]+/g, "") === "hardstopped";
 }
 
-function formatTakeoverMode(mode) {
+function formatTakeoverMode(mode, escapeHotkey) {
   if (mode === "manual") {
+    let label = "Ctrl+Shift+F12";
+    if (typeof escapeHotkey === "string") {
+      const trimmed = escapeHotkey.trim();
+      label = trimmed ? trimmed : "STOP BTN";
+    }
     return {
-      text: "MANUAL [Ctrl+Shift+F12]",
+      text: `MANUAL [${label}]`,
       className: "badge badge-mode-manual",
     };
   }
@@ -147,7 +152,7 @@ function initStageRenderer() {
       grantBadge.className = "badge badge-grant-off";
     }
 
-    const modeInfo = formatTakeoverMode(state.takeover_mode);
+    const modeInfo = formatTakeoverMode(state.takeover_mode, state.escape_hotkey);
     modeBadge.textContent = modeInfo.text;
     modeBadge.className = modeInfo.className;
 

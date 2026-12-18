@@ -179,9 +179,33 @@ def test_detect_stage_or_modal_shift() -> None:
     )
     assert detect_stage_or_modal_shift(ref, hud_frame, slot_map) == "hud_stage_shift"
 
-    # Paint a sudden augment/anvil modal popup in modal_center -> "modal_popup_shift".
-    modal_frame = ref.copy()
+    # Localized board hex highlight / star-up glow inside modal_center ONLY (wings untouched,
+    # overall modal_mae < 48) MUST NOT falsely abort the batch -> None!
+    board_glow = ref.copy()
+    cv2.rectangle(
+        board_glow,
+        (round(0.32 * w), round(0.38 * h)),
+        (round(0.68 * w), round(0.60 * h)),
+        (170, 195, 225),
+        thickness=-1,
+    )
+    assert detect_stage_or_modal_shift(ref, board_glow, slot_map) is None
+
+    # Full-screen dimmed modal popup (moderate center change >= 22 AND peripheral wings dimmed >= 8)
+    # -> "modal_popup_shift"!
+    dimmed_modal = np.clip(ref.astype(np.int16) - 18, 0, 255).astype(np.uint8)
     mx1, my1, mx2, my2 = slot_map.rois["modal_center"].as_tuple()
+    cv2.rectangle(
+        dimmed_modal,
+        (round(0.20 * w), round(0.28 * h)),
+        (round(0.80 * w), round(0.55 * h)),
+        (120, 125, 145),
+        thickness=-1,
+    )
+    assert detect_stage_or_modal_shift(ref, dimmed_modal, slot_map) == "modal_popup_shift"
+
+    # Extreme full-center modal popup (modal_mae >= 48) -> "modal_popup_shift".
+    modal_frame = ref.copy()
     cv2.rectangle(
         modal_frame,
         (round(mx1 * w), round(my1 * h)),
@@ -304,22 +328,28 @@ def test_match_playbook_memory_strict_prefix_immutability_over_15_turns() -> Non
         prefix_same_round = playbook.build_prefix_messages(system_prompt)
         assert prefix_same_round == prefix_before
 
-        # Strictly append-only: every prior message index is byte-identical (zero FIFO shift!).
+        # Strictly append-only: every prior message index is byte-identical (zero FIFO shift!),
+        # and each appended entry adds a strict (user, assistant) alternating pair!
         assert prefix_before[: len(prev_prefix)] == prev_prefix
-        assert len(prefix_before) == len(prev_prefix) + 1
+        assert len(prefix_before) == len(prev_prefix) + 2
+        assert [m["role"] for m in prefix_before[-2:]] == ["user", "assistant"]
 
         # Also test strategy brief update mid-match remains strictly append-only.
         if turn == 5:
             assert playbook.update_strategy_brief("转舞者武器，4-1拉7搜贾克斯") is True
             prefix_after_strat = playbook.build_prefix_messages(system_prompt)
             assert prefix_after_strat[: len(prefix_before)] == prefix_before
-            assert len(prefix_after_strat) == len(prefix_before) + 1
+            assert len(prefix_after_strat) == len(prefix_before) + 2
+            assert [m["role"] for m in prefix_after_strat[-2:]] == ["user", "assistant"]
             prev_prefix = prefix_after_strat
         else:
             prev_prefix = prefix_before
 
-    # Zero FIFO eviction: all 15 round lines + 1 strategy line remain intact.
+    # Zero FIFO eviction: all 15 round lines + 1 strategy line remain intact (1 system + 16*2).
     assert len(playbook.round_entries) == 16
+    assert len(prev_prefix) == 1 + 16 * 2
+    expected_roles = ["system"] + ["user", "assistant"] * 16
+    assert [m["role"] for m in prev_prefix] == expected_roles
     # Zero images in prefix messages.
     for msg in prev_prefix:
         assert isinstance(msg["content"], str)
@@ -408,9 +438,15 @@ async def test_v2_fast_observer_persistent_client_compact_parse_and_cache_tracki
     assert decoded is not None
     assert decoded.shape == (728, 1280, 3)
 
-    # Verify KV prefix compatibility between Turn 1 and Turn 2.
+    # Verify KV prefix compatibility & strict role alternation between Turn 1 and Turn 2.
     assert captured_requests[1]["messages"][0] == captured_requests[0]["messages"][0]
-    assert len(captured_requests[1]["messages"]) == len(captured_requests[0]["messages"]) + 1
+    assert len(captured_requests[1]["messages"]) == len(captured_requests[0]["messages"]) + 2
+    assert [m["role"] for m in captured_requests[1]["messages"]] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+    ]
 
     # Verify token & KV cache hit ratio tracking.
     usage = observer.token_usage

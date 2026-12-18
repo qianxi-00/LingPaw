@@ -741,7 +741,10 @@ def build_v2_system_prompt(rules: RulesSnapshot) -> str:
         "- 装备抽屉satchel_open：左上(26,130)为常驻开关抽屉。"
         "satchel_open==false时严禁equip_item且items=[]，需穿装时批尾单发"
         "{\"op\":\"slot_tap\",\"target\":\"satchel\"}展开；"
-        "仅satchel_open==true时读items并拖equip_item。\n"
+        "仅satchel_open==true时读items并拖equip_item。"
+        "展开后为2列x5行(左->右、上->下行优先编号0..9)，items按该顺序输出；"
+        "穿装drag(purpose='equip_item')推荐同时传\"item_slot\":0..9(或瞄准槽中心如(32,225)/(75,225))，"
+        "严禁把(26,130)背包开关当作装备拖拽起点。\n"
         "- 3/4/5选1弹窗(augment_or_anvil/encounter_or_portal)：tap(purpose='choice')必须落在"
         "卡面上半区x∈[80,920], y∈[250, 460]，严禁点y≈500..540「查看详情」。\n"
         "- 捡法球：tap(purpose='orb')越过法球30~40归一化单位点空地穿球拾取，"
@@ -773,8 +776,8 @@ def build_v2_system_prompt(rules: RulesSnapshot) -> str:
         'confirm_reconnect", "repeat": 1},\n'
         '    {"op": "tap", "x": 500, "y": 360, "hold_ms": 70, '
         '"purpose": "choice|orb|carousel|inspect|popup"},\n'
-        '    {"op": "drag", "x1": 322, "y1": 695, "x2": 505, "y2": 385, '
-        '"pickup_hold_ms": 130, "duration_ms": 380, "drop_hover_ms": 100, '
+        '    {"op": "drag", "item_slot": 0, "x1": 32, "y1": 225, "x2": 505, "y2": 385, '
+        '"pickup_hold_ms": 130, "duration_ms": 380, "drop_hover_ms": 250, '
         '"purpose": "move_unit|equip_item|sell_unit"},\n'
         '    {"op": "wait_ms", "ms": 1600}\n'
         "  ]\n"
@@ -858,9 +861,10 @@ class MatchPlaybookMemory:
         return appended
 
     def build_prefix_messages(self, system_prompt: str) -> list[dict[str, str]]:
-        """Build the immutable text-only prefix `messages[0..K]` (zero old images)."""
+        """Build immutable alternating user/assistant prefix `messages[0..2K]` (zero old images)."""
         messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
-        for entry in self.round_entries:
+        for idx, entry in enumerate(self.round_entries, start=1):
+            messages.append({"role": "user", "content": f"[回合归档#{idx}]"})
             messages.append({"role": "assistant", "content": entry})
         return messages
 
@@ -950,6 +954,10 @@ def _sanitize_batch_steps(raw_steps: Any) -> list[BatchStepSpec]:
         repeat = _coerce_int(item.get("repeat"))
         if repeat is not None:
             candidate["repeat"] = min(6, max(1, repeat))
+
+        item_slot = _coerce_int(item.get("item_slot"))
+        if item_slot is not None and 0 <= item_slot <= 9:
+            candidate["item_slot"] = item_slot
 
         for coord_key in ("x", "y", "x1", "y1", "x2", "y2"):
             val = _coerce_float(item.get(coord_key))

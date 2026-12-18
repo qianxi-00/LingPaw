@@ -61,6 +61,7 @@ function startDesktopStage() {
     thought_pill: null,
     active_batch: null,
     takeover_mode: null,
+    escape_hotkey: null,
     error: null,
   };
 
@@ -131,6 +132,10 @@ function startDesktopStage() {
           payload.takeover_mode !== undefined
             ? payload.takeover_mode
             : latestState.takeover_mode,
+        escape_hotkey:
+          payload.escape_hotkey !== undefined
+            ? payload.escape_hotkey
+            : latestState.escape_hotkey,
         connected: true,
         error: null,
       };

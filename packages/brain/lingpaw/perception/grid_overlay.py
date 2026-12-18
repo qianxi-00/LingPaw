@@ -14,6 +14,8 @@ _GRID_ALPHA: Final[float] = 0.16
 _DOT_ALPHA: Final[float] = 0.50
 _DEFAULT_HUD_TOP: Final[NormalizedBox] = NormalizedBox(x1=0.25, y1=0.0, x2=0.75, y2=0.10)
 _DEFAULT_MODAL_CENTER: Final[NormalizedBox] = NormalizedBox(x1=0.12, y1=0.18, x2=0.88, y2=0.88)
+_DEFAULT_MODAL_WING_LEFT: Final[NormalizedBox] = NormalizedBox(x1=0.01, y1=0.64, x2=0.14, y2=0.76)
+_DEFAULT_MODAL_WING_RIGHT: Final[NormalizedBox] = NormalizedBox(x1=0.86, y1=0.64, x2=0.99, y2=0.76)
 
 
 def _ensure_bgr(frame: np.ndarray) -> np.ndarray:
@@ -246,21 +248,30 @@ def detect_stage_or_modal_shift(
     *,
     hud_mae_threshold: float = 18.0,
     modal_mae_threshold: float = 22.0,
+    wing_mae_threshold: float = 8.0,
+    extreme_modal_mae_threshold: float = 48.0,
 ) -> str | None:
     """Lightweight local pre-dispatch check for stage transition or sudden modal overlay.
 
-    Compares ``hud_top`` (stage/timer strip) and ``modal_center`` between the batch reference
-    frame and the live IPC frame, returning ``"hud_stage_shift"``, ``"modal_popup_shift"``,
-    or ``None``.
+    Compares ``hud_top`` (stage/timer strip), ``modal_center``, and peripheral left/right wing
+    bands between the batch reference frame and live IPC frame, returning ``"hud_stage_shift"``,
+    ``"modal_popup_shift"``, or ``None``. Requiring side-wing dimming (or extreme full-center
+    delta) prevents in-board hex highlights / star-up glow from falsely aborting a batch.
     """
     hud_box = slot_map.rois.get("hud_top", _DEFAULT_HUD_TOP)
     modal_box = slot_map.rois.get("modal_center", _DEFAULT_MODAL_CENTER)
 
     hud_mae = roi_mae_diff(ref_bgr, live_bgr, hud_box)
     modal_mae = roi_mae_diff(ref_bgr, live_bgr, modal_box)
+    wing_mae = 0.5 * (
+        roi_mae_diff(ref_bgr, live_bgr, _DEFAULT_MODAL_WING_LEFT)
+        + roi_mae_diff(ref_bgr, live_bgr, _DEFAULT_MODAL_WING_RIGHT)
+    )
 
     hud_shifted = hud_mae >= hud_mae_threshold
-    modal_shifted = modal_mae >= modal_mae_threshold
+    modal_shifted = (
+        modal_mae >= modal_mae_threshold and wing_mae >= wing_mae_threshold
+    ) or (modal_mae >= extreme_modal_mae_threshold)
 
     if modal_shifted and hud_shifted:
         return "modal_popup_shift" if modal_mae >= hud_mae else "hud_stage_shift"

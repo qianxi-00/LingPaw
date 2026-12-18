@@ -210,6 +210,7 @@ def build_state_update(
     thought_pill: str | None = None,
     active_batch: str | None = None,
     takeover_mode: TakeoverMode | None = None,
+    escape_hotkey: str | None = None,
     ts_ms: int | None = None,
 ) -> dict[str, Any]:
     """Build a Brain -> Stage `state_update` message."""
@@ -229,6 +230,8 @@ def build_state_update(
     }
     if takeover_mode is not None:
         payload["takeover_mode"] = takeover_mode
+    if escape_hotkey is not None:
+        payload["escape_hotkey"] = escape_hotkey[:32]
     return _build_envelope(
         "state_update",
         payload,

@@ -117,6 +117,30 @@ class SmokeSuiteReport:
         }
 
 
+def _parse_xy_1000(raw: str | None) -> tuple[float, float] | None:
+    if raw is None:
+        return None
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 2:
+        raise ValueError(f"Expected 'x,y' in 0..1000, got: {raw!r}")
+    x, y = float(parts[0]), float(parts[1])
+    if not (0.0 <= x <= 1000.0 and 0.0 <= y <= 1000.0):
+        raise ValueError(f"Coordinates out of 0..1000 range: {raw!r}")
+    return (x, y)
+
+
+def _parse_drag_coords_1000(raw: str | None) -> tuple[float, float, float, float] | None:
+    if raw is None:
+        return None
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 4:
+        raise ValueError(f"Expected 'x1,y1,x2,y2' in 0..1000, got: {raw!r}")
+    vals = tuple(float(p) for p in parts)
+    if not all(0.0 <= v <= 1000.0 for v in vals):
+        raise ValueError(f"Drag coordinates out of 0..1000 range: {raw!r}")
+    return (vals[0], vals[1], vals[2], vals[3])
+
+
 def _find_first_equippable_slot(obs: CompactObservation, rules: RulesSnapshot) -> int | None:
     for idx, item_name in enumerate(obs.items):
         cleaned = item_name.strip()
@@ -135,20 +159,50 @@ def _build_smoke_steps_for_case(
     before: CompactObservation,
     slot_map: SlotMap,
     rules: RulesSnapshot,
+    *,
+    orb_xy: tuple[float, float] | None = None,
+    drag_coords: tuple[float, float, float, float] | None = None,
 ) -> list[BatchStepSpec]:
     if case_name == "xp_burst":
         return [BatchStepSpec(op=BatchStepOp.SLOT_TAP, target="buy_xp", repeat=4)]
 
     if case_name == "drag_unit":
-        bench0 = slot_map.bench_slots[0]
-        board_mid = slot_map.board_grid[1][3]
+        if drag_coords is not None:
+            x1, y1, x2, y2 = drag_coords
+        else:
+            suggested = next(
+                (
+                    st
+                    for st in before.steps
+                    if st.op is BatchStepOp.DRAG
+                    and (st.purpose or "").strip().lower() == "move_unit"
+                    and st.x1 is not None
+                    and st.y1 is not None
+                    and st.x2 is not None
+                    and st.y2 is not None
+                ),
+                None,
+            )
+            if suggested is not None:
+                assert (
+                    suggested.x1 is not None
+                    and suggested.y1 is not None
+                    and suggested.x2 is not None
+                    and suggested.y2 is not None
+                )
+                x1, y1, x2, y2 = suggested.x1, suggested.y1, suggested.x2, suggested.y2
+            else:
+                bench0 = slot_map.bench_slots[0]
+                board_mid = slot_map.board_grid[1][3]
+                x1, y1 = bench0.nx * 1000.0, bench0.ny * 1000.0
+                x2, y2 = board_mid.nx * 1000.0, board_mid.ny * 1000.0
         return [
             BatchStepSpec(
                 op=BatchStepOp.DRAG,
-                x1=bench0.nx * 1000.0,
-                y1=bench0.ny * 1000.0,
-                x2=board_mid.nx * 1000.0,
-                y2=board_mid.ny * 1000.0,
+                x1=x1,
+                y1=y1,
+                x2=x2,
+                y2=y2,
                 pickup_hold_ms=int(UNITY_DRAG_PICKUP_HOLD_MS),
                 duration_ms=int(UNITY_DRAG_DURATION_MS),
                 drop_hover_ms=100,
@@ -163,14 +217,34 @@ def _build_smoke_steps_for_case(
         if item_idx is None or item_idx >= len(slot_map.item_slots):
             return []
         src_pt = slot_map.item_slots[item_idx]
-        dst_pt = slot_map.board_grid[1][3]
+        suggested_equip = next(
+            (
+                st
+                for st in before.steps
+                if st.op is BatchStepOp.DRAG
+                and (st.purpose or "").strip().lower() == "equip_item"
+                and st.x2 is not None
+                and st.y2 is not None
+            ),
+            None,
+        )
+        if (
+            suggested_equip is not None
+            and suggested_equip.x2 is not None
+            and suggested_equip.y2 is not None
+        ):
+            dst_x, dst_y = suggested_equip.x2, suggested_equip.y2
+        else:
+            dst_pt = slot_map.board_grid[1][3]
+            dst_x, dst_y = dst_pt.nx * 1000.0, dst_pt.ny * 1000.0
         return [
             BatchStepSpec(
                 op=BatchStepOp.DRAG,
+                item_slot=item_idx,
                 x1=src_pt.nx * 1000.0,
                 y1=src_pt.ny * 1000.0,
-                x2=dst_pt.nx * 1000.0,
-                y2=dst_pt.ny * 1000.0,
+                x2=dst_x,
+                y2=dst_y,
                 pickup_hold_ms=int(UNITY_DRAG_PICKUP_HOLD_MS),
                 duration_ms=int(UNITY_DRAG_DURATION_MS),
                 drop_hover_ms=int(UNITY_EQUIP_DROP_HOVER_MS),
@@ -179,11 +253,33 @@ def _build_smoke_steps_for_case(
         ]
 
     if case_name == "orb_pickup":
+        if orb_xy is not None:
+            ox, oy = orb_xy
+        else:
+            suggested_orb = next(
+                (
+                    st
+                    for st in before.steps
+                    if st.op is BatchStepOp.TAP
+                    and (st.purpose or "").strip().lower() == "orb"
+                    and st.x is not None
+                    and st.y is not None
+                ),
+                None,
+            )
+            if (
+                suggested_orb is not None
+                and suggested_orb.x is not None
+                and suggested_orb.y is not None
+            ):
+                ox, oy = suggested_orb.x, suggested_orb.y
+            else:
+                ox, oy = 380.0, 480.0
         return [
             BatchStepSpec(
                 op=BatchStepOp.TAP,
-                x=380.0,
-                y=480.0,
+                x=ox,
+                y=oy,
                 hold_ms=int(UNITY_TAP_HOLD_MS),
                 purpose="orb",
             ),
@@ -216,6 +312,9 @@ async def run_smoke_case(
     snapshot_holder: LatestObservationHolder | None = None,
     capture_bgr: Callable[[], np.ndarray] | None = None,
     settle_s: float = 0.0,
+    orb_xy: tuple[float, float] | None = None,
+    drag_coords: tuple[float, float, float, float] | None = None,
+    ensure_satchel_for_orb: bool = False,
 ) -> SmokeCaseResult:
     """Execute one mechanics smoke case through ``BatchTranslator -> BatchRunner -> Verifier``."""
     translator = BatchTranslator(slot_map, rules)
@@ -265,7 +364,43 @@ async def run_smoke_case(
             snapshot_holder.update(before_obs.to_observed_game_state())
         snap = await runtime.visual_pool.capture_async()
 
-    proposed_steps = _build_smoke_steps_for_case(case_name, before_obs, slot_map, rules)
+    # Optional live pre-open of satchel for orb_pickup so item-orb drops verify via items growth
+    if (
+        case_name == "orb_pickup"
+        and ensure_satchel_for_orb
+        and not before_obs.satchel_open
+        and before_obs.phase in (MatchPhase.PVE_PREP, MatchPhase.PVP_PREP)
+        and "satchel" in slot_map.buttons
+    ):
+        open_obs = before_obs.model_copy(
+            update={"steps": [BatchStepSpec(op=BatchStepOp.SLOT_TAP, target="satchel")]}
+        )
+        open_batch = translator.translate(
+            open_obs,
+            grant_active=runtime.grant_manager.current_grant() is not None,
+        )
+        if open_batch.steps:
+            open_trace = await runner.execute_batch(
+                open_batch,
+                initial_snapshot=snap,
+                reference_bgr=before_bgr,
+            )
+            total_steps += len(open_trace.step_traces)
+            if settle_s > 0.0:
+                await asyncio.sleep(settle_s)
+            before_obs, before_bgr = await observer.observe(playbook=playbook, force=True)
+            if snapshot_holder is not None:
+                snapshot_holder.update(before_obs.to_observed_game_state())
+            snap = await runtime.visual_pool.capture_async()
+
+    proposed_steps = _build_smoke_steps_for_case(
+        case_name,
+        before_obs,
+        slot_map,
+        rules,
+        orb_xy=orb_xy,
+        drag_coords=drag_coords,
+    )
     enriched_obs = before_obs.model_copy(update={"steps": proposed_steps})
     batch = translator.translate(
         enriched_obs,
@@ -296,6 +431,18 @@ async def run_smoke_case(
     ver = verifier.verify_batch(trace, before_obs, after_obs)
     dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     passed = ver.overall_status is VerifyStatus.VERIFIED
+    details = ver.feedback_line
+    if (
+        case_name == "drag_unit"
+        and ver.overall_status is VerifyStatus.UNCERTAIN
+        and before_obs.lvl is not None
+        and before_obs.board_cnt is not None
+        and before_obs.board_cnt >= before_obs.lvl
+    ):
+        details += (
+            " [hint: board_cnt >= lvl before drag; vacate 1 board slot so deploy increases"
+            " board_cnt]"
+        )
     return SmokeCaseResult(
         case_name=case_name,
         passed=passed,
@@ -304,7 +451,7 @@ async def run_smoke_case(
         duration_ms=dur_ms,
         expected_gold_delta=ver.expected_gold_delta,
         actual_gold_delta=ver.actual_gold_delta,
-        details=ver.feedback_line,
+        details=details,
     )
 
 
@@ -319,6 +466,9 @@ async def run_mechanics_smoke(
     capture_bgr: Callable[[], np.ndarray] | None = None,
     settle_s: float = 0.0,
     min_post_release_gap_s: float = DEFAULT_LIVE_POST_RELEASE_GAP_S,
+    orb_xy: tuple[float, float] | None = None,
+    drag_coords: tuple[float, float, float, float] | None = None,
+    ensure_satchel_for_orb: bool = False,
 ) -> SmokeSuiteReport:
     """Run one or more Step 2 mechanics smoke cases and return a structured report."""
     started = utc_now_iso()
@@ -347,6 +497,9 @@ async def run_mechanics_smoke(
             snapshot_holder=snapshot_holder,
             capture_bgr=capture_bgr,
             settle_s=settle_s,
+            orb_xy=orb_xy,
+            drag_coords=drag_coords,
+            ensure_satchel_for_orb=ensure_satchel_for_orb,
         )
         results.append(res)
 
@@ -434,6 +587,9 @@ async def _run_live_smoke_cli(args: argparse.Namespace) -> int:
             capture_bgr=_capture_live_bgr,
             settle_s=0.35,
             min_post_release_gap_s=DEFAULT_LIVE_POST_RELEASE_GAP_S,
+            orb_xy=_parse_xy_1000(args.orb_xy),
+            drag_coords=_parse_drag_coords_1000(args.drag_coords),
+            ensure_satchel_for_orb=True,
         )
         out_path = save_smoke_report(
             report,
@@ -496,6 +652,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Optional output JSON report path.",
+    )
+    parser.add_argument(
+        "--orb-xy",
+        type=str,
+        default=None,
+        help="Optional 'x,y' (0..1000) coordinate override for orb_pickup smoke test.",
+    )
+    parser.add_argument(
+        "--drag-coords",
+        type=str,
+        default=None,
+        help="Optional 'x1,y1,x2,y2' (0..1000) coordinate override for drag_unit smoke test.",
     )
     return parser
 

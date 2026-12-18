@@ -452,6 +452,11 @@ test("src/renderer.js normalizes hard_stopped/HardStopped and formats takeover m
   assert.equal(isHardStoppedPhase(null), false);
 
   assert.equal(formatTakeoverMode("manual").text, "MANUAL [Ctrl+Shift+F12]");
+  assert.equal(
+    formatTakeoverMode("manual", "Ctrl+Alt+Pause").text,
+    "MANUAL [Ctrl+Alt+Pause]"
+  );
+  assert.equal(formatTakeoverMode("manual", "").text, "MANUAL [STOP BTN]");
   assert.equal(formatTakeoverMode("strict").text, "STRICT");
   assert.equal(formatTakeoverMode(null).text, "MODE --");
 

@@ -176,7 +176,11 @@ class LiveV2ObservationSource:
         )
         if not should_obs and self._cached_obs is not None:
             return (self._cached_obs, bgr)
-        obs = await self._observer.observe_frame(bgr, playbook=playbook)
+        obs = await self._observer.observe_frame(
+            bgr,
+            playbook=playbook,
+            auto_record_playbook=False,
+        )
         self._cached_obs = obs
         self._cached_bgr = bgr
         self._last_observed_at = self._clock()
@@ -353,6 +357,7 @@ class V2MatchOrchestrator:
             VerifyStatus.CANCELLED.value: 0,
         }
         self._last_obs: CompactObservation | None = None
+        self._fresh_obs_revision: int = 0
 
     @property
     def match_id(self) -> str:
@@ -396,6 +401,8 @@ class V2MatchOrchestrator:
     ) -> tuple[CompactObservation, np.ndarray | None, StateSnapshot]:
         self._observer_calls += 1
         obs, bgr = await self._observer.observe(playbook=self._playbook, force=force)
+        if obs is not self._last_obs:
+            self._fresh_obs_revision += 1
         self._last_obs = obs
         if obs.round and obs.round not in self._rounds_seen:
             self._rounds_seen.append(obs.round)
@@ -711,6 +718,12 @@ class V2MatchOrchestrator:
         if phase is MatchPhase.COMBAT:
             strategist_launched = self._maybe_launch_strategist(before_obs, round_id)
 
+        # Release temporary resource locks once a newer high-confidence prep observation arrives
+        self._uncertain_guard.on_fresh_confident_observation(
+            before_obs,
+            state_revision=self._fresh_obs_revision,
+        )
+
         # 4. Translate CompactObservation.steps -> safe ExecutableBatch
         grant = self._runtime.grant_manager.current_grant()
         batch = self._translator.translate(
@@ -820,7 +833,10 @@ class V2MatchOrchestrator:
         step_statuses = tuple(sv.status for sv in ver.steps)
         self._playbook.set_batch_feedback(ver.feedback_line)
 
-        needs_recal_pause = self._uncertain_guard.record_batch(ver)
+        needs_recal_pause = self._uncertain_guard.record_batch(
+            ver,
+            state_revision=self._fresh_obs_revision,
+        )
         t_verified_ms = monotonic_ms()
 
         await self._log_batch_six_clocks(

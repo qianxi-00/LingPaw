@@ -53,6 +53,8 @@ UNITY_DRAG_DURATION_MS: Final[float] = 380.0
 UNITY_DRAG_STEP_DELAY_S: Final[float] = UNITY_DRAG_DURATION_MS / UNITY_DRAG_STEPS / 1000.0
 UNITY_DRAG_DROP_HOVER_MS: Final[float] = 100.0
 UNITY_EQUIP_DROP_HOVER_MS: Final[float] = 250.0
+MAX_ITEM_DRAG_MATCH_DIST_NORM: Final[float] = 0.065
+SATCHEL_BUTTON_EXCLUSION_RADIUS_NORM: Final[float] = 0.040
 
 # Clamping boxes in 0..1000 normalized coordinates (R-V2-02, R-V2-10)
 CHOICE_CLAMP_1000: Final[tuple[float, float, float, float]] = (80.0, 250.0, 920.0, 460.0)
@@ -314,21 +316,52 @@ class BatchTranslator:
             meta=meta or {"button": button_name},
         )
 
-    def _resolve_item_for_drag(self, obs: CompactObservation, x1: float, y1: float) -> str | None:
-        """Map drag start coordinate `(x1, y1)` in `0..1000` to an observed satchel item name."""
+    def _resolve_item_for_drag(
+        self,
+        obs: CompactObservation,
+        spec: BatchStepSpec,
+    ) -> tuple[int, str, float, float] | None:
+        """Resolve an observed satchel item slot, name, and 0..1000 drag start coordinate."""
         if not obs.items:
             return None
-        nx = x1 / 1000.0
-        ny = y1 / 1000.0
+
+        if spec.item_slot is not None:
+            slot_idx = spec.item_slot
+            if slot_idx < 0 or slot_idx >= len(obs.items):
+                return None
+            if slot_idx >= len(self._slot_map.item_slots):
+                return None
+            item_name = obs.items[slot_idx].strip()
+            if not item_name:
+                return None
+            slot_pt = self._slot_map.item_slots[slot_idx]
+            return (slot_idx, item_name, slot_pt.nx * 1000.0, slot_pt.ny * 1000.0)
+
+        if spec.x1 is None or spec.y1 is None:
+            return None
+
+        nx = spec.x1 / 1000.0
+        ny = spec.y1 / 1000.0
+        satchel_btn = self._slot_map.buttons.get("satchel")
+        if satchel_btn is not None:
+            satchel_dist = math.hypot(satchel_btn.point.nx - nx, satchel_btn.point.ny - ny)
+            if satchel_dist < SATCHEL_BUTTON_EXCLUSION_RADIUS_NORM:
+                return None
+
         candidates = self._slot_map.item_slots[: len(obs.items)]
-        best_idx = 0
+        best_idx = -1
         best_dist = float("inf")
         for idx, pt in enumerate(candidates):
             dist = math.hypot(pt.nx - nx, pt.ny - ny)
             if dist < best_dist:
                 best_dist = dist
                 best_idx = idx
-        return obs.items[best_idx]
+        if best_idx < 0 or best_dist > MAX_ITEM_DRAG_MATCH_DIST_NORM:
+            return None
+        item_name = obs.items[best_idx].strip()
+        if not item_name:
+            return None
+        return (best_idx, item_name, spec.x1, spec.y1)
 
     def _finalize_steps(
         self,
@@ -998,27 +1031,30 @@ class BatchTranslator:
         h: int,
         blocked_op_keys: frozenset[str],
     ) -> PlannedBatchStep | None:
-        if spec.x1 is None or spec.y1 is None or spec.x2 is None or spec.y2 is None:
-            return None
         purpose = (spec.purpose or "move_unit").strip().lower()
         if purpose not in {"move_unit", "equip_item", "sell_unit"}:
             return None
-
-        meta: dict[str, Any] = {
-            "x1_1000": spec.x1,
-            "y1_1000": spec.y1,
-            "x2_1000": spec.x2,
-            "y2_1000": spec.y2,
-            "purpose": purpose,
-        }
+        if spec.x2 is None or spec.y2 is None:
+            return None
 
         if purpose == "equip_item":
             if not obs.satchel_open:
                 return None
-            item_name = self._resolve_item_for_drag(obs, spec.x1, spec.y1)
-            if item_name is None or _is_forbidden_item_name(item_name, self._rules):
+            resolved = self._resolve_item_for_drag(obs, spec)
+            if resolved is None:
                 return None
-            meta["item_name"] = item_name
+            resolved_slot_idx, item_name, x1_1000, y1_1000 = resolved
+            if _is_forbidden_item_name(item_name, self._rules):
+                return None
+            meta: dict[str, Any] = {
+                "x1_1000": x1_1000,
+                "y1_1000": y1_1000,
+                "x2_1000": spec.x2,
+                "y2_1000": spec.y2,
+                "purpose": purpose,
+                "item_slot": resolved_slot_idx,
+                "item_name": item_name,
+            }
             drop_hover_ms = float(
                 spec.drop_hover_ms
                 if spec.drop_hover_ms >= UNITY_EQUIP_DROP_HOVER_MS
@@ -1026,25 +1062,38 @@ class BatchTranslator:
             )
             is_resource = True
             op_key = f"equip_item:{item_name}:{round(spec.x2)},{round(spec.y2)}"
-        elif purpose == "sell_unit":
-            drop_hover_ms = float(
-                spec.drop_hover_ms if spec.drop_hover_ms > 0 else UNITY_DRAG_DROP_HOVER_MS
-            )
-            is_resource = True
-            op_key = f"sell_unit:{round(spec.x1)},{round(spec.y1)}"
         else:
-            drop_hover_ms = float(
-                spec.drop_hover_ms if spec.drop_hover_ms > 0 else UNITY_DRAG_DROP_HOVER_MS
-            )
-            is_resource = False
-            op_key = (
-                f"move_unit:{round(spec.x1)},{round(spec.y1)}->{round(spec.x2)},{round(spec.y2)}"
-            )
+            if spec.x1 is None or spec.y1 is None:
+                return None
+            x1_1000 = spec.x1
+            y1_1000 = spec.y1
+            meta = {
+                "x1_1000": x1_1000,
+                "y1_1000": y1_1000,
+                "x2_1000": spec.x2,
+                "y2_1000": spec.y2,
+                "purpose": purpose,
+            }
+            if purpose == "sell_unit":
+                drop_hover_ms = float(
+                    spec.drop_hover_ms if spec.drop_hover_ms > 0 else UNITY_DRAG_DROP_HOVER_MS
+                )
+                is_resource = True
+                op_key = f"sell_unit:{round(x1_1000)},{round(y1_1000)}"
+            else:
+                drop_hover_ms = float(
+                    spec.drop_hover_ms if spec.drop_hover_ms > 0 else UNITY_DRAG_DROP_HOVER_MS
+                )
+                is_resource = False
+                op_key = (
+                    f"move_unit:{round(x1_1000)},{round(y1_1000)}"
+                    f"->{round(spec.x2)},{round(spec.y2)}"
+                )
 
         if op_key in blocked_op_keys:
             return None
 
-        sx, sy = _norm1000_to_pixels(spec.x1, spec.y1, w, h)
+        sx, sy = _norm1000_to_pixels(x1_1000, y1_1000, w, h)
         ex, ey = _norm1000_to_pixels(spec.x2, spec.y2, w, h)
         duration_ms = float(spec.duration_ms if spec.duration_ms > 0 else UNITY_DRAG_DURATION_MS)
         step_delay_s = duration_ms / float(UNITY_DRAG_STEPS) / 1000.0

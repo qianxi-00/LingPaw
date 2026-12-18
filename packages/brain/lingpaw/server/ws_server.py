@@ -81,12 +81,16 @@ class _BrainSessionHub:
         thought_pill: str | None = None,
         active_batch: str | None = None,
         takeover_mode: TakeoverMode | None = None,
+        escape_hotkey: str | None = None,
     ) -> dict[str, Any]:
         grant = self.runtime.grant_manager.current_grant()
         snap = self.runtime.visual_pool.get_latest_snapshot()
         eff_pill = self.runtime.thought_pill if thought_pill is None else thought_pill
         eff_batch = self.runtime.active_batch if active_batch is None else active_batch
         eff_mode = self.runtime.takeover_mode if takeover_mode is None else takeover_mode
+        eff_hotkey = self.runtime.escape_hotkey if escape_hotkey is None else escape_hotkey
+        if eff_hotkey is None and eff_mode == "manual" and self.runtime.is_running:
+            eff_hotkey = ""
         return build_state_update(
             seq=self.next_seq(),
             phase=self.runtime.current_phase.value,
@@ -100,6 +104,7 @@ class _BrainSessionHub:
             thought_pill=eff_pill,
             active_batch=eff_batch,
             takeover_mode=eff_mode,
+            escape_hotkey=eff_hotkey,
         )
 
     async def send_json(self, websocket: WebSocket, message: dict[str, Any]) -> None:
@@ -128,6 +133,7 @@ class _BrainSessionHub:
         thought_pill: str | None = None,
         active_batch: str | None = None,
         takeover_mode: TakeoverMode | None = None,
+        escape_hotkey: str | None = None,
     ) -> int:
         """Broadcast an authoritative `state_update` snapshot to all authenticated clients."""
         return await self.broadcast(
@@ -135,6 +141,7 @@ class _BrainSessionHub:
                 thought_pill=thought_pill,
                 active_batch=active_batch,
                 takeover_mode=takeover_mode,
+                escape_hotkey=escape_hotkey,
             )
         )
 
@@ -202,11 +209,13 @@ class BrainApp(FastAPI):
         thought_pill: str | None = None,
         active_batch: str | None = None,
         takeover_mode: TakeoverMode | None = None,
+        escape_hotkey: str | None = None,
     ) -> int:
         return await self.hub.broadcast_state(
             thought_pill=thought_pill,
             active_batch=active_batch,
             takeover_mode=takeover_mode,
+            escape_hotkey=escape_hotkey,
         )
 
     async def broadcast_safety_alert(

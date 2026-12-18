@@ -60,6 +60,7 @@ class BatchStepSpec(BaseModel):
     op: BatchStepOp
     target: str | None = None
     repeat: int = Field(default=1, ge=1, le=6)
+    item_slot: int | None = Field(default=None, ge=0, le=9)
     x: float | None = Field(default=None, ge=0.0, le=1000.0)
     y: float | None = Field(default=None, ge=0.0, le=1000.0)
     x1: float | None = Field(default=None, ge=0.0, le=1000.0)

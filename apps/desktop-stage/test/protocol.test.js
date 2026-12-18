@@ -245,7 +245,7 @@ test("state_update validates optional thought_pill, active_batch, and takeover_m
     true
   );
 
-  // Full v2 optional fields populated (manual mode + CJK pill + active_batch)
+  // Full v2 optional fields populated (manual mode + escape_hotkey + CJK pill + active_batch)
   const fullManual = buildEnvelope(
     "state_update",
     {
@@ -253,12 +253,13 @@ test("state_update validates optional thought_pill, active_batch, and takeover_m
       thought_pill: "3-2 稳50利息，先买巴德和璐璐",
       active_batch: "2/4 buy_xp",
       takeover_mode: "manual",
+      escape_hotkey: "Ctrl+Alt+Pause",
     },
     { seq: 2, tsMs: 101 }
   );
   assert.equal(validateMessage(fullManual).valid, true);
 
-  // Nullable thought_pill / active_batch + strict mode
+  // Nullable thought_pill / active_batch / escape_hotkey + strict mode
   const nullableStrict = buildEnvelope(
     "state_update",
     {
@@ -266,10 +267,23 @@ test("state_update validates optional thought_pill, active_batch, and takeover_m
       thought_pill: null,
       active_batch: null,
       takeover_mode: "strict",
+      escape_hotkey: null,
     },
     { seq: 3, tsMs: 102 }
   );
   assert.equal(validateMessage(nullableStrict).valid, true);
+
+  // Reject over-length escape_hotkey (> 32 chars)
+  assert.equal(
+    validateMessage({
+      version: PROTOCOL_VERSION,
+      type: "state_update",
+      seq: 30,
+      ts_ms: 102,
+      payload: { ...basePayload, escape_hotkey: "K".repeat(33) },
+    }).valid,
+    false
+  );
 
   // Exact boundary lengths (including surrogate-pair emoji code points)
   const exactMaxPill = "🎯".repeat(80);
