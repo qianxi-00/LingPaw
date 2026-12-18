@@ -283,6 +283,22 @@
         "state_revision": {
           "type": "integer",
           "minimum": 0
+        },
+        "thought_pill": {
+          "type": ["string", "null"],
+          "maxLength": 80
+        },
+        "active_batch": {
+          "type": ["string", "null"],
+          "maxLength": 64
+        },
+        "takeover_mode": {
+          "type": "string",
+          "enum": ["manual", "strict"]
+        },
+        "escape_hotkey": {
+          "type": ["string", "null"],
+          "maxLength": 32
         }
       }
     },

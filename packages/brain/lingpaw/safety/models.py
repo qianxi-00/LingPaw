@@ -47,6 +47,7 @@ class ActionKind(StrEnum):
 
     TAP = "tap"
     DRAG = "drag"
+    WAIT = "wait"
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,11 @@ class SemanticAction:
     drag_steps: int = 8
     step_delay_s: float = 0.012
     is_resource_or_irreversible: bool = False
+    hold_ms: float = 0.0
+    pickup_hold_ms: float = 0.0
+    drop_hover_ms: float = 0.0
+    wait_ms: float = 0.0
+    batch_step_index: int = 0
 
     def __post_init__(self) -> None:
         if not self.name.strip():
@@ -84,6 +90,16 @@ class SemanticAction:
             raise ValueError("SemanticAction.drag_steps must be >= 1")
         if self.step_delay_s < 0.0:
             raise ValueError("SemanticAction.step_delay_s must be >= 0.0")
+        if self.hold_ms < 0.0:
+            raise ValueError("SemanticAction.hold_ms must be >= 0.0")
+        if self.pickup_hold_ms < 0.0:
+            raise ValueError("SemanticAction.pickup_hold_ms must be >= 0.0")
+        if self.drop_hover_ms < 0.0:
+            raise ValueError("SemanticAction.drop_hover_ms must be >= 0.0")
+        if self.wait_ms < 0.0:
+            raise ValueError("SemanticAction.wait_ms must be >= 0.0")
+        if self.batch_step_index < 0:
+            raise ValueError("SemanticAction.batch_step_index must be >= 0")
         if self.kind is ActionKind.DRAG and (self.end_x is None or self.end_y is None):
             raise ValueError("DRAG actions must specify both end_x and end_y")
 

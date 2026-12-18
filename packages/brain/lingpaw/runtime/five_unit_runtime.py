@@ -33,7 +33,7 @@ from lingpaw.safety.models import (
     StateSnapshot,
     VerifyStatus,
 )
-from lingpaw.safety.native_input_guard import NativeInputGuard
+from lingpaw.safety.native_input_guard import NativeInputGuard, TakeoverMode
 from lingpaw.safety.stop_signal import StopSignal
 from lingpaw.safety.touch_guard import IdempotentTouchGuard
 
@@ -337,7 +337,10 @@ class BrainRuntime:
         mouse_threshold_px: float = 6.0,
         input_poll_interval_ms: int = 15,
         cursor_pos_getter: Callable[[], tuple[int, int] | None] | None = None,
+        takeover_mode: TakeoverMode = "strict",
         tap_hold_s: float = 0.015,
+        min_post_release_gap_s: float = 0.0,
+        local_pre_dispatch_check: Callable[[ActionEnvelope], str | None] | None = None,
         post_verify: Callable[[ActionEnvelope], VerifyStatus] | None = None,
         planner_step: PlannerStep | None = None,
         planner_tick_interval_s: float = 0.05,
@@ -358,7 +361,11 @@ class BrainRuntime:
             mouse_threshold_px=mouse_threshold_px,
             poll_interval_ms=input_poll_interval_ms,
             cursor_pos_getter=cursor_pos_getter,
+            takeover_mode=takeover_mode,
         )
+        self._takeover_mode: TakeoverMode = self._input_guard.takeover_mode
+        self._thought_pill: str | None = None
+        self._active_batch: str | None = None
 
         # Unit 1: AsyncIO heartbeat watchdog
         self._heartbeat_watchdog = HeartbeatWatchdog(
@@ -383,6 +390,8 @@ class BrainRuntime:
             grant_manager=self._grant_manager,
             perception=self._visual_pool,
             tap_hold_s=tap_hold_s,
+            min_post_release_gap_s=min_post_release_gap_s,
+            local_pre_dispatch_check=local_pre_dispatch_check,
             post_verify=post_verify,
         )
 
@@ -436,6 +445,31 @@ class BrainRuntime:
     @property
     def current_phase(self) -> MatchPhase:
         return self._current_phase
+
+    @property
+    def takeover_mode(self) -> TakeoverMode:
+        return self._takeover_mode
+
+    @property
+    def escape_hotkey(self) -> str | None:
+        return self._input_guard.active_escape_hotkey
+
+    @property
+    def thought_pill(self) -> str | None:
+        return self._thought_pill
+
+    @property
+    def active_batch(self) -> str | None:
+        return self._active_batch
+
+    def set_live_status(
+        self,
+        thought_pill: str | None = None,
+        active_batch: str | None = None,
+    ) -> None:
+        """Update the live thought pill and active batch badge pushed to Desktop Stage."""
+        self._thought_pill = thought_pill[:80] if thought_pill is not None else None
+        self._active_batch = active_batch[:64] if active_batch is not None else None
 
     @property
     def is_running(self) -> bool:

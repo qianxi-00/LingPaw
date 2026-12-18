@@ -68,24 +68,37 @@ class SingleConsumerActionExecutor:
         perception: PerceptionProvider,
         *,
         tap_hold_s: float = 0.015,
+        min_post_release_gap_s: float = 0.0,
+        local_pre_dispatch_check: Callable[[ActionEnvelope], str | None] | None = None,
         post_verify: Callable[[ActionEnvelope], VerifyStatus] | None = None,
     ) -> None:
         if tap_hold_s < 0.0:
             raise ValueError("tap_hold_s must be >= 0.0")
+        if min_post_release_gap_s < 0.0:
+            raise ValueError("min_post_release_gap_s must be >= 0.0")
         self._touch_guard = touch_guard
         self._stop = stop_signal
         self._grant_manager = grant_manager
         self._perception = perception
         self._tap_hold_s = tap_hold_s
+        self._min_post_release_gap_s = min_post_release_gap_s
+        self._local_pre_dispatch_check = local_pre_dispatch_check
         self._post_verify = post_verify
 
         self._queue: queue.Queue[_QueuedEnvelope | object] = queue.Queue()
         self._normal_action_timestamps: deque[float] = deque()
+        self._last_touch_up_at: float | None = None
         self._lifecycle_lock = threading.Lock()
         self._shutdown_event = threading.Event()
         self._started_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._thread_ident: int | None = None
+
+    def set_local_pre_dispatch_check(
+        self, check: Callable[[ActionEnvelope], str | None] | None
+    ) -> None:
+        """Update the lightweight local pre-dispatch checker used on batch steps > 0."""
+        self._local_pre_dispatch_check = check
 
     @property
     def thread_ident(self) -> int | None:
@@ -222,6 +235,9 @@ class SingleConsumerActionExecutor:
     def _consume_one(self, env: ActionEnvelope, enqueued_at: float) -> ExecutionRecord:
         thread_ident = threading.get_ident()
 
+        if env.action.kind is ActionKind.WAIT:
+            return self._consume_wait(env, enqueued_at, thread_ident)
+
         # 1. Rolling-window rate limiter wait (interruptible immediately by stop_signal).
         while True:
             pre_reason = self._check_session_grant_ttl(env)
@@ -235,36 +251,49 @@ class SingleConsumerActionExecutor:
             if self._stop.event.wait(timeout=wait_s):
                 return self._make_cancelled_record(env, enqueued_at, "stopped", False, thread_ident)
 
-        # 2. Pre-dispatch re-verification AFTER rate wait (plan §4.2 B, R04).
+        # 2. Pre-dispatch re-verification AFTER rate wait (plan §4.2 B, R04, R-V2-06).
         post_wait_reason = self._check_session_grant_ttl(env)
         if post_wait_reason is not None:
             return self._make_cancelled_record(
                 env, enqueued_at, post_wait_reason, False, thread_ident
             )
 
-        latest_snap = self._perception.get_latest_snapshot()
         fresh_capture_triggered = False
-        if (
-            env.action.is_resource_or_irreversible
-            and (time.monotonic() - latest_snap.captured_at_monotonic)
-            > self.SNAPSHOT_FRESHNESS_LIMIT_S
-        ):
-            fresh_capture_triggered = True
-            latest_snap = self._perception.capture_fresh_snapshot()
-            after_capture_reason = self._check_session_grant_ttl(env)
-            if after_capture_reason is not None:
+        local_check = self._local_pre_dispatch_check
+        if env.action.batch_step_index > 0 and local_check is not None:
+            local_reason = local_check(env)
+            if local_reason is not None:
                 return self._make_cancelled_record(
-                    env, enqueued_at, after_capture_reason, True, thread_ident
+                    env, enqueued_at, local_reason, False, thread_ident
                 )
+            after_local_reason = self._check_session_grant_ttl(env)
+            if after_local_reason is not None:
+                return self._make_cancelled_record(
+                    env, enqueued_at, after_local_reason, False, thread_ident
+                )
+        else:
+            latest_snap = self._perception.get_latest_snapshot()
+            if (
+                env.action.is_resource_or_irreversible
+                and (time.monotonic() - latest_snap.captured_at_monotonic)
+                > self.SNAPSHOT_FRESHNESS_LIMIT_S
+            ):
+                fresh_capture_triggered = True
+                latest_snap = self._perception.capture_fresh_snapshot()
+                after_capture_reason = self._check_session_grant_ttl(env)
+                if after_capture_reason is not None:
+                    return self._make_cancelled_record(
+                        env, enqueued_at, after_capture_reason, True, thread_ident
+                    )
 
-        if latest_snap.phase != env.expected_phase:
-            return self._make_cancelled_record(
-                env, enqueued_at, "stale_phase", fresh_capture_triggered, thread_ident
-            )
-        if not latest_snap.matches_target(env.target_identity):
-            return self._make_cancelled_record(
-                env, enqueued_at, "stale_target", fresh_capture_triggered, thread_ident
-            )
+            if latest_snap.phase != env.expected_phase:
+                return self._make_cancelled_record(
+                    env, enqueued_at, "stale_phase", fresh_capture_triggered, thread_ident
+                )
+            if not latest_snap.matches_target(env.target_identity):
+                return self._make_cancelled_record(
+                    env, enqueued_at, "stale_target", fresh_capture_triggered, thread_ident
+                )
 
         # 3. Atomically claim normal-action rate slot in sole consumer thread, then dispatch.
         dispatched_at = time.monotonic()
@@ -279,7 +308,10 @@ class SingleConsumerActionExecutor:
         except DriverIoError as exc:
             driver_error = str(exc)
         finally:
+            had_active = bool(self._touch_guard.active_contacts)
             cleanup_clean = self._touch_guard.release_all_active()
+            if had_active:
+                self._last_touch_up_at = time.monotonic()
             if not cleanup_clean:
                 self._stop.trigger_stop("fault_touch_release_failed")
                 self._grant_manager.revoke("fault_touch_release_failed")
@@ -332,6 +364,61 @@ class SingleConsumerActionExecutor:
         while self._normal_action_timestamps and self._normal_action_timestamps[0] <= cutoff:
             self._normal_action_timestamps.popleft()
 
+    def _consume_wait(
+        self, env: ActionEnvelope, enqueued_at: float, thread_ident: int
+    ) -> ExecutionRecord:
+        """Execute an interruptible WAIT without touching driver or consuming rate quota."""
+        pre_reason = self._check_session_grant_ttl(env)
+        if pre_reason is not None:
+            return self._make_cancelled_record(env, enqueued_at, pre_reason, False, thread_ident)
+
+        local_check = self._local_pre_dispatch_check
+        if env.action.batch_step_index > 0 and local_check is not None:
+            local_reason = local_check(env)
+            if local_reason is not None:
+                return self._make_cancelled_record(
+                    env, enqueued_at, local_reason, False, thread_ident
+                )
+            after_local_reason = self._check_session_grant_ttl(env)
+            if after_local_reason is not None:
+                return self._make_cancelled_record(
+                    env, enqueued_at, after_local_reason, False, thread_ident
+                )
+
+        dispatched_at = time.monotonic()
+        wait_s = env.action.wait_ms / 1000.0
+        aborted = False
+        if wait_s > 0.0:
+            aborted = self._stop.event.wait(timeout=wait_s)
+        elif self._stop.is_stopped:
+            aborted = True
+        finished_at = time.monotonic()
+
+        if aborted or self._stop.is_stopped:
+            return ExecutionRecord(
+                action_id=env.action_id,
+                status=VerifyStatus.CANCELLED,
+                cancel_reason="stopped",
+                enqueued_at=enqueued_at,
+                dispatched_at=dispatched_at,
+                finished_at=finished_at,
+                fresh_capture_triggered=False,
+                cleanup_clean=True,
+                executor_thread_ident=thread_ident,
+            )
+
+        return ExecutionRecord(
+            action_id=env.action_id,
+            status=VerifyStatus.VERIFIED,
+            cancel_reason=None,
+            enqueued_at=enqueued_at,
+            dispatched_at=dispatched_at,
+            finished_at=finished_at,
+            fresh_capture_triggered=False,
+            cleanup_clean=True,
+            executor_thread_ident=thread_ident,
+        )
+
     def _compute_rate_slot_wait(self, now: float) -> float:
         self._prune_old_timestamps(now)
         interval_wait = 0.0
@@ -340,7 +427,10 @@ class SingleConsumerActionExecutor:
         window_wait = 0.0
         if len(self._normal_action_timestamps) >= self.MAX_ACTIONS_PER_WINDOW:
             window_wait = (self._normal_action_timestamps[0] + self.WINDOW_SECONDS) - now
-        return max(0.0, interval_wait, window_wait)
+        post_release_wait = 0.0
+        if self._last_touch_up_at is not None and self._min_post_release_gap_s > 0.0:
+            post_release_wait = (self._last_touch_up_at + self._min_post_release_gap_s) - now
+        return max(0.0, interval_wait, window_wait, post_release_wait)
 
     def _dispatch_segmented(self, env: ActionEnvelope) -> bool:
         """Execute TAP or segmented DRAG; return ``True`` if aborted early by ``stop_signal``."""
@@ -349,12 +439,14 @@ class SingleConsumerActionExecutor:
             return True
 
         if action.kind is ActionKind.TAP:
+            hold_s = (action.hold_ms / 1000.0) if action.hold_ms > 0.0 else self._tap_hold_s
             self._touch_guard.touch_down_or_move(action.contact, action.x, action.y)
-            if self._tap_hold_s > 0.0 and self._stop.event.wait(timeout=self._tap_hold_s):
+            if hold_s > 0.0 and self._stop.event.wait(timeout=hold_s):
                 return True
             if self._stop.is_stopped:
                 return True
             self._touch_guard.touch_up(action.contact)
+            self._last_touch_up_at = time.monotonic()
             return False
 
         # ActionKind.DRAG
@@ -364,6 +456,10 @@ class SingleConsumerActionExecutor:
         steps = action.drag_steps
 
         self._touch_guard.touch_down_or_move(action.contact, action.x, action.y)
+        if action.pickup_hold_ms > 0.0 and self._stop.event.wait(
+            timeout=action.pickup_hold_ms / 1000.0
+        ):
+            return True
         for step in range(1, steps + 1):
             if action.step_delay_s > 0.0:
                 if self._stop.event.wait(timeout=action.step_delay_s):
@@ -375,9 +471,14 @@ class SingleConsumerActionExecutor:
             iy = round(action.y + (end_y - action.y) * frac)
             self._touch_guard.touch_down_or_move(action.contact, ix, iy)
 
+        if action.drop_hover_ms > 0.0 and self._stop.event.wait(
+            timeout=action.drop_hover_ms / 1000.0
+        ):
+            return True
         if self._stop.is_stopped:
             return True
         self._touch_guard.touch_up(action.contact)
+        self._last_touch_up_at = time.monotonic()
         return False
 
     @staticmethod

@@ -97,10 +97,11 @@ function validateNode(value, schema, rootSchema, pointer, errors) {
   }
 
   if (typeof value === "string") {
-    if (schema.minLength !== undefined && value.length < schema.minLength) {
+    const charLength = Array.from(value).length;
+    if (schema.minLength !== undefined && charLength < schema.minLength) {
       errors.push(`${pointer}: length must be >= ${schema.minLength}`);
     }
-    if (schema.maxLength !== undefined && value.length > schema.maxLength) {
+    if (schema.maxLength !== undefined && charLength > schema.maxLength) {
       errors.push(`${pointer}: length must be <= ${schema.maxLength}`);
     }
     if (schema.pattern !== undefined) {

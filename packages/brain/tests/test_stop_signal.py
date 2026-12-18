@@ -286,7 +286,7 @@ class TestSafetyModels:
             "uncertain",
             "cancelled",
         }
-        assert {k.value for k in ActionKind} == {"tap", "drag"}
+        assert {k.value for k in ActionKind} == {"tap", "drag", "wait"}
 
     def test_semantic_action_validation(self) -> None:
         tap = SemanticAction(kind=ActionKind.TAP, name="buy_shop_0", x=400, y=950)
@@ -299,9 +299,18 @@ class TestSafetyModels:
             y=700,
             end_x=800,
             end_y=500,
+            pickup_hold_ms=130.0,
+            drop_hover_ms=100.0,
+            batch_step_index=1,
             is_resource_or_irreversible=False,
         )
         assert drag.end_x == 800
+        assert drag.pickup_hold_ms == 130.0
+        assert drag.drop_hover_ms == 100.0
+        assert drag.batch_step_index == 1
+
+        wait = SemanticAction(kind=ActionKind.WAIT, name="orb_walk", x=0, y=0, wait_ms=1600.0)
+        assert wait.wait_ms == 1600.0
 
         with pytest.raises(ValueError, match="end_x"):
             SemanticAction(kind=ActionKind.DRAG, name="bad_drag", x=10, y=20)
@@ -311,6 +320,32 @@ class TestSafetyModels:
             SemanticAction(kind=ActionKind.TAP, name="bad_steps", x=10, y=20, drag_steps=0)
         with pytest.raises(ValueError, match="step_delay_s"):
             SemanticAction(kind=ActionKind.TAP, name="bad_delay", x=10, y=20, step_delay_s=-0.1)
+        with pytest.raises(ValueError, match="hold_ms"):
+            SemanticAction(kind=ActionKind.TAP, name="bad_hold", x=10, y=20, hold_ms=-1.0)
+        with pytest.raises(ValueError, match="pickup_hold_ms"):
+            SemanticAction(
+                kind=ActionKind.DRAG,
+                name="bad_pickup",
+                x=10,
+                y=20,
+                end_x=30,
+                end_y=40,
+                pickup_hold_ms=-1.0,
+            )
+        with pytest.raises(ValueError, match="drop_hover_ms"):
+            SemanticAction(
+                kind=ActionKind.DRAG,
+                name="bad_hover",
+                x=10,
+                y=20,
+                end_x=30,
+                end_y=40,
+                drop_hover_ms=-1.0,
+            )
+        with pytest.raises(ValueError, match="wait_ms"):
+            SemanticAction(kind=ActionKind.WAIT, name="bad_wait", x=0, y=0, wait_ms=-1.0)
+        with pytest.raises(ValueError, match="batch_step_index"):
+            SemanticAction(kind=ActionKind.TAP, name="bad_idx", x=10, y=20, batch_step_index=-1)
         with pytest.raises(ValueError, match="name"):
             SemanticAction(kind=ActionKind.TAP, name="  ", x=10, y=20)
 

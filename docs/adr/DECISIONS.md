@@ -42,13 +42,23 @@
   - **战略/战术职责切分（`TurnDirective`）**：LLM（默认走本地网关 `deepseek-v4.1-flash`，同网关支持 Fast/Deep 双档路由）常规每备战回合调用 1–2 次生成回合级 `TurnDirective`（目标棋子、保底金币线、目标等级、站位与穿装意图）及海克斯/转阵抉择；**高频商店刷新、识牌命中判断、前置合法性校验与四态反馈核验（`Verified/Rejected/Uncertain/Cancelled`）全部由本地确定性规则引擎闭环执行**。
   - **网关能力门禁**：图片透传（`image_url`）、原生 `tool_calls`、`thinking` 开关与真实生成延迟分布以 `M0-A` 探针实测报告为准。
 
-## ADR-007：分模式后台办公接管策略
-- **状态**：`Deferred`（2026-12-17，延后至 M5/M6 独立评审）
-- **背景**：后台操控模拟器理论上允许用户在其他窗口正常办公，但在安全机制尚未经过多局实战检验前，放宽物理键鼠拦截边界容易掩盖越权与误操作风险。
-- **决策**：`M0–M4` 严格采取**先严后宽**策略——执行期间任何单次 `Esc`、任意物理按键或物理鼠标位移 `> 6px` 均立即触发全局急停还权。待 `M4` 基础对局稳定性达标后，在 `M5/M6` 单独评估是否引入“仅模拟器焦点接管 / 后台办公豁免”的分模式开关。
+## ADR-007：分模式停机与无干扰逃生热键策略（`--takeover-mode manual|strict`）
+- **状态**：`Accepted`（2026-12-18，由 M4A 实机联调与 v2.0 交叉评审批准升级）
+- **背景**：M4A 实机验证表明，在开发/测试联调阶段启用全局鼠标位移（`> 6px`）与普通按键拦截会因用户在宿主机看日志、聊天或办公而反复误触发急停；但放宽全局鼠标拦截后，仍必须保留不依赖前端渲染进程存活的进程内原生急停逃生通道。
+- **决策**：引入 `--takeover-mode manual|strict` 双模式停机开关，完整保留单消费者限流、`IdempotentTouchGuard`、`HARD_STOPPED` 与单局授权红线：
+  1. **`manual`（测试期默认）**：关闭宿主机全局鼠标位移与普通键盘误停，由 4 重独立硬急停源兜底——Electron 悬浮条显式红色 **「停止 STOP」** 按钮、Python Brain 独立 Win32 消息泵线程通过 `RegisterHotKey` 注册的全局逃生热键 **`Ctrl+Shift+F12`**（占用时自动回退 **`Ctrl+Alt+Pause`** 并告警，`< 1 ms` 无锁直达 `StopSignal`）、`2.5 s` WebSocket 心跳/断连看门狗、以及支付/商城/分解 `HARD_STOPPED`。
+  2. **`strict`**：完整保留 M0-B 验收通过的 Win32 `WM_INPUT` 全局单次 `Esc`、任意物理按键与物理鼠标位移 `> 6px` 立即停机还权策略。
 
 ## ADR-008：单局显式人工授权生命周期与派发前临门状态复核
 - **状态**：`Accepted`（2026-12-17）
 - **决策**：
   1. **单局授权边界**：每次人工授权仅签发覆盖 **1 局** 的 `SingleMatchGrant` 令牌；对局到达 `EndScreen` 返回大厅或中途触发人工接管停机后，立即清除令牌退回 `Idle`，严禁无人值守无限自动续排。
   2. **派发前临门复核（Pre-Dispatch Re-verification）**：单消费者执行队列在滚动限流等待结束后、真正调用触控驱动前，除复核 `session_counter` 外，必须同时校验动作过期时间 `expires_at_monotonic`、最新观测快照阶段 `expected_phase` 与局部 `target_identity`，防止模型推理窗口期内弹出新界面导致过期动作误触。
+
+## ADR-009：Phase 1 v2 双轨异步 + 1–6 步批处理 Agent 架构
+- **状态**：`Accepted`（2026-12-18，详见 [`../plans/phase1-v2-dual-track-agent-plan.md`](../plans/phase1-v2-dual-track-agent-plan.md) `v2.0`）
+- **背景**：M4A 初版实机复盘证实（[`../research/reports/m4a-postmortem-and-video-analysis.md`](../research/reports/m4a-postmortem-and-video-analysis.md)），单动作同步循环丢弃 75% 计划、假阳性 `VERIFIED`、`0/13` 拖拽失败（`0 ms` 起手按住 + `15 ms` 亚帧点击 + 错按端游左侧装备栏建模）及 `981` token 输出膨胀与 FIFO 缓存失效是性能与决策失灵的 ~95% 根因。
+- **决策**：
+  1. **前台快轨 `observe` + `act(plan)` 批处理**：无黑边 `1280×728` + `0..1000` 标尺 + 校准 `4×7`/`B0..B8` 底座圆点叠加；紧凑黄金子集 JSON（~180–230 tok）配合静态 `>= 1,100` tok S19 System Prompt 与只增不删 `MatchPlaybookMemory` 保活 KV 前缀缓存；执行 3 条硬拆批规则（Barrier Ops / 买牌与上阵分离 / `satchel_open` 门控）、Unity 三段拖拽物理 + `min_post_release_gap_s=0.13` 抬手间隙 + 批内 `LocalPreDispatchCheck`。
+  2. **零假阳性 `BatchLedgerVerifier`**：彻底移除无条件 `VERIFIED` 兜底，步间用商店费用框 HSV 饱和度/边缘骤降抗舞台光效，批尾以累计 `ΣΔgold` 对齐逐条归因并区分跨回合发钱跳变；单动作 `SingleActionUncertainGuard` 禁盲目重发同一笔扣费操作但不锁死整回合。
+  3. **后台慢思考轨 `StrategistBackend` 抽象**：定义 2 方法协议（`analyze_combat` / `close`），v2.0 落地 `DirectMagpieStrategist`（`COMBAT` 前 `5 s` 准入、`14 s` 硬超时、离开 `COMBAT` 立即 `task.cancel()`，挂载只读 `search_s19_guide` + `CompGuideSanitizer`），为后续 v2.1 插拔 Codex/Claude Code CLI 或本地 MCP Server 保留零重构扩展位。

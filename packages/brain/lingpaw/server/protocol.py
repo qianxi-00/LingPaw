@@ -20,6 +20,7 @@ PROTOCOL_VERSION: Final[str] = "1.0"
 PROTOCOL_SCHEMA_PATH: Final[Path] = REPO_ROOT / "protocol" / "lingpaw-protocol.v1.json"
 
 SafetySeverity = Literal["paused_unknown", "hard_stopped"]
+TakeoverMode = Literal["manual", "strict"]
 
 
 class ProtocolValidationError(ValueError):
@@ -206,23 +207,34 @@ def build_state_update(
     last_stop_reason: str | None,
     frame_id: int,
     state_revision: int,
+    thought_pill: str | None = None,
+    active_batch: str | None = None,
+    takeover_mode: TakeoverMode | None = None,
+    escape_hotkey: str | None = None,
     ts_ms: int | None = None,
 ) -> dict[str, Any]:
     """Build a Brain -> Stage `state_update` message."""
     safe_reason = last_stop_reason[:200] if last_stop_reason is not None else None
     safe_grant_id = grant_id[:128] if grant_id is not None else None
+    payload: dict[str, Any] = {
+        "phase": phase[:64],
+        "session_counter": session_counter,
+        "grant_active": grant_active,
+        "grant_id": safe_grant_id,
+        "is_stopped": is_stopped,
+        "last_stop_reason": safe_reason,
+        "frame_id": frame_id,
+        "state_revision": state_revision,
+        "thought_pill": thought_pill[:80] if thought_pill is not None else None,
+        "active_batch": active_batch[:64] if active_batch is not None else None,
+    }
+    if takeover_mode is not None:
+        payload["takeover_mode"] = takeover_mode
+    if escape_hotkey is not None:
+        payload["escape_hotkey"] = escape_hotkey[:32]
     return _build_envelope(
         "state_update",
-        {
-            "phase": phase[:64],
-            "session_counter": session_counter,
-            "grant_active": grant_active,
-            "grant_id": safe_grant_id,
-            "is_stopped": is_stopped,
-            "last_stop_reason": safe_reason,
-            "frame_id": frame_id,
-            "state_revision": state_revision,
-        },
+        payload,
         seq=seq,
         ts_ms=ts_ms,
     )
@@ -307,6 +319,7 @@ __all__ = [
     "PROTOCOL_VERSION",
     "ProtocolValidationError",
     "SafetySeverity",
+    "TakeoverMode",
     "build_action_event",
     "build_error",
     "build_heartbeat_ack",

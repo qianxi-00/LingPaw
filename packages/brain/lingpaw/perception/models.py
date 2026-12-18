@@ -43,6 +43,38 @@ class ItemCategory(StrEnum):
     UNKNOWN = "unknown"
 
 
+class BatchStepOp(StrEnum):
+    """Strict allowlist of v2 batch action primitives (R-V2-01, R-V2-12)."""
+
+    SLOT_TAP = "slot_tap"
+    TAP = "tap"
+    DRAG = "drag"
+    WAIT_MS = "wait_ms"
+
+
+class BatchStepSpec(BaseModel):
+    """Single LLM-proposed action step inside a 1..6-step v2 action batch."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    op: BatchStepOp
+    target: str | None = None
+    repeat: int = Field(default=1, ge=1, le=6)
+    item_slot: int | None = Field(default=None, ge=0, le=9)
+    x: float | None = Field(default=None, ge=0.0, le=1000.0)
+    y: float | None = Field(default=None, ge=0.0, le=1000.0)
+    x1: float | None = Field(default=None, ge=0.0, le=1000.0)
+    y1: float | None = Field(default=None, ge=0.0, le=1000.0)
+    x2: float | None = Field(default=None, ge=0.0, le=1000.0)
+    y2: float | None = Field(default=None, ge=0.0, le=1000.0)
+    hold_ms: int = Field(default=70, ge=0, le=5000)
+    pickup_hold_ms: int = Field(default=130, ge=0, le=5000)
+    duration_ms: int = Field(default=380, ge=0, le=5000)
+    drop_hover_ms: int = Field(default=100, ge=0, le=5000)
+    ms: int = Field(default=350, ge=0, le=5000)
+    purpose: str = ""
+
+
 class NormalizedPoint(BaseModel):
     """Resolution-independent `[0.0, 1.0]` point."""
 
@@ -201,6 +233,89 @@ class ObservedGameState(BaseModel):
     sensitive_detected: bool = False
     action_anchors: dict[str, NormalizedPoint] = Field(default_factory=dict)
     summary: str = ""
+
+
+class CompactObservation(BaseModel):
+    """Golden-subset compact v2 observation + 1..6-step batch plan (~180-230 tokens)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    phase: MatchPhase
+    conf: float = Field(..., ge=0.0, le=1.0)
+    round: str | None = None
+    t_rem: float | None = Field(default=None, ge=0.0)
+    gold: int | None = Field(default=None, ge=0)
+    hp: int | None = Field(default=None, ge=0)
+    lvl: int | None = Field(default=None, ge=1, le=10)
+    board_cnt: int | None = Field(default=None, ge=0)
+    satchel_open: bool = False
+    shop_open: bool = True
+    sensitive: bool = False
+    shop: list[str] = Field(default_factory=list)
+    items: list[str] = Field(default_factory=list)
+    choices: list[str] = Field(default_factory=list)
+    pill: str = Field(default="", max_length=40)
+    note_delta: str = Field(default="", max_length=80)
+    steps: list[BatchStepSpec] = Field(default_factory=list, max_length=6)
+    popup_text: str | None = None
+    frame_width: int = Field(default=1920, ge=1)
+    frame_height: int = Field(default=1092, ge=1)
+
+    def parsed_shop_cards(self) -> list[ShopCard]:
+        """Parse compact `["俄洛伊:1", "", ...]` strings into typed `ShopCard` entries."""
+        cards: list[ShopCard] = []
+        for slot_idx, raw in enumerate(self.shop[:5]):
+            text = raw.strip()
+            if not text:
+                cards.append(ShopCard(slot=slot_idx, name="", cost=0, empty=True))
+                continue
+            normalized = text.replace("：", ":")
+            name = normalized
+            cost = 0
+            if ":" in normalized:
+                head, tail = normalized.rsplit(":", 1)
+                head_clean = head.strip()
+                tail_clean = tail.strip().rstrip("gG金")
+                if tail_clean.isdigit():
+                    name = head_clean
+                    cost = int(tail_clean)
+            if not name:
+                cards.append(ShopCard(slot=slot_idx, name="", cost=0, empty=True))
+            else:
+                cards.append(ShopCard(slot=slot_idx, name=name, cost=cost, empty=False))
+        return cards
+
+    def to_observed_game_state(self) -> ObservedGameState:
+        """Convert this compact observation to a full M2 `ObservedGameState`."""
+        item_slots = [
+            ItemSlot(slot=idx, name=raw.strip(), category=ItemCategory.UNKNOWN)
+            for idx, raw in enumerate(self.items[:10])
+            if raw.strip()
+        ]
+        choice_cards = [
+            ChoiceCard(index=idx, title=raw.strip())
+            for idx, raw in enumerate(self.choices[:6])
+            if raw.strip()
+        ]
+        return ObservedGameState(
+            phase=self.phase,
+            confidence=self.conf,
+            frame_width=self.frame_width,
+            frame_height=self.frame_height,
+            stage_round=self.round,
+            t_rem_seconds=self.t_rem,
+            gold=self.gold,
+            hp=self.hp,
+            level=self.lvl,
+            board_count=self.board_cnt,
+            shop_open=self.shop_open,
+            shop_cards=self.parsed_shop_cards(),
+            item_slots=item_slots,
+            choice_cards=choice_cards,
+            popup_text=self.popup_text,
+            sensitive_detected=self.sensitive,
+            summary=self.pill,
+        )
 
 
 class CompGuide(BaseModel):
@@ -369,10 +484,13 @@ def build_state_snapshot(
 
 
 __all__ = [
+    "BatchStepOp",
+    "BatchStepSpec",
     "BoardUnit",
     "ButtonLayout",
     "ChoiceCard",
     "CompGuide",
+    "CompactObservation",
     "DEFAULT_PROFILES_DIR",
     "DEFAULT_RULES_SNAPSHOT_PATH",
     "DEFAULT_SLOT_MAP_PATH",
