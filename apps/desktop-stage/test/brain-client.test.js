@@ -18,10 +18,16 @@ const { BrainClient, assertLoopbackWsUrl } = require("../src/brain-client");
 const {
   BAR_WIDTH,
   BAR_HEIGHT,
+  ALERT_HEIGHT,
   WINDOW_WEB_PREFERENCES,
   buildWindowOptions,
   createControlBarWindow,
 } = require("../src/main");
+const {
+  isHardStoppedPhase,
+  formatTakeoverMode,
+  formatPillState,
+} = require("../src/renderer");
 
 async function startMockBrainServer({ token, tamperAckHmac = false }) {
   const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
@@ -143,6 +149,14 @@ async function startMockBrainServer({ token, tamperAckHmac = false }) {
       assert.ok(activeSocket, "expected active client socket");
       return sendToClient(activeSocket, "action_event", payload);
     },
+    pushState(payload) {
+      assert.ok(activeSocket, "expected active client socket");
+      return sendToClient(activeSocket, "state_update", payload);
+    },
+    pushRaw(rawObj) {
+      assert.ok(activeSocket, "expected active client socket");
+      activeSocket.send(JSON.stringify(rawObj));
+    },
     async close() {
       for (const client of wss.clients) {
         client.terminate();
@@ -222,6 +236,26 @@ test("BrainClient full lifecycle: handshake, heartbeat, grant, alert, resume, st
     client.resumeFromPause("checked_by_operator");
     const [resumedState] = await resumedStatePromise;
     assert.equal(resumedState.phase, "PVP_Prep");
+
+    // state_update with v2 optional thought_pill, active_batch, takeover_mode
+    const livePillPromise = once(client, "state_update");
+    server.pushState({
+      phase: "PVP_Prep",
+      session_counter: 3,
+      grant_active: true,
+      grant_id: "grant-test-01",
+      is_stopped: false,
+      last_stop_reason: null,
+      frame_id: 4,
+      state_revision: 4,
+      thought_pill: "3-2 稳50利息，先买巴德和璐璐",
+      active_batch: "2/4 buy_xp",
+      takeover_mode: "manual",
+    });
+    const [livePillState] = await livePillPromise;
+    assert.equal(livePillState.thought_pill, "3-2 稳50利息，先买巴德和璐璐");
+    assert.equal(livePillState.active_batch, "2/4 buy_xp");
+    assert.equal(livePillState.takeover_mode, "manual");
 
     // emergency_stop
     const stoppedStatePromise = once(client, "state_update");
@@ -315,16 +349,67 @@ test("BrainClient fails handshake cleanly when Brain rejects wrong owner token",
   }
 });
 
-test("src/main.js enforces setContentProtection(true) and sandboxed webPreferences", () => {
-  assert.equal(BAR_WIDTH, 560);
-  assert.equal(BAR_HEIGHT, 84);
+test("BrainClient rejects state_update with unknown extra property", async () => {
+  const token = "mock-brain-owner-token-schema-guard";
+  const server = await startMockBrainServer({ token });
+  const client = new BrainClient({
+    url: server.url,
+    ownerToken: token,
+    heartbeatIntervalMs: 5000,
+  });
+
+  let receivedState = false;
+  client.on("state_update", () => {
+    receivedState = true;
+  });
+
+  try {
+    const connectedPromise = once(client, "connected");
+    client.connect();
+    await connectedPromise;
+
+    const schemaErrPromise = new Promise((resolve) => client.once("error", resolve));
+    server.pushRaw({
+      version: "1.0",
+      type: "state_update",
+      seq: 99,
+      ts_ms: Date.now(),
+      payload: {
+        phase: "PVP_Prep",
+        session_counter: 1,
+        grant_active: true,
+        grant_id: "grant-1",
+        is_stopped: false,
+        last_stop_reason: null,
+        frame_id: 5,
+        state_revision: 5,
+        thought_pill: "ok",
+        active_batch: "1/2 buy_xp",
+        takeover_mode: "manual",
+        unexpected_key: 42,
+      },
+    });
+
+    const err = await schemaErrPromise;
+    assert.equal(err.code, "SCHEMA_INVALID");
+    assert.equal(receivedState, false);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("src/main.js enforces 640x108 bar, setContentProtection(true), and sandboxed webPreferences", () => {
+  assert.equal(BAR_WIDTH, 640);
+  assert.equal(BAR_HEIGHT, 108);
+  assert.equal(ALERT_HEIGHT, 200);
   assert.equal(WINDOW_WEB_PREFERENCES.contextIsolation, true);
   assert.equal(WINDOW_WEB_PREFERENCES.nodeIntegration, false);
   assert.equal(WINDOW_WEB_PREFERENCES.sandbox, true);
 
   const opts = buildWindowOptions();
-  assert.equal(opts.width, 560);
-  assert.equal(opts.height, 84);
+  assert.equal(opts.width, 640);
+  assert.equal(opts.height, 108);
   assert.equal(opts.frame, false);
   assert.equal(opts.alwaysOnTop, true);
   assert.equal(opts.webPreferences.contextIsolation, true);
@@ -357,4 +442,40 @@ test("src/main.js enforces setContentProtection(true) and sandboxed webPreferenc
   assert.match(mainSource, /contextIsolation:\s*true/);
   assert.match(mainSource, /nodeIntegration:\s*false/);
   assert.match(mainSource, /sandbox:\s*true/);
+});
+
+test("src/renderer.js normalizes hard_stopped/HardStopped and formats takeover mode & thought pill", () => {
+  assert.equal(isHardStoppedPhase("HardStopped"), true);
+  assert.equal(isHardStoppedPhase("hard_stopped"), true);
+  assert.equal(isHardStoppedPhase("HARD_STOPPED"), true);
+  assert.equal(isHardStoppedPhase("Stopped"), false);
+  assert.equal(isHardStoppedPhase(null), false);
+
+  assert.equal(formatTakeoverMode("manual").text, "MANUAL [Ctrl+Shift+F12]");
+  assert.equal(formatTakeoverMode("strict").text, "STRICT");
+  assert.equal(formatTakeoverMode(null).text, "MODE --");
+
+  const activePill = formatPillState({
+    connected: true,
+    phase: "PVP_Prep",
+    session_counter: 2,
+    is_stopped: false,
+    thought_pill: "3-2 稳50利息，先买巴德和璐璐",
+    active_batch: "2/4 buy_xp",
+    takeover_mode: "manual",
+  });
+  assert.equal(activePill.batchText, "[2/4 buy_xp]");
+  assert.equal(activePill.text, "3-2 稳50利息，先买巴德和璐璐");
+
+  const hardStoppedPill = formatPillState({
+    connected: true,
+    phase: "hard_stopped",
+    session_counter: 3,
+    is_stopped: false,
+    last_stop_reason: "payment_screen",
+    thought_pill: "should be hidden",
+    active_batch: "1/2 buy_xp",
+  });
+  assert.equal(hardStoppedPill.batchText, "");
+  assert.match(hardStoppedPill.text, /已急停 \(payment_screen\)/);
 });

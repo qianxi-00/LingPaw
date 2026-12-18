@@ -3,9 +3,9 @@
 const path = require("node:path");
 const { BrainClient, DEFAULT_BRAIN_URL } = require("./brain-client");
 
-const BAR_WIDTH = 560;
-const BAR_HEIGHT = 84;
-const ALERT_HEIGHT = 176;
+const BAR_WIDTH = 640;
+const BAR_HEIGHT = 108;
+const ALERT_HEIGHT = 200;
 
 const WINDOW_WEB_PREFERENCES = Object.freeze({
   preload: path.join(__dirname, "preload.js"),
@@ -25,6 +25,7 @@ function buildWindowOptions(overrides = {}) {
     minimizable: false,
     fullscreenable: false,
     backgroundColor: "#121722",
+    opacity: 0.94,
     title: "LingPaw Stage",
     ...overrides,
     webPreferences: {
@@ -57,6 +58,9 @@ function startDesktopStage() {
     last_stop_reason: null,
     frame_id: 0,
     state_revision: 0,
+    thought_pill: null,
+    active_batch: null,
+    takeover_mode: null,
     error: null,
   };
 
@@ -119,6 +123,14 @@ function startDesktopStage() {
       latestState = {
         ...latestState,
         ...payload,
+        thought_pill:
+          payload.thought_pill !== undefined ? payload.thought_pill : null,
+        active_batch:
+          payload.active_batch !== undefined ? payload.active_batch : null,
+        takeover_mode:
+          payload.takeover_mode !== undefined
+            ? payload.takeover_mode
+            : latestState.takeover_mode,
         connected: true,
         error: null,
       };
@@ -150,6 +162,8 @@ function startDesktopStage() {
         ...latestState,
         connected: false,
         phase: "Disconnected",
+        thought_pill: null,
+        active_batch: null,
       };
       pushToRenderer("lingpaw:state", latestState);
     });

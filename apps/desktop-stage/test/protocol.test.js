@@ -226,3 +226,123 @@ test("validates all 11 protocol message types and rejects additionalProperties",
     ProtocolValidationError
   );
 });
+
+test("state_update validates optional thought_pill, active_batch, and takeover_mode strictly", () => {
+  const basePayload = {
+    phase: "PVP_Prep",
+    session_counter: 4,
+    grant_active: true,
+    grant_id: "grant-v2-01",
+    is_stopped: false,
+    last_stop_reason: null,
+    frame_id: 108,
+    state_revision: 12,
+  };
+
+  // Optional fields omitted (backwards-compatible)
+  assert.equal(
+    validateMessage(buildEnvelope("state_update", basePayload, { seq: 1, tsMs: 100 })).valid,
+    true
+  );
+
+  // Full v2 optional fields populated (manual mode + CJK pill + active_batch)
+  const fullManual = buildEnvelope(
+    "state_update",
+    {
+      ...basePayload,
+      thought_pill: "3-2 稳50利息，先买巴德和璐璐",
+      active_batch: "2/4 buy_xp",
+      takeover_mode: "manual",
+    },
+    { seq: 2, tsMs: 101 }
+  );
+  assert.equal(validateMessage(fullManual).valid, true);
+
+  // Nullable thought_pill / active_batch + strict mode
+  const nullableStrict = buildEnvelope(
+    "state_update",
+    {
+      ...basePayload,
+      thought_pill: null,
+      active_batch: null,
+      takeover_mode: "strict",
+    },
+    { seq: 3, tsMs: 102 }
+  );
+  assert.equal(validateMessage(nullableStrict).valid, true);
+
+  // Exact boundary lengths (including surrogate-pair emoji code points)
+  const exactMaxPill = "🎯".repeat(80);
+  const exactMaxBatch = "b".repeat(64);
+  assert.equal(
+    validateMessage(
+      buildEnvelope(
+        "state_update",
+        {
+          ...basePayload,
+          thought_pill: exactMaxPill,
+          active_batch: exactMaxBatch,
+          takeover_mode: "manual",
+        },
+        { seq: 4, tsMs: 103 }
+      )
+    ).valid,
+    true
+  );
+
+  // Reject over-length thought_pill (> 80 chars)
+  assert.equal(
+    validateMessage({
+      version: PROTOCOL_VERSION,
+      type: "state_update",
+      seq: 5,
+      ts_ms: 104,
+      payload: { ...basePayload, thought_pill: "a".repeat(81) },
+    }).valid,
+    false
+  );
+
+  // Reject over-length active_batch (> 64 chars)
+  assert.equal(
+    validateMessage({
+      version: PROTOCOL_VERSION,
+      type: "state_update",
+      seq: 6,
+      ts_ms: 105,
+      payload: { ...basePayload, active_batch: "b".repeat(65) },
+    }).valid,
+    false
+  );
+
+  // Reject invalid takeover_mode enum or null
+  for (const badMode of ["auto", "MANUAL", null, 1]) {
+    assert.equal(
+      validateMessage({
+        version: PROTOCOL_VERSION,
+        type: "state_update",
+        seq: 7,
+        ts_ms: 106,
+        payload: { ...basePayload, takeover_mode: badMode },
+      }).valid,
+      false
+    );
+  }
+
+  // Reject unknown extra keys (additionalProperties: false still enforced)
+  assert.equal(
+    validateMessage({
+      version: PROTOCOL_VERSION,
+      type: "state_update",
+      seq: 8,
+      ts_ms: 107,
+      payload: {
+        ...basePayload,
+        thought_pill: "ok",
+        active_batch: "1/2 buy_xp",
+        takeover_mode: "manual",
+        unknown_extra_field: "must_fail",
+      },
+    }).valid,
+    false
+  );
+});

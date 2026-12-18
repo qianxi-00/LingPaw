@@ -3,8 +3,8 @@
 > **维护铁律**：每次会话开工第一顺位先读本文件；每完成一个里程碑、新增权威文件或敲定关键决策，必须先更新本文件再结束交接。
 
 - **最后更新**：2026-12-18
-- **当前阶段**：`Phase 1 · v2 Step 0 基线就绪 → Step 1 双轨批处理离线重构中`
-- **当前活跃分支**：`feat/v2-dual-track-batch-agent`（自干净 `dev` `4db4341` 检出；`feat/m4a-live-match` 已归档于 `25af36f` 且**未合入 `dev`**；远程：`https://github.com/qianxi-00/LingPaw`）
+- **当前阶段**：`Phase 1 · v2 Step 1 离线核心实现与全量门禁通过 → 进入 Step 2（2 分钟上机手脚物理冒烟）`
+- **当前活跃分支**：`feat/v2-dual-track-batch-agent`（自干净 `dev` `4db4341` 检出，待 Step 2 + Step 3 通过后再合入 `dev`；`feat/m4a-live-match` 已归档于 `25af36f` 且**未合入 `dev`**；远程：`https://github.com/qianxi-00/LingPaw`）
 - **目标对局版本与模式**：国服《金铲铲之战》（`com.tencent.jkchess`）**「棱彩音乐盛典」（2026-12-03 开启 / S19 Prismatic Tour）— 匹配 · 标准匹配**
 - **阶段目标（MVP 北极星）**：Windows 10/11 + MuMu 模拟器 12 下，在单局显式人工授权前提下，LingPaw 安全受控、低成本独立打完《金铲铲之战》完整对局并挂载基础陪伴/急停舞台。
 
@@ -82,11 +82,13 @@ Python + Electron 跨进程实连与双端门禁 100% 通过（Python `pytest` *
 - [x] **M4A 初版实机复盘与视频/上游拆解归档**（[`docs/research/reports/m4a-postmortem-and-video-analysis.md`](../research/reports/m4a-postmortem-and-video-analysis.md)）：
   - **结论**：M4A 初版实机验收**未通过**（暂不合入 `dev`）。约 **95%** 为软件架构与代码缺陷，仅 ~5% 为模拟器触控参数（原视频 OpenAI Skydive 同样跑在 macOS + BlueStacks Air 安卓模拟器上）。
   - **核心实锤根因**：`verifier.py` 假阳性 `VERIFIED`（`carousel_move`/`collect_orb`/`inspect_point` 无条件盖章）、`15 ms` 亚帧点击与 `0 ms` 起手按住拖拽致 `0 / 13` 拖拽失败、错按端游 TFT 建模左侧 10 格装备栏、单步循环丢弃 75% 计划致 5 分钟 47 次调用仅 9 次有效、`UncertainTracker` 连锁自锁 3/4 备战回合、981 输出 token 膨胀与 FIFO 滑窗破坏 KV 缓存（88%→33%）、以及测试期宿主机鼠标移动反复误触发急停。
-- [x] **v2.0 交叉评审定稿与 Step 0 基线切换**（[`docs/plans/phase1-v2-dual-track-agent-plan.md`](../plans/phase1-v2-dual-track-agent-plan.md)、[`docs/adr/DECISIONS.md`](../adr/DECISIONS.md)）：已更新 ADR-007（`--takeover-mode manual|strict` + `Ctrl+Shift+F12` 逃生热键）并新增 ADR-009（双轨异步 + 1–6 步批处理与 `StrategistBackend` 抽象）；`feat/m4a-live-match` 归档于 `25af36f`（未合入 `dev`），自 `dev`（`4db4341`）切出 `feat/v2-dual-track-batch-agent` 并锁定 `jcc_16_9.json`（含 `satchel` 与 `choice_upper_box`）、`lingpaw-protocol.v1.json` 可选胶囊字段与 `safety/models.py` 触控物理字段。
+- [x] **v2 Step 0 基线与 Step 1 离线核心实现全量通过**（`feat/v2-dual-track-batch-agent`，[`docs/plans/phase1-v2-dual-track-agent-plan.md`](../plans/phase1-v2-dual-track-agent-plan.md)、[`docs/adr/DECISIONS.md`](../adr/DECISIONS.md)）：
+  - **门禁全绿**：Python `pytest` **164 passed（连续 2 次全绿，零抖动）**、`ruff` 0 告警、`mypy --strict` **38 文件 0 错**；Electron `pnpm test` **13 passed**；Python↔Node 协议校验与 `setContentProtection(true)` 沙箱审计通过，全部 `R-V2-01 ~ R-V2-12` 落地核验无遗漏。
+  - **核心交付**：ADR-007（`--takeover-mode manual|strict` + Win32 `RegisterHotKey` `Ctrl+Shift+F12` / `Ctrl+Alt+Pause` 回退逃生热键）与 ADR-009（双轨异步 + 1–6 步批处理）；Unity 三段拖拽物理（`130/380/100ms`、`250ms` 穿装）+ `70ms` 点击 + `min_post_release_gap_s=0.13` + `WAIT` 零配额 + `LocalPreDispatchCheck`；无黑边 `1280×728` 标尺与 `4×7`/`B0..B8` 底座圆点 + 静态 `>1,200` tok S19 Prompt + 只增不删 `MatchPlaybookMemory`；`BatchTranslator`/`BatchRunner`（3 条硬拆批规则 + `satchel_open` 门控 + `y∈[250,460]` 选牌夹紧 + 法球越球/选秀切线提前量）、零假阳性 `BatchLedgerVerifier` + `SingleActionUncertainGuard`、`DirectMagpieStrategist` + 只读 `search_s19_guide`（`COMBAT` 前 `5s` 准入、离战 `task.cancel()`）、`v2_loop.py`、`m4_mechanics_smoke.py` 及 Electron `640×108` 实时思考胶囊控制条。
 
 ---
 
 ## 下一步执行计划（按 [`docs/plans/phase1-v2-dual-track-agent-plan.md`](../plans/phase1-v2-dual-track-agent-plan.md) §7 推进）
 
-1. **Step 1 · v2 并行重构与离线门禁（当前进行中）**：在 `feat/v2-dual-track-batch-agent` 并行落地手脚物理与逃生热键（`@v2-safety`）、`1280×728` 标尺圆点与只增不删缓存观测（`@v2-vision`）、Electron 实时思考胶囊条（`@v2-stage`）、批处理执行/零假阳性账本核验/双轨慢思考（`@v2-agent`）与全量只读终验（`@v2-verifier`）。
-2. **Step 2 · 上机 2 分钟「手脚物理冒烟」→ Step 3 · M4A 正式首局闭环**：在真实对局前 2 分钟实证 5 项物理基本功 100% 生效且假 `VERIFIED = 0`，随后经按钮授权跑通首局并合入 `dev`。
+1. **Step 2 · 2 分钟上机「手脚物理冒烟」（下一步）**：运行 `lingpaw/drivers/m4_mechanics_smoke.py`（挂载完整安全执行器与 `manual` 按钮/`Ctrl+Shift+F12` 逃生热键），在实机前 2 分钟逐项实证 `buy_xp repeat=4`、拖拽上阵、展开装备包悬停穿装、越球偏移捡法球与 3/4/5 选 1 上半区点击 100% 生效且假 `VERIFIED = 0`，归档 `m4a-mechanics-smoke-report.md`。
+2. **Step 3 · M4A 正式首局端到端闭环**：启动 Brain WS + Electron 实时思考胶囊条，经人工点击「授权一局」打完一整把 S19 标准匹配并自动吊销授权归回 `Idle`，达成门禁后归档 `m4a-v2-first-match-report.md` 再合入 `dev`。

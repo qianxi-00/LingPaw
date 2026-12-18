@@ -18,37 +18,44 @@
 
     body {
       font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
-      background: #121722;
+      background: #101520;
       color: #edf2f7;
       overflow: hidden;
-      width: 560px;
+      width: 640px;
     }
 
     .bar {
       display: flex;
-      align-items: center;
+      flex-direction: column;
       justify-content: space-between;
-      gap: 10px;
-      height: 84px;
+      gap: 8px;
+      width: 640px;
+      height: 108px;
       padding: 10px 14px;
-      border: 1px solid #283347;
+      border: 1px solid rgba(148, 163, 184, 0.22);
       border-radius: 10px;
-      background: linear-gradient(180deg, #1a2233 0%, #121722 100%);
+      background: linear-gradient(
+        180deg,
+        rgba(26, 35, 52, 0.96) 0%,
+        rgba(15, 21, 34, 0.98) 100%
+      );
       -webkit-app-region: drag;
     }
 
-    .status-block {
+    .top-row {
       display: flex;
-      flex-direction: column;
-      gap: 6px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
       min-width: 0;
-      flex: 1;
     }
 
     .status-row {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 7px;
+      min-width: 0;
+      flex: 1;
       flex-wrap: nowrap;
     }
 
@@ -63,19 +70,20 @@
 
     .dot.connected {
       background: #22c55e;
-      box-shadow: 0 0 8px rgba(34, 197, 94, 0.7);
+      box-shadow: 0 0 8px rgba(34, 197, 94, 0.75);
     }
 
     .dot.stopped {
       background: #ef4444;
-      box-shadow: 0 0 8px rgba(239, 68, 68, 0.8);
+      box-shadow: 0 0 8px rgba(239, 68, 68, 0.85);
     }
 
     .title {
       font-size: 13px;
       font-weight: 700;
-      letter-spacing: 0.4px;
+      letter-spacing: 0.3px;
       color: #f8fafc;
+      flex-shrink: 0;
     }
 
     .badge {
@@ -87,16 +95,21 @@
       font-weight: 600;
       white-space: nowrap;
       border: 1px solid transparent;
+      flex-shrink: 0;
     }
 
     .badge-phase {
-      background: #1e293b;
+      background: rgba(30, 41, 59, 0.92);
       color: #93c5fd;
-      border-color: #334155;
+      border-color: rgba(51, 65, 85, 0.9);
+      max-width: 120px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      display: inline-block;
     }
 
     .badge-grant-off {
-      background: #1f2430;
+      background: rgba(31, 36, 48, 0.9);
       color: #94a3b8;
       border-color: #334155;
     }
@@ -107,12 +120,28 @@
       border-color: rgba(34, 197, 94, 0.45);
     }
 
-    .meta-line {
-      font-size: 11px;
+    .badge-mode-manual {
+      background: rgba(245, 158, 11, 0.16);
+      color: #fcd34d;
+      border-color: rgba(245, 158, 11, 0.42);
+      font-family: Consolas, "Cascadia Mono", monospace;
+      font-size: 10.5px;
+    }
+
+    .badge-mode-strict {
+      background: rgba(56, 189, 248, 0.16);
+      color: #7dd3fc;
+      border-color: rgba(56, 189, 248, 0.42);
+      font-family: Consolas, "Cascadia Mono", monospace;
+      font-size: 10.5px;
+    }
+
+    .badge-mode-unknown {
+      background: rgba(51, 65, 85, 0.45);
       color: #94a3b8;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      border-color: rgba(71, 85, 105, 0.65);
+      font-family: Consolas, "Cascadia Mono", monospace;
+      font-size: 10.5px;
     }
 
     .actions {
@@ -129,7 +158,7 @@
       font-family: inherit;
       font-weight: 700;
       cursor: pointer;
-      transition: transform 0.08s ease, opacity 0.15s ease;
+      transition: transform 0.08s ease, opacity 0.15s ease, background 0.15s ease;
     }
 
     button:active:not(:disabled) {
@@ -142,7 +171,7 @@
     }
 
     .btn-grant {
-      padding: 10px 12px;
+      padding: 8px 11px;
       font-size: 12px;
       background: #2563eb;
       color: #ffffff;
@@ -153,15 +182,70 @@
     }
 
     .btn-stop {
-      padding: 10px 14px;
-      font-size: 13px;
-      background: #dc2626;
+      padding: 8px 14px;
+      font-size: 12.5px;
+      background: #ef4444;
       color: #ffffff;
-      box-shadow: 0 0 12px rgba(220, 38, 38, 0.45);
+      box-shadow: 0 0 12px rgba(239, 68, 68, 0.55);
     }
 
     .btn-stop:hover:not(:disabled) {
-      background: #b91c1c;
+      background: #dc2626;
+    }
+
+    .pill-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      height: 34px;
+      padding: 0 12px;
+      border-radius: 999px;
+      background: rgba(9, 13, 22, 0.72);
+      border: 1px solid rgba(99, 102, 241, 0.28);
+    }
+
+    .pill-row.pill-error,
+    .pill-row.pill-stopped {
+      border-color: rgba(239, 68, 68, 0.48);
+      background: rgba(45, 16, 22, 0.75);
+    }
+
+    .batch-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-family: Consolas, "Cascadia Mono", monospace;
+      font-size: 11px;
+      font-weight: 700;
+      color: #c7d2fe;
+      background: rgba(79, 70, 229, 0.34);
+      border: 1px solid rgba(129, 140, 248, 0.45);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .batch-badge[hidden] {
+      display: none;
+    }
+
+    .thought-text {
+      font-size: 12px;
+      color: #e2e8f0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .thought-text.muted {
+      color: #94a3b8;
+    }
+
+    .thought-text.danger {
+      color: #fecaca;
     }
 
     .alert-banner {
@@ -233,18 +317,22 @@
 </head>
 <body>
   <div class="bar" id="control-bar">
-    <div class="status-block">
+    <div class="top-row">
       <div class="status-row">
         <span class="dot" id="conn-dot" title="连接状态"></span>
         <span class="title">LingPaw</span>
         <span class="badge badge-phase" id="phase-badge">Disconnected</span>
         <span class="badge badge-grant-off" id="grant-badge">未授权</span>
+        <span class="badge badge-mode-unknown" id="mode-badge">MODE --</span>
       </div>
-      <div class="meta-line" id="meta-line">等待连接 Brain (ws://127.0.0.1:8765/v1/session) · Esc 随时急停</div>
+      <div class="actions">
+        <button class="btn-grant" id="btn-grant" type="button" disabled>授权一局</button>
+        <button class="btn-stop" id="btn-stop" type="button">停止 STOP</button>
+      </div>
     </div>
-    <div class="actions">
-      <button class="btn-grant" id="btn-grant" type="button" disabled>授权一局</button>
-      <button class="btn-stop" id="btn-stop" type="button">急停 STOP</button>
+    <div class="pill-row" id="pill-row">
+      <span class="batch-badge" id="batch-badge" hidden></span>
+      <span class="thought-text muted" id="thought-text">等待连接 Brain (127.0.0.1:8765)</span>
     </div>
   </div>
 

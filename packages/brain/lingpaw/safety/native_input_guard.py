@@ -9,11 +9,13 @@ import sys
 import threading
 from collections.abc import Callable
 from ctypes import wintypes
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from lingpaw.safety.stop_signal import StopSignal
 
 logger = logging.getLogger(__name__)
+
+TakeoverMode = Literal["manual", "strict"]
 
 # Win32 window & message constants
 HWND_MESSAGE: Final[int] = -3
@@ -24,6 +26,16 @@ WM_INPUT: Final[int] = 0x00FF
 WM_KEYDOWN: Final[int] = 0x0100
 WM_SYSKEYDOWN: Final[int] = 0x0104
 WM_TIMER: Final[int] = 0x0113
+WM_HOTKEY: Final[int] = 0x0312
+
+# Global escape hotkey constants (ADR-007, R-V2-11)
+MOD_ALT: Final[int] = 0x0001
+MOD_CONTROL: Final[int] = 0x0002
+MOD_SHIFT: Final[int] = 0x0004
+MOD_NOREPEAT: Final[int] = 0x4000
+VK_PAUSE: Final[int] = 0x13
+VK_F12: Final[int] = 0x7B
+ESCAPE_HOTKEY_ID: Final[int] = 1
 
 # Raw Input constants
 RID_INPUT: Final[int] = 0x10000003
@@ -384,6 +396,17 @@ class _Win32Api:
         u32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
         u32.GetCursorPos.restype = wintypes.BOOL
 
+        u32.RegisterHotKey.argtypes = [
+            wintypes.HWND,
+            ctypes.c_int,
+            wintypes.UINT,
+            wintypes.UINT,
+        ]
+        u32.RegisterHotKey.restype = wintypes.BOOL
+
+        u32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.UnregisterHotKey.restype = wintypes.BOOL
+
     def get_cursor_pos(self) -> tuple[int, int] | None:
         point = wintypes.POINT()
         if not self.user32.GetCursorPos(ctypes.byref(point)):
@@ -407,10 +430,14 @@ class NativeInputGuard:
         mouse_threshold_px: float = 6.0,
         poll_interval_ms: int = 15,
         cursor_pos_getter: Callable[[], tuple[int, int] | None] | None = None,
+        takeover_mode: TakeoverMode = "strict",
     ) -> None:
         if poll_interval_ms <= 0:
             raise ValueError(f"poll_interval_ms must be > 0, got {poll_interval_ms}")
+        if takeover_mode not in ("manual", "strict"):
+            raise ValueError(f"takeover_mode must be 'manual' or 'strict', got {takeover_mode!r}")
         self._stop_signal = stop_signal
+        self._takeover_mode: TakeoverMode = takeover_mode
         self._detector = PhysicalInputDetector(mouse_threshold_px=mouse_threshold_px)
         self._poll_interval_ms = poll_interval_ms
         self._win32 = _Win32Api()
@@ -421,6 +448,7 @@ class NativeInputGuard:
         self._thread_ident: int | None = None
         self._win32_tid: int | None = None
         self._hwnd: int | None = None
+        self._active_escape_hotkey: str | None = None
         self._ready_event = threading.Event()
         self._startup_error: BaseException | None = None
 
@@ -430,6 +458,15 @@ class NativeInputGuard:
         self._raw_size = wintypes.UINT(_RAW_BUFFER_BYTES)
         self._wndproc_cb: Any = None
         self._window_destroyed = False
+
+    @property
+    def takeover_mode(self) -> TakeoverMode:
+        return self._takeover_mode
+
+    @property
+    def active_escape_hotkey(self) -> str | None:
+        with self._lifecycle_lock:
+            return self._active_escape_hotkey
 
     @property
     def detector(self) -> PhysicalInputDetector:
@@ -459,6 +496,7 @@ class NativeInputGuard:
             self._thread_ident = None
             self._win32_tid = None
             self._hwnd = None
+            self._active_escape_hotkey = None
             thread = threading.Thread(
                 target=self._pump_loop,
                 name="lingpaw-native-input-guard",
@@ -477,7 +515,10 @@ class NativeInputGuard:
             raise RuntimeError(f"NativeInputGuard startup failed: {err}") from err
 
     def arm(self, anchor_pos: tuple[int, int] | None = None) -> None:
-        """Arm physical takeover detection and lock initial cursor anchor."""
+        """Arm takeover detection (`strict`: lock cursor anchor; `manual`: no cursor polling)."""
+        if self._takeover_mode == "manual":
+            self._detector.arm(anchor_pos=None)
+            return
         if anchor_pos is None:
             anchor_pos = self._cursor_pos_getter()
         self._detector.arm(anchor_pos=anchor_pos)
@@ -513,6 +554,7 @@ class NativeInputGuard:
                 self._thread_ident = None
                 self._win32_tid = None
                 self._hwnd = None
+                self._active_escape_hotkey = None
         return stopped
 
     def __enter__(self) -> NativeInputGuard:
@@ -529,20 +571,34 @@ class NativeInputGuard:
             self._detector.disarm()
         return reason
 
+    def dispatch_hotkey(self, hotkey_id: int = ESCAPE_HOTKEY_ID) -> str | None:
+        """Handle a Win32 `WM_HOTKEY` escape event and immediately trigger `StopSignal`."""
+        if hotkey_id != ESCAPE_HOTKEY_ID:
+            return None
+        return self._trigger_if_needed("escape_hotkey")
+
     def dispatch_key_down(self, vk_code: int, h_device: int) -> str | None:
         """Evaluate a key-down event and immediately trigger `StopSignal` if matched."""
+        if self._takeover_mode == "manual":
+            return None
         return self._trigger_if_needed(self._detector.on_key_down(vk_code, h_device))
 
     def dispatch_mouse_relative(self, dx: int, dy: int, h_device: int) -> str | None:
         """Evaluate a relative mouse delta and immediately trigger `StopSignal` if matched."""
+        if self._takeover_mode == "manual":
+            return None
         return self._trigger_if_needed(self._detector.on_mouse_relative(dx, dy, h_device))
 
     def dispatch_mouse_button(self, button_flags: int, h_device: int) -> str | None:
         """Evaluate mouse button flags and immediately trigger `StopSignal` if matched."""
+        if self._takeover_mode == "manual":
+            return None
         return self._trigger_if_needed(self._detector.on_mouse_button(button_flags, h_device))
 
     def poll_cursor_once(self) -> str | None:
         """Sample cursor position once via `GetCursorPos` backup and trigger if `> threshold`."""
+        if self._takeover_mode == "manual":
+            return None
         pos = self._cursor_pos_getter()
         if pos is None:
             return None
@@ -550,6 +606,8 @@ class NativeInputGuard:
 
     def dispatch_raw_input(self, raw: RAWINPUT) -> str | None:
         """Parse a `RAWINPUT` packet and trigger `StopSignal` directly if physical takeover."""
+        if self._takeover_mode == "manual":
+            return None
         h_device = int(raw.header.hDevice or 0)
         if h_device == 0:
             return None
@@ -587,16 +645,58 @@ class NativeInputGuard:
             return
         self.dispatch_raw_input(self._raw_view)
 
+    def _register_escape_hotkey(self, hwnd: int) -> str | None:
+        """Register global manual-mode escape hotkey (`Ctrl+Shift+F12` -> `Ctrl+Alt+Pause`)."""
+        u32 = self._win32.user32
+        if u32.RegisterHotKey(
+            hwnd,
+            ESCAPE_HOTKEY_ID,
+            MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+            VK_F12,
+        ):
+            return "Ctrl+Shift+F12"
+        primary_err = ctypes.get_last_error()
+        logger.warning(
+            "NativeInputGuard failed to register primary escape hotkey Ctrl+Shift+F12 (err=%s); "
+            "falling back to Ctrl+Alt+Pause",
+            primary_err,
+        )
+        if u32.RegisterHotKey(
+            hwnd,
+            ESCAPE_HOTKEY_ID,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            VK_PAUSE,
+        ):
+            return "Ctrl+Alt+Pause"
+        fallback_err = ctypes.get_last_error()
+        logger.warning(
+            "NativeInputGuard failed to register fallback escape hotkey Ctrl+Alt+Pause (err=%s); "
+            "continuing without global hotkey (UI Stop button & heartbeat watchdog remain active)",
+            fallback_err,
+        )
+        return None
+
     def _wndproc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+        if msg == WM_HOTKEY and wparam == ESCAPE_HOTKEY_ID:
+            self.dispatch_hotkey(int(wparam))
+            return 0
         if msg == WM_INPUT:
-            self._on_wm_input(lparam)
+            if self._takeover_mode == "strict":
+                self._on_wm_input(lparam)
             return int(self._win32.user32.DefWindowProcW(hwnd, msg, wparam, lparam))
         if msg == WM_TIMER and wparam == _CURSOR_TIMER_ID:
-            if self._detector.is_armed:
+            if self._takeover_mode == "strict" and self._detector.is_armed:
                 self.poll_cursor_once()
             return 0
         if msg == WM_CLOSE:
-            self._win32.user32.KillTimer(hwnd, _CURSOR_TIMER_ID)
+            if self._takeover_mode == "strict":
+                self._win32.user32.KillTimer(hwnd, _CURSOR_TIMER_ID)
+            else:
+                with self._lifecycle_lock:
+                    has_hotkey = self._active_escape_hotkey is not None
+                    self._active_escape_hotkey = None
+                if has_hotkey:
+                    self._win32.user32.UnregisterHotKey(hwnd, ESCAPE_HOTKEY_ID)
             self._win32.user32.DestroyWindow(hwnd)
             return 0
         if msg == WM_DESTROY:
@@ -645,30 +745,35 @@ class NativeInputGuard:
             if not hwnd:
                 raise ctypes.WinError(ctypes.get_last_error())
 
-            devices = (RAWINPUTDEVICE * 2)(
-                RAWINPUTDEVICE(
-                    HID_USAGE_PAGE_GENERIC,
-                    HID_USAGE_GENERIC_KEYBOARD,
-                    RIDEV_INPUTSINK,
-                    hwnd,
-                ),
-                RAWINPUTDEVICE(
-                    HID_USAGE_PAGE_GENERIC,
-                    HID_USAGE_GENERIC_MOUSE,
-                    RIDEV_INPUTSINK,
-                    hwnd,
-                ),
-            )
-            if not u32.RegisterRawInputDevices(devices, 2, ctypes.sizeof(RAWINPUTDEVICE)):
-                raise ctypes.WinError(ctypes.get_last_error())
+            active_hotkey: str | None = None
+            if self._takeover_mode == "strict":
+                devices = (RAWINPUTDEVICE * 2)(
+                    RAWINPUTDEVICE(
+                        HID_USAGE_PAGE_GENERIC,
+                        HID_USAGE_GENERIC_KEYBOARD,
+                        RIDEV_INPUTSINK,
+                        hwnd,
+                    ),
+                    RAWINPUTDEVICE(
+                        HID_USAGE_PAGE_GENERIC,
+                        HID_USAGE_GENERIC_MOUSE,
+                        RIDEV_INPUTSINK,
+                        hwnd,
+                    ),
+                )
+                if not u32.RegisterRawInputDevices(devices, 2, ctypes.sizeof(RAWINPUTDEVICE)):
+                    raise ctypes.WinError(ctypes.get_last_error())
 
-            if not u32.SetTimer(hwnd, _CURSOR_TIMER_ID, self._poll_interval_ms, None):
-                raise ctypes.WinError(ctypes.get_last_error())
+                if not u32.SetTimer(hwnd, _CURSOR_TIMER_ID, self._poll_interval_ms, None):
+                    raise ctypes.WinError(ctypes.get_last_error())
+            else:
+                active_hotkey = self._register_escape_hotkey(int(hwnd))
 
             with self._lifecycle_lock:
                 self._thread_ident = threading.get_ident()
                 self._win32_tid = int(k32.GetCurrentThreadId())
                 self._hwnd = int(hwnd)
+                self._active_escape_hotkey = active_hotkey
             self._ready_event.set()
 
             msg = wintypes.MSG()
@@ -688,20 +793,33 @@ class NativeInputGuard:
             self._ready_event.set()
         finally:
             if hwnd and not self._window_destroyed:
-                u32.KillTimer(hwnd, _CURSOR_TIMER_ID)
+                if self._takeover_mode == "strict":
+                    u32.KillTimer(hwnd, _CURSOR_TIMER_ID)
+                else:
+                    with self._lifecycle_lock:
+                        has_hotkey = self._active_escape_hotkey is not None
+                        self._active_escape_hotkey = None
+                    if has_hotkey:
+                        u32.UnregisterHotKey(hwnd, ESCAPE_HOTKEY_ID)
                 u32.DestroyWindow(hwnd)
             if class_registered:
                 u32.UnregisterClassW(class_name, hinstance)
             with self._lifecycle_lock:
                 self._hwnd = None
                 self._win32_tid = None
+                self._active_escape_hotkey = None
 
 
 __all__ = [
+    "ESCAPE_HOTKEY_ID",
     "HID_USAGE_GENERIC_KEYBOARD",
     "HID_USAGE_GENERIC_MOUSE",
     "HID_USAGE_PAGE_GENERIC",
     "HWND_MESSAGE",
+    "MOD_ALT",
+    "MOD_CONTROL",
+    "MOD_NOREPEAT",
+    "MOD_SHIFT",
     "MOUSE_MOVE_ABSOLUTE",
     "MOUSE_MOVE_RELATIVE",
     "NativeInputGuard",
@@ -721,7 +839,11 @@ __all__ = [
     "RI_MOUSE_LEFT_BUTTON_DOWN",
     "RI_MOUSE_MIDDLE_BUTTON_DOWN",
     "RI_MOUSE_RIGHT_BUTTON_DOWN",
+    "TakeoverMode",
     "VK_ESCAPE",
+    "VK_F12",
+    "VK_PAUSE",
+    "WM_HOTKEY",
     "WM_INPUT",
     "WM_KEYDOWN",
     "WM_SYSKEYDOWN",

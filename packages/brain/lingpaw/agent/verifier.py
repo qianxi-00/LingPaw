@@ -1,13 +1,17 @@
-"""Tightened four-state post-action feedback verifier and UncertainTracker (plan §3.2 B, R10)."""
+"""Tightened four-state, batch-ledger verifier, and single-action Uncertain guards (R-V2-04)."""
 
 from __future__ import annotations
 
-from typing import Final
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Final
 
 from lingpaw.agent.rule_engine import PlannedStep
-from lingpaw.perception.models import ObservedGameState
+from lingpaw.perception.models import CompactObservation, ObservedGameState
 from lingpaw.safety.action_executor import ExecutionRecord
-from lingpaw.safety.models import MatchPhase, SemanticAction, VerifyStatus
+from lingpaw.safety.models import ActionKind, MatchPhase, SemanticAction, VerifyStatus
+
+if TYPE_CHECKING:
+    from lingpaw.agent.batch_runner import BatchExecutionTrace, StepExecutionTrace
 
 MIN_VERIFICATION_CONFIDENCE: Final[float] = 0.65
 
@@ -139,9 +143,25 @@ class FourStateVerifier:
                 if after.shop_open != before.shop_open
                 else VerifyStatus.REJECTED
             )
+        if name == "collect_orb":
+            gold_gained = gold_delta is not None and gold_delta > 0
+            items_gained = len(after.item_slots) > len(before.item_slots)
+            bench_gained = len(after.bench_units) > len(before.bench_units)
+            if gold_gained or items_gained or bench_gained:
+                return VerifyStatus.VERIFIED
+            return VerifyStatus.UNCERTAIN
+        if name == "carousel_move":
+            if after.phase != before.phase:
+                return VerifyStatus.VERIFIED
+            return VerifyStatus.UNCERTAIN
+        if name == "inspect_point":
+            if after.popup_text != before.popup_text:
+                return VerifyStatus.VERIFIED
+            return VerifyStatus.UNCERTAIN
         if name in _PHASE_TRANSITION_ACTIONS:
             return self._verify_phase_transition(name, before, after)
-        return VerifyStatus.VERIFIED
+        # R-V2-04: ZERO unconditional VERIFIED fallbacks for unknown actions!
+        return VerifyStatus.UNCERTAIN
 
     def _verify_buy_shop_slot(
         self,
@@ -357,9 +377,378 @@ class FourStateVerifier:
         return VerifyStatus.REJECTED
 
 
+@dataclass(frozen=True)
+class StepVerification:
+    """Per-step attribution result inside a verified batch."""
+
+    step_index: int
+    op_key: str
+    action_name: str
+    status: VerifyStatus
+    is_resource: bool
+
+
+@dataclass(frozen=True)
+class BatchVerificationResult:
+    """Structured outcome returned by ``BatchLedgerVerifier.verify_batch``."""
+
+    steps: tuple[StepVerification, ...]
+    overall_status: VerifyStatus
+    expected_gold_delta: int
+    actual_gold_delta: int | None
+    cross_round_skipped: bool
+    feedback_line: str
+
+
+def _summarize_overall_status(steps: list[StepVerification]) -> VerifyStatus:
+    if not steps:
+        return VerifyStatus.CANCELLED
+    statuses = [s.status for s in steps]
+    if all(st is VerifyStatus.CANCELLED for st in statuses):
+        return VerifyStatus.CANCELLED
+    non_wait = [s.status for s in steps if s.action_name != "wait_ms"]
+    target = non_wait if non_wait else statuses
+    if any(st is VerifyStatus.VERIFIED for st in target) and all(
+        st in (VerifyStatus.VERIFIED, VerifyStatus.CANCELLED) for st in target
+    ):
+        return VerifyStatus.VERIFIED
+    if all(st is VerifyStatus.REJECTED for st in target):
+        return VerifyStatus.REJECTED
+    if any(st is VerifyStatus.REJECTED for st in target) and not any(
+        st is VerifyStatus.VERIFIED for st in target
+    ):
+        return VerifyStatus.REJECTED
+    return VerifyStatus.UNCERTAIN
+
+
+def _compact_shop_slot_emptied(
+    slot_idx: int,
+    before: CompactObservation,
+    after: CompactObservation,
+) -> bool:
+    before_cards = {c.slot: c for c in before.parsed_shop_cards()}
+    after_cards = {c.slot: c for c in after.parsed_shop_cards()}
+    b_card = before_cards.get(slot_idx)
+    a_card = after_cards.get(slot_idx)
+    if a_card is None or a_card.empty:
+        return True
+    return bool(b_card is not None and b_card.name and a_card.name != b_card.name)
+
+
+class BatchLedgerVerifier:
+    """Zero-false-positive batch verifier aligning cumulative ``ΣΔgold`` & local ROI (R-V2-04)."""
+
+    def __init__(self, *, min_confidence: float = MIN_VERIFICATION_CONFIDENCE) -> None:
+        self._min_confidence = min_confidence
+
+    def verify_batch(
+        self,
+        trace: BatchExecutionTrace,
+        before: CompactObservation,
+        after: CompactObservation,
+    ) -> BatchVerificationResult:
+        """Verify all executed batch steps against ``(before, after)`` without fake VERIFIED."""
+        cross_round = bool(before.round and after.round and after.round != before.round)
+        actual_gold_delta: int | None = (
+            after.gold - before.gold
+            if before.gold is not None and after.gold is not None
+            else None
+        )
+        expected_gold_delta = sum(
+            st.planned.expected_gold_delta
+            for st in trace.step_traces
+            if st.record.status is not VerifyStatus.CANCELLED
+        )
+        low_conf = after.conf < self._min_confidence
+
+        verified_steps: list[StepVerification] = []
+        for st in trace.step_traces:
+            status = self._verify_single_step(
+                st,
+                before=before,
+                after=after,
+                expected_batch_gold_delta=expected_gold_delta,
+                actual_gold_delta=actual_gold_delta,
+                cross_round=cross_round,
+                low_conf=low_conf,
+            )
+            verified_steps.append(
+                StepVerification(
+                    step_index=st.step_index,
+                    op_key=st.planned.op_key,
+                    action_name=st.planned.action.name,
+                    status=status,
+                    is_resource=(
+                        st.planned.action.is_resource_or_irreversible
+                        or st.planned.action.name in RESOURCE_SPENDING_ACTIONS
+                    ),
+                )
+            )
+
+        overall = _summarize_overall_status(verified_steps)
+        summary_parts = [f"{sv.action_name}:{sv.status.value}" for sv in verified_steps]
+        gold_note = (
+            f"cross_round({before.round}->{after.round})"
+            if cross_round
+            else f"dG={actual_gold_delta}(exp {expected_gold_delta})"
+        )
+        feedback = f"batch[{overall.value}] {gold_note} " + ",".join(summary_parts)
+        return BatchVerificationResult(
+            steps=tuple(verified_steps),
+            overall_status=overall,
+            expected_gold_delta=expected_gold_delta,
+            actual_gold_delta=actual_gold_delta,
+            cross_round_skipped=cross_round,
+            feedback_line=feedback[:240],
+        )
+
+    def _verify_single_step(
+        self,
+        st: StepExecutionTrace,
+        *,
+        before: CompactObservation,
+        after: CompactObservation,
+        expected_batch_gold_delta: int,
+        actual_gold_delta: int | None,
+        cross_round: bool,
+        low_conf: bool,
+    ) -> VerifyStatus:
+        if st.record.status is VerifyStatus.CANCELLED:
+            return VerifyStatus.CANCELLED
+        if st.record.status is VerifyStatus.REJECTED:
+            return VerifyStatus.REJECTED
+
+        action = st.planned.action
+        if action.kind is ActionKind.WAIT:
+            return VerifyStatus.VERIFIED
+
+        if low_conf:
+            return VerifyStatus.UNCERTAIN
+
+        name = action.name
+
+        if name == "buy_shop_slot":
+            slot = st.planned.shop_slot_index
+            compact_emptied = (
+                _compact_shop_slot_emptied(slot, before, after) if slot is not None else False
+            )
+            local_emptied = st.shop_slot_emptied is True
+            slot_emptied = local_emptied or compact_emptied
+            if cross_round:
+                # Never emit false REJECTED on cross-round income jump!
+                return VerifyStatus.VERIFIED if local_emptied else VerifyStatus.UNCERTAIN
+            ledger_exact = (
+                actual_gold_delta is not None
+                and expected_batch_gold_delta < 0
+                and actual_gold_delta == expected_batch_gold_delta
+            )
+            gold_decreased = actual_gold_delta is not None and actual_gold_delta < 0
+            if slot_emptied and (ledger_exact or gold_decreased or local_emptied):
+                return VerifyStatus.VERIFIED
+            if (
+                actual_gold_delta == 0
+                and not slot_emptied
+                and st.shop_slot_emptied is not True
+            ):
+                return VerifyStatus.REJECTED
+            return VerifyStatus.UNCERTAIN
+
+        if name == "buy_xp":
+            level_increased = (
+                before.lvl is not None and after.lvl is not None and after.lvl > before.lvl
+            )
+            if cross_round:
+                return VerifyStatus.VERIFIED if level_increased else VerifyStatus.UNCERTAIN
+            ledger_exact = (
+                actual_gold_delta is not None
+                and expected_batch_gold_delta < 0
+                and actual_gold_delta == expected_batch_gold_delta
+            )
+            if ledger_exact or (
+                level_increased and (actual_gold_delta is None or actual_gold_delta < 0)
+            ):
+                return VerifyStatus.VERIFIED
+            if actual_gold_delta == 0 and not level_increased:
+                return VerifyStatus.REJECTED
+            return VerifyStatus.UNCERTAIN
+
+        if name == "refresh_shop":
+            cards_changed = before.shop != after.shop and bool(after.shop)
+            if cross_round:
+                return VerifyStatus.VERIFIED if cards_changed else VerifyStatus.UNCERTAIN
+            gold_paid = (
+                actual_gold_delta is not None
+                and (
+                    actual_gold_delta == expected_batch_gold_delta
+                    or actual_gold_delta < 0
+                )
+            )
+            if cards_changed and gold_paid:
+                return VerifyStatus.VERIFIED
+            if actual_gold_delta == 0 and before.shop == after.shop:
+                return VerifyStatus.REJECTED
+            return VerifyStatus.UNCERTAIN
+
+        if name == "toggle_satchel":
+            return (
+                VerifyStatus.VERIFIED
+                if after.satchel_open != before.satchel_open
+                else VerifyStatus.REJECTED
+            )
+
+        if name == "toggle_shop":
+            return (
+                VerifyStatus.VERIFIED
+                if after.shop_open != before.shop_open
+                else VerifyStatus.REJECTED
+            )
+
+        if name == "equip_item":
+            if before.satchel_open and len(after.items) < len(before.items):
+                return VerifyStatus.VERIFIED
+            if before.satchel_open and after.satchel_open and after.items == before.items:
+                return VerifyStatus.REJECTED
+            return VerifyStatus.UNCERTAIN
+
+        if name == "move_unit":
+            if (
+                before.board_cnt is not None
+                and after.board_cnt is not None
+                and after.board_cnt != before.board_cnt
+            ):
+                return VerifyStatus.VERIFIED
+            return VerifyStatus.UNCERTAIN
+
+        if name == "sell_unit":
+            if cross_round:
+                return VerifyStatus.UNCERTAIN
+            if actual_gold_delta is not None and actual_gold_delta >= 1:
+                return VerifyStatus.VERIFIED
+            if actual_gold_delta == 0 and before.board_cnt == after.board_cnt:
+                return VerifyStatus.REJECTED
+            return VerifyStatus.UNCERTAIN
+
+        if name == "collect_orb":
+            gold_gained = (
+                not cross_round and actual_gold_delta is not None and actual_gold_delta > 0
+            )
+            items_gained = len(after.items) > len(before.items)
+            if gold_gained or items_gained:
+                return VerifyStatus.VERIFIED
+            return VerifyStatus.UNCERTAIN
+
+        if name == "carousel_move":
+            return VerifyStatus.VERIFIED if after.phase != before.phase else VerifyStatus.UNCERTAIN
+
+        if name == "inspect_point":
+            return (
+                VerifyStatus.VERIFIED
+                if after.popup_text != before.popup_text
+                else VerifyStatus.UNCERTAIN
+            )
+
+        if name in _PHASE_TRANSITION_ACTIONS:
+            if after.phase != before.phase:
+                return VerifyStatus.VERIFIED
+            if name == "pick_choice" and before.choices and not after.choices:
+                return VerifyStatus.VERIFIED
+            if name == "close_known_popup" and after.phase is not MatchPhase.KNOWN_POPUP:
+                return VerifyStatus.VERIFIED
+            return VerifyStatus.REJECTED
+
+        # R-V2-04: ZERO unconditional VERIFIED fallback for unknown actions!
+        return VerifyStatus.UNCERTAIN
+
+
+class SingleActionUncertainGuard:
+    """Single-action UNCERTAIN guard preventing blind retries without paralyzing the round.
+
+    - Records at most 1 UNCERTAIN batch count per batch;
+    - Blocks repeating the exact same ``(op, target)`` (``op_key``) resource action while
+      ``UNCERTAIN`` (zero blind retries), while NEVER locking out other distinct actions;
+    - Signals recalibration pause ONLY after ``max_consecutive_distinct_batches`` (default 3)
+      consecutive *distinct* all-uncertain batches.
+    """
+
+    def __init__(self, *, max_consecutive_distinct_batches: int = 3) -> None:
+        if max_consecutive_distinct_batches < 1:
+            raise ValueError(
+                "max_consecutive_distinct_batches must be >= 1, "
+                f"got {max_consecutive_distinct_batches}"
+            )
+        self._max_distinct = max_consecutive_distinct_batches
+        self._blocked_keys: set[str] = set()
+        self._distinct_uncertain_batches: list[frozenset[str]] = []
+
+    @property
+    def max_consecutive_distinct_batches(self) -> int:
+        return self._max_distinct
+
+    @property
+    def consecutive_distinct_uncertain_batches(self) -> int:
+        return len(self._distinct_uncertain_batches)
+
+    @property
+    def needs_recalibration(self) -> bool:
+        return len(self._distinct_uncertain_batches) >= self._max_distinct
+
+    def blocked_op_keys(self) -> frozenset[str]:
+        """Return currently blocked ``op_key``s (only exact UNCERTAIN resource actions)."""
+        return frozenset(self._blocked_keys)
+
+    def is_blocked(self, op_key: str, *, is_resource: bool = True) -> bool:
+        """Return True iff repeating this exact resource ``op_key`` is currently blocked."""
+        return is_resource and op_key in self._blocked_keys
+
+    def record_batch(self, result: BatchVerificationResult) -> bool:
+        """Record at most 1 batch outcome; return True iff recalibration pause is required."""
+        non_cancelled = [
+            sv
+            for sv in result.steps
+            if sv.status is not VerifyStatus.CANCELLED and sv.action_name != "wait_ms"
+        ]
+        if not non_cancelled:
+            return self.needs_recalibration
+
+        any_definitive = False
+        uncertain_keys: set[str] = set()
+        for sv in non_cancelled:
+            if sv.status is VerifyStatus.UNCERTAIN:
+                uncertain_keys.add(sv.op_key)
+                if sv.is_resource:
+                    self._blocked_keys.add(sv.op_key)
+            elif sv.status in (VerifyStatus.VERIFIED, VerifyStatus.REJECTED):
+                any_definitive = True
+                self._blocked_keys.discard(sv.op_key)
+
+        if any_definitive:
+            self._distinct_uncertain_batches.clear()
+        else:
+            # All non-cancelled steps in this batch were UNCERTAIN -> record at most 1 entry
+            # and count ONLY distinct batch signatures toward recalibration!
+            sig = frozenset(uncertain_keys)
+            if sig and sig not in self._distinct_uncertain_batches:
+                self._distinct_uncertain_batches.append(sig)
+
+        return self.needs_recalibration
+
+    def clear_blocked_key(self, op_key: str) -> None:
+        """Unblock a specific ``op_key`` once re-observed or resolved."""
+        self._blocked_keys.discard(op_key)
+
+    def reset(self) -> None:
+        """Reset blocked keys and consecutive distinct uncertain batch streak (e.g. new round)."""
+        self._blocked_keys.clear()
+        self._distinct_uncertain_batches.clear()
+
+
 __all__ = [
+    "BatchLedgerVerifier",
+    "BatchVerificationResult",
     "FourStateVerifier",
     "MIN_VERIFICATION_CONFIDENCE",
     "RESOURCE_SPENDING_ACTIONS",
+    "SingleActionUncertainGuard",
+    "StepVerification",
     "UncertainTracker",
 ]
