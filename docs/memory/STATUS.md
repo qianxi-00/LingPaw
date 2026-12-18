@@ -2,9 +2,9 @@
 
 > **维护铁律**：每次会话开工第一顺位先读本文件；每完成一个里程碑、新增权威文件或敲定关键决策，必须先更新本文件再结束交接。
 
-- **最后更新**：2026-12-17
-- **当前阶段**：`Phase 1 · M2–M3 完成（进入 M4A 首局闭环预检与联调）`
-- **当前活跃分支**：`feat/m4a-live-match`（M0-A / M0-B / M0-C / M1 / M2–M3 均已合入 `dev`；远程：`https://github.com/qianxi-00/LingPaw`）
+- **最后更新**：2026-12-18
+- **当前阶段**：`Phase 1 · v2 Step 0 基线就绪 → Step 1 双轨批处理离线重构中`
+- **当前活跃分支**：`feat/v2-dual-track-batch-agent`（自干净 `dev` `4db4341` 检出；`feat/m4a-live-match` 已归档于 `25af36f` 且**未合入 `dev`**；远程：`https://github.com/qianxi-00/LingPaw`）
 - **目标对局版本与模式**：国服《金铲铲之战》（`com.tencent.jkchess`）**「棱彩音乐盛典」（2026-12-03 开启 / S19 Prismatic Tour）— 匹配 · 标准匹配**
 - **阶段目标（MVP 北极星）**：Windows 10/11 + MuMu 模拟器 12 下，在单局显式人工授权前提下，LingPaw 安全受控、低成本独立打完《金铲铲之战》完整对局并挂载基础陪伴/急停舞台。
 
@@ -77,9 +77,16 @@ Python + Electron 跨进程实连与双端门禁 100% 通过（Python `pytest` *
 
 ---
 
-## 下一步执行计划（按 [`docs/plans/phase1-mvp-plan.md`](../plans/phase1-mvp-plan.md) §6 推进）
+## M4A 初版实机复盘与 v2 架构改造方案（2026-12-18）
 
-已完成 M0-A / M0-B / M0-C / M1 / M2–M3 并合入 `dev`，进入 **M4A**：
+- [x] **M4A 初版实机复盘与视频/上游拆解归档**（[`docs/research/reports/m4a-postmortem-and-video-analysis.md`](../research/reports/m4a-postmortem-and-video-analysis.md)）：
+  - **结论**：M4A 初版实机验收**未通过**（暂不合入 `dev`）。约 **95%** 为软件架构与代码缺陷，仅 ~5% 为模拟器触控参数（原视频 OpenAI Skydive 同样跑在 macOS + BlueStacks Air 安卓模拟器上）。
+  - **核心实锤根因**：`verifier.py` 假阳性 `VERIFIED`（`carousel_move`/`collect_orb`/`inspect_point` 无条件盖章）、`15 ms` 亚帧点击与 `0 ms` 起手按住拖拽致 `0 / 13` 拖拽失败、错按端游 TFT 建模左侧 10 格装备栏、单步循环丢弃 75% 计划致 5 分钟 47 次调用仅 9 次有效、`UncertainTracker` 连锁自锁 3/4 备战回合、981 输出 token 膨胀与 FIFO 滑窗破坏 KV 缓存（88%→33%）、以及测试期宿主机鼠标移动反复误触发急停。
+- [x] **v2.0 交叉评审定稿与 Step 0 基线切换**（[`docs/plans/phase1-v2-dual-track-agent-plan.md`](../plans/phase1-v2-dual-track-agent-plan.md)、[`docs/adr/DECISIONS.md`](../adr/DECISIONS.md)）：已更新 ADR-007（`--takeover-mode manual|strict` + `Ctrl+Shift+F12` 逃生热键）并新增 ADR-009（双轨异步 + 1–6 步批处理与 `StrategistBackend` 抽象）；`feat/m4a-live-match` 归档于 `25af36f`（未合入 `dev`），自 `dev`（`4db4341`）切出 `feat/v2-dual-track-batch-agent` 并锁定 `jcc_16_9.json`（含 `satchel` 与 `choice_upper_box`）、`lingpaw-protocol.v1.json` 可选胶囊字段与 `safety/models.py` 触控物理字段。
 
-1. **M4A · 首局闭环只读预检与实机联调（下一步）**：加固 `match_loop.py` 实机运行遥测与 CLI 单局心跳保活（保持 `--with-ws` 严格 `2.5s` 看门狗与 `NativeInputGuard` 100% 布防），先执行零触控 `--preflight` 实机大厅观测校准，随后在人工显式单局授权下完成首局完整闭环。
-2. **M4B · 连续 5 局独立授权初步稳定性验收**：每局独立人工授权触发，逐局披露 `Six Clocks` 耗时分布、网关真实账单与安全门禁指标。
+---
+
+## 下一步执行计划（按 [`docs/plans/phase1-v2-dual-track-agent-plan.md`](../plans/phase1-v2-dual-track-agent-plan.md) §7 推进）
+
+1. **Step 1 · v2 并行重构与离线门禁（当前进行中）**：在 `feat/v2-dual-track-batch-agent` 并行落地手脚物理与逃生热键（`@v2-safety`）、`1280×728` 标尺圆点与只增不删缓存观测（`@v2-vision`）、Electron 实时思考胶囊条（`@v2-stage`）、批处理执行/零假阳性账本核验/双轨慢思考（`@v2-agent`）与全量只读终验（`@v2-verifier`）。
+2. **Step 2 · 上机 2 分钟「手脚物理冒烟」→ Step 3 · M4A 正式首局闭环**：在真实对局前 2 分钟实证 5 项物理基本功 100% 生效且假 `VERIFIED = 0`，随后经按钮授权跑通首局并合入 `dev`。

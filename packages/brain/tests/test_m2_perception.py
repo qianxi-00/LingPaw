@@ -252,18 +252,25 @@ def test_safe_anchor_resolver_all_targets_and_clamping(width: int, height: int) 
     # Static allowlisted buttons scale cleanly across both resolutions.
     start_px = resolver.button("start_match", width, height)
     assert start_px == (round(0.9 * width), round(0.91 * height))
-    assert resolver.button("buy_xp", width, height) == (round(0.14 * width), round(0.84 * height))
+    assert resolver.button("buy_xp", width, height) == (
+        round(0.227 * width),
+        round(0.868 * height),
+    )
     assert resolver.button("refresh_shop", width, height) == (
-        round(0.14 * width),
-        round(0.93 * height),
+        round(0.227 * width),
+        round(0.948 * height),
     )
     assert resolver.button("toggle_shop", width, height) == (
         round(0.86 * width),
         round(0.92 * height),
     )
     assert resolver.button("sell_zone", width, height) == (
-        round(0.50 * width),
-        round(0.92 * height),
+        round(0.556 * width),
+        round(0.91 * height),
+    )
+    assert resolver.button("satchel", width, height) == (
+        round(0.026 * width),
+        round(0.13 * height),
     )
 
     # Indexed slots resolve within frame bounds.
@@ -287,7 +294,7 @@ def test_safe_anchor_resolver_all_targets_and_clamping(width: int, height: int) 
         "end_return_lobby": NormalizedPoint(nx=0.45, ny=0.85),
         "close_known_popup": NormalizedPoint(nx=0.52, ny=0.72),
         "confirm_reconnect": NormalizedPoint(nx=0.51, ny=0.66),
-        "choice_0": NormalizedPoint(nx=0.22, ny=0.50),
+        "choice_0": NormalizedPoint(nx=0.22, ny=0.38),
     }
     assert resolver.button("start_match", width, height, anchors=in_bounds_anchors) == (
         round(0.85 * width),
@@ -299,14 +306,14 @@ def test_safe_anchor_resolver_all_targets_and_clamping(width: int, height: int) 
     )
     assert resolver.choice_slot(0, width, height, anchors=in_bounds_anchors) == (
         round(0.22 * width),
-        round(0.50 * height),
+        round(0.38 * height),
     )
 
     # Dynamic anchor OUTSIDE allowlisted clamp box is REJECTED and falls back to default.
     out_of_bounds_anchors = {
         "start_match": NormalizedPoint(nx=0.10, ny=0.10),
         "end_return_lobby": NormalizedPoint(nx=0.95, ny=0.10),
-        "choice_0": NormalizedPoint(nx=0.90, ny=0.90),
+        "choice_0": NormalizedPoint(nx=0.25, ny=0.52),  # below y=0.46 details-button guard
         # Fixed button without clamp_box must also ignore any dynamic anchor.
         "buy_xp": NormalizedPoint(nx=0.50, ny=0.50),
     }
@@ -317,11 +324,11 @@ def test_safe_anchor_resolver_all_targets_and_clamping(width: int, height: int) 
     )
     assert resolver.choice_slot(0, width, height, anchors=out_of_bounds_anchors) == (
         round(0.25 * width),
-        round(0.52 * height),
+        round(0.38 * height),
     )
     assert resolver.button("buy_xp", width, height, anchors=out_of_bounds_anchors) == (
-        round(0.14 * width),
-        round(0.84 * height),
+        round(0.227 * width),
+        round(0.868 * height),
     )
 
 
