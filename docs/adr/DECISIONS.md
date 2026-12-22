@@ -9,10 +9,11 @@
 - **决策**：仓库名为 `qianxi-00/LingPaw`（公开，MIT License）；固定四分支 `main`（对外门面与发布说明）、`dev`（默认开发分支）、`test`（集成测试）、`prod`（生产发布）。
 - **依据**：对齐个人 Git 工作流规范，确保 `main` 始终干净可读，所有 Agent 开发活动隔离在 `dev` 及由 `dev` 派生的特性分支上。
 
-## ADR-002：Windows-First 与《金铲铲之战》MVP 北极星
-- **状态**：`Accepted`（2026-12-17）
-- **决策**：前期只做 Windows 10/11 端；将“在安卓模拟器中受控独立打完一整把《金铲铲之战》”作为首个可量化验证的 MVP 里程碑，优先安全可控、低成本与快速闭环，暂不并行开发 macOS/Linux 与《炉石传说》适配器。
-- **依据**：单点打穿“感知 → 策略 → 拖拽/点击执行 → 反馈核验 → 完整对局闭环”比同时铺开多游戏、多平台更能快速暴露真实瓶颈。
+## ADR-002：Windows-First 与 MVP 主航道演进（2026-12-22 经 Owner 确认修订）
+- **状态**：`Accepted (Amended 2026-12-22)`
+- **原始决策（2026-12-17）**：前期只做 Windows 10/11 端；将“在安卓模拟器中受控独立打完一整把《金铲铲之战》”作为首个可量化验证的 MVP 里程碑，优先安全可控、低成本与快速闭环，暂不并行开发 macOS/Linux 与《炉石传说》适配器。
+- **2026-12-22 正式修订（Owner 拍板）**：继续坚持 Windows-First，但正式确认 LingPaw 并非针对单一游戏的脚本工具——主航道由《金铲铲之战》单游戏闭环调整为 **通用桌面具身 AI 伙伴（`windows_desktop` + `acp_coding` + 全双工语音/OpenPet）优先**。《金铲铲之战》S19（截至 v2 Step 1.6 已完成离线静态校验与 Hermetic 回归单测入库 `dev`，M4A 实机 Step 2/3 尚未运行）正式降级为可插拔游戏卡带 `cartridges/jcc_s19/`，待具备真机条件时再按既有冒烟/首局门禁补验。
+- **依据**：Phase 1 M0–M3 与 v2 已充分验证安全底座、急停延迟与双轨批处理模式，但继续深挖单一赛季像素特判偏离 [`../specs/VISION_AND_PRD.md`](../specs/VISION_AND_PRD.md) 的通用具身伙伴愿景；显式修订北极星后，可在 `core/` 与 `cartridges/` 边界下集中资源打穿高价值通用桌面与编码协同场景。
 
 ## ADR-003：MIT 开源许可证防火墙
 - **状态**：`Accepted`（2026-12-17）
@@ -62,3 +63,13 @@
   1. **前台快轨 `observe` + `act(plan)` 批处理**：无黑边 `1280×728` + `0..1000` 标尺 + 校准 `4×7`/`B0..B8` 底座圆点叠加；紧凑黄金子集 JSON（~180–230 tok）配合静态 `>= 1,100` tok S19 System Prompt 与只增不删 `MatchPlaybookMemory` 保活 KV 前缀缓存；执行 3 条硬拆批规则（Barrier Ops / 买牌与上阵分离 / `satchel_open` 门控）、Unity 三段拖拽物理 + `min_post_release_gap_s=0.13` 抬手间隙 + 批内 `LocalPreDispatchCheck`。
   2. **零假阳性 `BatchLedgerVerifier`**：彻底移除无条件 `VERIFIED` 兜底，步间用商店费用框 HSV 饱和度/边缘骤降抗舞台光效，批尾以累计 `ΣΔgold` 对齐逐条归因并区分跨回合发钱跳变；单动作 `SingleActionUncertainGuard` 禁盲目重发同一笔扣费操作但不锁死整回合。
   3. **后台慢思考轨 `StrategistBackend` 抽象**：定义 2 方法协议（`analyze_combat` / `close`），v2.0 落地 `DirectMagpieStrategist`（`COMBAT` 前 `5 s` 准入、`14 s` 硬超时、离开 `COMBAT` 立即 `task.cancel()`，挂载只读 `search_s19_guide` + `CompGuideSanitizer`），为后续 v2.1 插拔 Codex/Claude Code CLI 或本地 MCP Server 保留零重构扩展位。
+
+## ADR-010：v3.1 通用前后台具身底座收敛、纯 Python AST Tree-Walk PTC、独立 UIA 子进程与音控双通道协议
+- **状态**：`Proposed`（2026-12-22，已吸收外部复核 `R-V3-01 ~ R-V3-12`，待终审通过并完成 Wave 0.5 探针后转 `Accepted`；详见 [`../plans/phase2-v3-general-runtime-and-cartridge-plan.md`](../plans/phase2-v3-general-runtime-and-cartridge-plan.md)）
+- **背景**：截至 v2 Step 1.6，`perception` 与 `agent` 核心模块已沉淀约 40% 的《金铲铲之战》S19 单赛季耦合逻辑；随着 `ADR-002` 正式将主航道调整为通用桌面具身伙伴，需要将通用安全/运行时/视觉/编排内核提纯为 `core/` 并与具体环境卡带物理隔离，同时闭环外部复核定位的 UIA 线程硬超时、异步 `Invoke()` 副作用重试、物理指针与 `manual` 冲突、语音放行风险以及百炼 `qwen-audio-3.1-live` 24kHz JSON 协议差异。
+- **决策**：
+  1. **内核与卡带物理隔离**：将安全执行器、五单元运行时、分级视觉环、PTC 解释器与双工编排器抽入 `lingpaw/core/`，硬门禁要求 `rg -i "jcc|hextech|satchel|carousel|金铲铲|海克斯" packages/brain/lingpaw/core/` 命中为 **0**；《金铲铲之战》S19 全量下沉至 `lingpaw/cartridges/jcc_s19/`（保留 `SingleMatchGrant` 单局吊销与 1 个周期的兼容垫片）。
+  2. **零 `exec()` 纯 Python AST Tree-Walk PTC**：禁用 `exec()`/`eval()`/`compile()`/`Try`/`While`/幂运算/`_` 属性/复杂 f-string；增加 `<=8KB`/`<=300` 节点/`<=8` 深度预检、`ctx.*` 返回值有界 JSON 原语深拷贝消毒、`ToolResult`/`FatalPolicyError`/`StopAbortedError` 三层模型与 `ctx.wait_until_control` 原语；先通过 Wave 0.5 影子模式校准 `fuel` 单位与语法成功率。
+  3. **独立可强杀 UIA 子进程与分级副作用回退**：Windows UIA 放入带 **Win32 Job Object（`KILL_ON_JOB_CLOSE`）** 的独立 MTA COM 辅助子进程（`250ms` 软超时降级 / `600ms` 硬强杀重启）；明确区分 `idempotent_nav`（仅此类允许最多 1 次指针回退）与 `side_effect_mutating`（无变化一律进 `UNCERTAIN`，严禁自动重试或补点）；双端启用 Per-Monitor DPI Awareness V2 并以目标窗口 `ClientRect` 物理像素为基准。
+  4. **物理指针租约与 UI 专属高危确认**：后台 UIA 允许 `manual` 模式，但任何物理指针/键盘注入必须自动持有短期 `PhysicalInputLease`（动态激活 `strict` 鼠标 `>6px`/键盘接管）；高危操作 Preview-and-Commit 确认严禁语音单独放行，`confirm_decision.source` 仅限 `"ui_click" | "physical_key"` 且附带一次性 `confirm_id` + 过期时间 + 原子消费锁。
+  5. **双解耦语音、ACP 诚实边界与音控物理双通道**：新建 `protocol/lingpaw-protocol.v2.json` 物理拆分 `/v2/control`（HMAC JSON Schema）与 `/v2/audio`（HMAC 二进制帧且帧头带 `sample_rate_hz`，支持上行 16kHz / 下行 24kHz）；`QwenAudioLiveAdapter` 按百炼官方 Workspace WSS + JSON 事件 + 24kHz 下行规范实现并受 Wave 0.5 实测探针门控（语音半途抢跑延至 v3.2）；`acp_coding` 优先接入单个标准 ACP 适配器（版本协商 + Job Object + 不可逆审批超时 auto-deny），CLI `stream-json` 兜底仅限只读/预授权分析且明确 `workspace_scoped` 非 OS 沙箱。

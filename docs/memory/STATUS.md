@@ -2,15 +2,16 @@
 
 > **维护铁律**：每次会话开工第一顺位先读本文件；每完成一个里程碑、新增权威文件或敲定关键决策，必须先更新本文件再结束交接。
 
-- **最后更新**：2026-12-18
-- **当前阶段**：`Phase 1 · v2 Step 1 + Step 1.5 离线核心实现与审查收口已合入 dev → 进入 Step 2（2 分钟上机手脚物理冒烟）`
-- **当前活跃分支**：`dev`（已合入 `feat/v2-dual-track-batch-agent` 并推送至 `origin/dev`，已清理全部旧 `feat/*` 分支与废弃 v1 实验分支 `feat/m4a-live-match`；远程：`https://github.com/qianxi-00/LingPaw`）
-- **目标对局版本与模式**：国服《金铲铲之战》（`com.tencent.jkchess`）**「棱彩音乐盛典」（2026-12-03 开启 / S19 Prismatic Tour）— 匹配 · 标准匹配**
-- **阶段目标（MVP 北极星）**：Windows 10/11 + MuMu 模拟器 12 下，在单局显式人工授权前提下，LingPaw 安全受控、低成本独立打完《金铲铲之战》完整对局并挂载基础陪伴/急停舞台。
+- **最后更新**：2026-12-22
+- **当前阶段**：`Phase 2 架构收敛 · v2 Step 1.6 + Hermetic 单测隔离已静态验绿合入 dev → v3.1-revised 通用运行时方案待终审后启动 Wave 0.5 探针`
+- **当前活跃分支**：`dev`（远程：`https://github.com/qianxi-00/LingPaw`）
+- **当前主航道（2026-12-22 `ADR-002` 正式修订）**：Windows 10/11 **通用桌面具身 AI 伙伴**（`core/` + `windows_desktop` + `acp_coding` + 全双工语音与 OpenPet/L2 双窗舞台）。《金铲铲之战》（`com.tencent.jkchess` / S19「棱彩音乐盛典」）已正式降级为可插拔游戏卡带（`cartridges/jcc_s19/`），当前 Step 1.6 离线静态验绿入库，M4A Step 2/3 真机跑局暂缓，待具备实机条件时随时可复验。
 
 ---
 
 ## 已完成（Phase 1 · M2–M3 感知管线、S19 规则快照与 `TurnDirective` 对局闭环引擎）
+
+> **2026-12-22 外部复核**：v3.0 通用运行时方案已完成只读评审，结论为“暂不批准直接执行 Wave 0 封板与 Wave 1 全面开工”。主要阻塞项是 MVP 北极星是否切换、`manual`/语音放行与安全边界冲突、UIA 线程无法硬取消及异步 Invoke 自动重试副作用、Qwen Live 音频协议假设不成立；详见 [`handoffs/2026-12-22-v3-plan-review.md`](handoffs/2026-12-22-v3-plan-review.md)。本次未修改业务代码。
 
 全离线质量门禁 100% 通过（Python `pytest` **137 passed 连续 2 次全绿**、`ruff` 0 告警、`mypy --strict` 32 文件 0 错；Electron `pnpm test` **10 passed**）：
 
@@ -86,9 +87,18 @@ Python + Electron 跨进程实连与双端门禁 100% 通过（Python `pytest` *
   - **门禁全绿**：Python `pytest` **165 passed（连续 2 次全绿，零抖动）**、`ruff` 0 告警、`mypy --strict` **38 文件 0 错**；Electron `pnpm test` **13 passed**；Python↔Node 协议校验与 `setContentProtection(true)` 沙箱审计通过，全部 `R-V2-01 ~ R-V2-12` 与 Step 1.5 审查项（2×5 装备抽屉坐标与 `item_slot` 防误触、`_fresh_obs_revision` 门控 `UNCERTAIN` 解锁与换位免停机、双侧外缘 `wing` 抗动画误熔断、冒烟脚本 `--orb-xy`/`--drag-coords`/`ensure_satchel_for_orb`、严格 `user/assistant` 交替前缀、`escape_hotkey` 动态透传）全部闭合。
   - **核心交付**：ADR-007（`--takeover-mode manual|strict` + Win32 `RegisterHotKey` `Ctrl+Shift+F12` / `Ctrl+Alt+Pause` 回退逃生热键）与 ADR-009（双轨异步 + 1–6 步批处理）；Unity 三段拖拽物理（`130/380/100ms`、`250ms` 穿装）+ `70ms` 点击 + `min_post_release_gap_s=0.13` + `WAIT` 零配额 + `LocalPreDispatchCheck`；无黑边 `1280×728` 标尺与 `4×7`/`B0..B8` 底座圆点 + 静态 `>1,200` tok S19 Prompt + 只增不删 `MatchPlaybookMemory`；`BatchTranslator`/`BatchRunner`（3 条硬拆批规则 + `satchel_open` 门控 + `y∈[250,460]` 选牌夹紧 + 法球越球/选秀切线提前量）、零假阳性 `BatchLedgerVerifier` + `SingleActionUncertainGuard`、`DirectMagpieStrategist` + 只读 `search_s19_guide`（`COMBAT` 前 `5s` 准入、离战 `task.cancel()`）、`v2_loop.py`、`m4_mechanics_smoke.py` 及 Electron `640×108` 实时思考胶囊控制条。
 
+- [x] **v2 Step 1.6 上机前专项收口 + Hermetic 单测隔离已合入 `dev`（2026-12-22）**：
+  - 闭环 7 项审查隐患（爆英雄法球 `bench_cnt`/`board_cnt` 核验与抽屉开关一致性、开包门禁校验、去双重法球越球偏移、`choice_upper` 4 选 1 避中缝与 `0.75s` 退场等待、零扣费防假阳性与混合批次残差归因、纯坐标穿装吸附槽中心与窃贼手套提示词对齐、可中断 `0.09s` 买牌采帧延迟与默认坐标告警）；
+  - 新增 `packages/brain/tests/conftest.py`（默认隔离宿主机真实 `WM_INPUT` 与真实光标漂移，保留 `@pytest.mark.win32_live_input` / `LINGPAW_LIVE_WIN32_INPUT=1` 硬件 opt-in，零削弱生产代码），全离线门禁 `uv run pytest -q` **173 passed（连续 2 次全绿，Hermetic 零抖动）**、`ruff` 0 告警、`mypy --strict` 38 文件 0 错、Electron `pnpm test` **13 passed**。
+- [x] **v3.0 外部交叉复核与 v3.1-revised 方案落盘（2026-12-22）**：
+  - 归档外部复核纪要 [`handoffs/2026-12-22-v3-plan-review.md`](handoffs/2026-12-22-v3-plan-review.md)；
+  - Owner 正式拍板修订 [`DECISIONS.md`](../adr/DECISIONS.md) 中 `ADR-002` 主航道方向并追加 `ADR-010 (Proposed)`；
+  - 闭环全部 `R-V3-01 ~ R-V3-12` 审查项并落盘 [`docs/plans/phase2-v3-general-runtime-and-cartridge-plan.md`](../plans/phase2-v3-general-runtime-and-cartridge-plan.md)（独立可强杀 UIA 子进程、`PhysicalInputLease` + UI 专属高危确认、仅 `idempotent_nav` 允许单次指针回退、百炼 24kHz JSON 协议适配、Tree-Walk 预检/返回值消毒/影子模式与 Wave 0.5 前置探针）。
+
 ---
 
-## 下一步执行计划（按 [`docs/plans/phase1-v2-dual-track-agent-plan.md`](../plans/phase1-v2-dual-track-agent-plan.md) §7 推进）
+## 下一步执行计划（按 [`docs/plans/phase2-v3-general-runtime-and-cartridge-plan.md`](../plans/phase2-v3-general-runtime-and-cartridge-plan.md) §3 推进）
 
-1. **Step 2 · 2 分钟上机「手脚物理冒烟」（下一步）**：运行 `lingpaw/drivers/m4_mechanics_smoke.py`（挂载完整安全执行器与 `manual` 按钮/`Ctrl+Shift+F12` 逃生热键），在实机前 2 分钟逐项实证 `buy_xp repeat=4`、拖拽上阵、展开装备包悬停穿装、越球偏移捡法球与 3/4/5 选 1 上半区点击 100% 生效且假 `VERIFIED = 0`，归档 `m4a-mechanics-smoke-report.md`。
-2. **Step 3 · M4A 正式首局端到端闭环**：启动 Brain WS + Electron 实时思考胶囊条，经人工点击「授权一局」打完一整把 S19 标准匹配并自动吊销授权归回 `Idle`，达成门禁后归档 `m4a-v2-first-match-report.md`。
+1. **v3.1-revised 外部 Agent 终审确认**：将 [`docs/plans/phase2-v3-general-runtime-and-cartridge-plan.md`](../plans/phase2-v3-general-runtime-and-cartridge-plan.md) 交外部 Agent 复核确认 9 项修正全部闭环。
+2. **Wave 0.5 前置实测探针（3 路并行）**：运行 `uia_probe`（独立子进程/PrintWindow/多屏 DPI/遮挡实测）、`qwen_live_probe`（百炼 Workspace WSS/JSON/24kHz 实测）与 `ptc_shadow_eval`（Tree-Walk 影子模式校准 `fuel` 与语法成功率），归档 `docs/research/reports/v3-probes-report.md` 后将 `ADR-010` 转 `Accepted` 并启动 Wave 1–3 Agent Team 并行实施。
+3. **（可选 / 待具备模拟器真机条件）金铲铲 `jcc_s19` 补验**：按既有 `m4_mechanics_smoke.py` 补跑 Step 2 物理冒烟与 Step 3 完整首局闭环。
