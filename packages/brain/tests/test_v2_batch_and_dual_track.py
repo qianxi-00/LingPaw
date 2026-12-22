@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
+import time
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +41,11 @@ from lingpaw.agent.strategist import (
     StrategistBackend,
     StrategyBrief,
 )
-from lingpaw.agent.v2_loop import V2MatchOrchestrator
+from lingpaw.agent.v2_loop import (
+    DEFAULT_LIVE_CHOICE_SETTLE_S,
+    DEFAULT_LIVE_SHOP_POST_CAPTURE_DELAY_S,
+    V2MatchOrchestrator,
+)
 from lingpaw.agent.v2_loop import build_arg_parser as build_v2_arg_parser
 from lingpaw.agent.verifier import (
     BatchLedgerVerifier,
@@ -50,6 +56,7 @@ from lingpaw.config import LingPawSettings
 from lingpaw.drivers.m4_mechanics_smoke import (
     ALL_SMOKE_CASES,
     run_mechanics_smoke,
+    run_smoke_case,
     save_smoke_report,
 )
 from lingpaw.drivers.m4_mechanics_smoke import build_arg_parser as build_smoke_arg_parser
@@ -83,6 +90,7 @@ def _compact_obs(
     hp: int | None = 86,
     lvl: int | None = 6,
     board_cnt: int | None = 6,
+    bench_cnt: int | None = None,
     satchel_open: bool = False,
     shop_open: bool = True,
     sensitive: bool = False,
@@ -105,6 +113,7 @@ def _compact_obs(
         hp=hp,
         lvl=lvl,
         board_cnt=board_cnt,
+        bench_cnt=bench_cnt,
         satchel_open=satchel_open,
         shop_open=shop_open,
         sensitive=sensitive,
@@ -1222,7 +1231,7 @@ async def test_m4_mechanics_smoke_offline_all_five_cases(tmp_path: Path) -> None
     finally:
         await runtime.stop()
 
-    # Smoke CLI parser defaults to manual mode and parses --orb-xy / --drag-coords
+    # Smoke CLI parser defaults to manual mode and parses --orb-xy / --drag-coords / --choice-x
     smoke_args = build_smoke_arg_parser().parse_args(
         [
             "--test",
@@ -1232,9 +1241,686 @@ async def test_m4_mechanics_smoke_offline_all_five_cases(tmp_path: Path) -> None
             "450,380",
             "--drag-coords",
             "260,695,505,385",
+            "--choice-x",
+            "785",
         ]
     )
     assert smoke_args.takeover_mode == "manual"
     assert smoke_args.test == "all"
     assert smoke_args.orb_xy == "450,380"
     assert smoke_args.drag_coords == "260,695,505,385"
+    assert smoke_args.choice_x == 785.0
+
+
+# ---------------------------------------------------------------------------
+# 9. Step 1.6 Pre-Live Hardening Regressions (P0-1 .. P2-7)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_collect_orb_hero_drop_and_satchel_open_anti_false_positive() -> None:
+    verifier = BatchLedgerVerifier()
+    orb_step = PlannedBatchStep(
+        action=SemanticAction(ActionKind.TAP, "collect_orb", 420, 310),
+        expected_phase=MatchPhase.PVE_PREP,
+        target_identity=phase_target_signature(MatchPhase.PVE_PREP),
+        op_key="collect_orb:420,310",
+    )
+    trace = BatchExecutionTrace(
+        batch=ExecutableBatch(steps=(orb_step,)),
+        step_traces=(StepExecutionTrace(0, orb_step, _ok_record("orb-1"), "orb-1"),),
+    )
+
+    # A. Hero drop onto bench (gold/items unchanged, bench_cnt 2 -> 3) -> VERIFIED
+    before_bench = _compact_obs(
+        phase=MatchPhase.PVE_PREP,
+        round_str="1-3",
+        gold=4,
+        board_cnt=2,
+        bench_cnt=2,
+        satchel_open=False,
+        items=[],
+    )
+    after_bench = _compact_obs(
+        phase=MatchPhase.PVE_PREP,
+        round_str="1-3",
+        gold=4,
+        board_cnt=2,
+        bench_cnt=3,
+        satchel_open=False,
+        items=[],
+    )
+    ver_bench = verifier.verify_batch(trace, before_bench, after_bench)
+    assert ver_bench.steps[0].status is VerifyStatus.VERIFIED
+
+    # B. Same-round hero auto-deploy onto board (gold/items unchanged, board_cnt 1 -> 2) -> VERIFIED
+    before_board = _compact_obs(
+        phase=MatchPhase.PVE_PREP,
+        round_str="1-3",
+        gold=4,
+        board_cnt=1,
+        bench_cnt=0,
+        satchel_open=False,
+        items=[],
+    )
+    after_board = _compact_obs(
+        phase=MatchPhase.PVE_PREP,
+        round_str="1-3",
+        gold=4,
+        board_cnt=2,
+        bench_cnt=0,
+        satchel_open=False,
+        items=[],
+    )
+    ver_board = verifier.verify_batch(trace, before_board, after_board)
+    assert ver_board.steps[0].status is VerifyStatus.VERIFIED
+
+    # C. Satchel opened (False -> True) exposing existing item (items [] -> ["锁子甲"]):
+    #    gold/bench/board unchanged -> MUST NOT falsely verify (returns UNCERTAIN)!
+    before_closed = _compact_obs(
+        phase=MatchPhase.PVE_PREP,
+        round_str="1-3",
+        gold=4,
+        board_cnt=2,
+        bench_cnt=2,
+        satchel_open=False,
+        items=[],
+    )
+    after_opened = _compact_obs(
+        phase=MatchPhase.PVE_PREP,
+        round_str="1-3",
+        gold=4,
+        board_cnt=2,
+        bench_cnt=2,
+        satchel_open=True,
+        items=["锁子甲"],
+    )
+    ver_satchel_flip = verifier.verify_batch(trace, before_closed, after_opened)
+    assert ver_satchel_flip.steps[0].status is VerifyStatus.UNCERTAIN
+
+    # D. Genuine item drop while satchel stayed open (True -> True) -> VERIFIED
+    before_open = _compact_obs(
+        phase=MatchPhase.PVE_PREP,
+        round_str="1-3",
+        gold=4,
+        board_cnt=2,
+        bench_cnt=2,
+        satchel_open=True,
+        items=[],
+    )
+    ver_item_gain = verifier.verify_batch(trace, before_open, after_opened)
+    assert ver_item_gain.steps[0].status is VerifyStatus.VERIFIED
+
+
+@pytest.mark.asyncio
+async def test_p1_2_orb_pickup_pre_open_satchel_gate_aborts_on_failure() -> None:
+    slot_map = load_slot_map()
+    rules = load_rules_snapshot()
+    driver = MockEmulatorDriver()
+    holder = LatestObservationHolder()
+    runtime = _make_manual_runtime(driver, holder, min_post_release_gap_s=0.0)
+
+    # Satchel stays closed after pre-open tap; 3rd obs would expose old item if orb_pickup ran!
+    scripted = _ScriptedV2Observer(
+        [
+            (_compact_obs(phase=MatchPhase.PVE_PREP, gold=10, satchel_open=False, items=[]), None),
+            (_compact_obs(phase=MatchPhase.PVE_PREP, gold=10, satchel_open=False, items=[]), None),
+            (
+                _compact_obs(
+                    phase=MatchPhase.PVE_PREP, gold=10, satchel_open=True, items=["锁子甲"]
+                ),
+                None,
+            ),
+        ]
+    )
+
+    await runtime.start()
+    try:
+        runtime.authorize_single_match("p1-2-orb-gate")
+        runtime.on_phase_observed(MatchPhase.PVE_PREP)
+        runtime.heartbeat_watchdog.disarm()
+
+        res = await run_smoke_case(
+            "orb_pickup",
+            runtime=runtime,
+            observer=scripted,
+            slot_map=slot_map,
+            rules=rules,
+            snapshot_holder=holder,
+            settle_s=0.0,
+            orb_xy=(420.0, 310.0),
+            ensure_satchel_for_orb=True,
+        )
+        assert res.passed is False
+        assert "satchel_open failed before orb_pickup" in res.details
+        assert scripted.calls == 2  # aborted before executing orb_pickup!
+    finally:
+        await runtime.stop()
+
+
+def test_p1_3_orb_translator_default_zero_overshoot_and_explicit_override() -> None:
+    slot_map = load_slot_map()
+    rules = load_rules_snapshot()
+
+    # Default translator: orb_overshoot_norm == 0.0 -> no secondary drift toward (505, 490)
+    default_translator = BatchTranslator(slot_map, rules)
+    obs_orb = _compact_obs(
+        phase=MatchPhase.PVE_PREP,
+        steps=[BatchStepSpec(op=BatchStepOp.TAP, x=420, y=310, purpose="orb")],
+    )
+    batch_default = default_translator.translate(obs_orb, grant_active=True)
+    assert len(batch_default.steps) == 1
+    assert batch_default.steps[0].meta["overshoot_x1000"] == 420.0
+    assert batch_default.steps[0].meta["overshoot_y1000"] == 310.0
+    assert (batch_default.steps[0].action.x, batch_default.steps[0].action.y) == (
+        round(0.420 * 1920),
+        round(0.310 * 1092),
+    )
+
+    # Still clamps out-of-bounds orb coordinates into ORB_CLAMP_1000 ([160, 840] x [240, 720])
+    obs_oob = _compact_obs(
+        phase=MatchPhase.PVE_PREP,
+        steps=[BatchStepSpec(op=BatchStepOp.TAP, x=80, y=100, purpose="orb")],
+    )
+    batch_oob = default_translator.translate(obs_oob, grant_active=True)
+    assert batch_oob.steps[0].meta["overshoot_x1000"] == 160.0
+    assert batch_oob.steps[0].meta["overshoot_y1000"] == 240.0
+
+    # Explicit orb_overshoot_norm=35.0 still applies +35.0 overshoot toward center
+    explicit_translator = BatchTranslator(slot_map, rules, orb_overshoot_norm=35.0)
+    obs_left = _compact_obs(
+        phase=MatchPhase.PVE_PREP,
+        steps=[BatchStepSpec(op=BatchStepOp.TAP, x=300, y=490, purpose="orb")],
+    )
+    batch_explicit = explicit_translator.translate(obs_left, grant_active=True)
+    assert pytest.approx(batch_explicit.steps[0].meta["overshoot_x1000"], abs=0.5) == 335.0
+    assert pytest.approx(batch_explicit.steps[0].meta["overshoot_y1000"], abs=0.5) == 490.0
+
+
+@pytest.mark.asyncio
+async def test_p1_4_choice_upper_four_card_gap_priority_and_choice_settle_interrupt() -> None:
+    slot_map = load_slot_map()
+    rules = load_rules_snapshot()
+    driver = MockEmulatorDriver()
+    holder = LatestObservationHolder()
+    runtime = _make_manual_runtime(driver, holder, min_post_release_gap_s=0.0)
+
+    await runtime.start()
+    try:
+        runtime.authorize_single_match("p1-4-choice")
+        runtime.on_phase_observed(MatchPhase.AUGMENT_OR_ANVIL)
+        runtime.heartbeat_watchdog.disarm()
+
+        # A. 4-choose-1 with empty steps -> avoids x=500 gap by choosing x=405, clamps y=520->460
+        obs_four = _ScriptedV2Observer(
+            [
+                (
+                    _compact_obs(
+                        phase=MatchPhase.AUGMENT_OR_ANVIL,
+                        choices=["A", "B", "C", "D"],
+                        steps=[],
+                    ),
+                    None,
+                ),
+                (_compact_obs(phase=MatchPhase.PVP_PREP), None),
+            ]
+        )
+        res_four = await run_smoke_case(
+            "choice_upper",
+            runtime=runtime,
+            observer=obs_four,
+            slot_map=slot_map,
+            rules=rules,
+            snapshot_holder=holder,
+            settle_s=0.0,
+        )
+        assert res_four.passed is True
+        touch_downs = [(ev[3], ev[4]) for ev in driver.events if ev[1] == "touch_down"]
+        assert touch_downs[-1] == (round(0.405 * 1920), round(0.460 * 1092))
+
+        # B. before.steps choice tap x=215 takes precedence over 4-choose-1 fallback
+        driver.events.clear()
+        obs_suggested = _ScriptedV2Observer(
+            [
+                (
+                    _compact_obs(
+                        phase=MatchPhase.AUGMENT_OR_ANVIL,
+                        choices=["A", "B", "C", "D"],
+                        steps=[BatchStepSpec(op=BatchStepOp.TAP, x=215, y=380, purpose="choice")],
+                    ),
+                    None,
+                ),
+                (_compact_obs(phase=MatchPhase.PVP_PREP), None),
+            ]
+        )
+        res_sugg = await run_smoke_case(
+            "choice_upper",
+            runtime=runtime,
+            observer=obs_suggested,
+            slot_map=slot_map,
+            rules=rules,
+            snapshot_holder=holder,
+            settle_s=0.0,
+        )
+        assert res_sugg.passed is True
+        touch_downs = [(ev[3], ev[4]) for ev in driver.events if ev[1] == "touch_down"]
+        assert touch_downs[-1] == (round(0.215 * 1920), round(0.460 * 1092))
+
+        # C. Explicit choice_x=785 overrides before.steps choice tap
+        driver.events.clear()
+        obs_override = _ScriptedV2Observer(
+            [
+                (
+                    _compact_obs(
+                        phase=MatchPhase.AUGMENT_OR_ANVIL,
+                        choices=["A", "B", "C", "D"],
+                        steps=[BatchStepSpec(op=BatchStepOp.TAP, x=215, y=380, purpose="choice")],
+                    ),
+                    None,
+                ),
+                (_compact_obs(phase=MatchPhase.PVP_PREP), None),
+            ]
+        )
+        res_override = await run_smoke_case(
+            "choice_upper",
+            runtime=runtime,
+            observer=obs_override,
+            slot_map=slot_map,
+            rules=rules,
+            snapshot_holder=holder,
+            settle_s=0.0,
+            choice_x=785.0,
+        )
+        assert res_override.passed is True
+        touch_downs = [(ev[3], ev[4]) for ev in driver.events if ev[1] == "touch_down"]
+        assert touch_downs[-1] == (round(0.785 * 1920), round(0.460 * 1092))
+
+        # Out-of-range choice_x raises ValueError
+        with pytest.raises(ValueError, match="choice_x"):
+            await run_smoke_case(
+                "choice_upper",
+                runtime=runtime,
+                observer=obs_override,
+                slot_map=slot_map,
+                rules=rules,
+                choice_x=1001.0,
+            )
+
+        # D. Settle wait uses max(settle_s, DEFAULT_LIVE_CHOICE_SETTLE_S) for choice_upper
+        #    and interrupts immediately on stop_signal.trigger_stop!
+        real_event = runtime.stop_signal.event
+        recorded_waits: list[float | None] = []
+        loop = asyncio.get_running_loop()
+        settle_entered = asyncio.Event()
+
+        class _SpyEvent:
+            def is_set(self) -> bool:
+                return real_event.is_set()
+
+            def set(self) -> None:
+                real_event.set()
+
+            def clear(self) -> None:
+                real_event.clear()
+
+            def wait(self, timeout: float | None = None) -> bool:
+                recorded_waits.append(timeout)
+                if timeout is not None and timeout >= DEFAULT_LIVE_CHOICE_SETTLE_S:
+                    loop.call_soon_threadsafe(settle_entered.set)
+                return real_event.wait(timeout)
+
+        runtime.stop_signal.event = _SpyEvent()  # type: ignore[assignment]
+        try:
+            obs_wait = _ScriptedV2Observer(
+                [
+                    (
+                        _compact_obs(
+                            phase=MatchPhase.AUGMENT_OR_ANVIL,
+                            choices=["A", "B", "C"],
+                        ),
+                        None,
+                    ),
+                    (_compact_obs(phase=MatchPhase.PVP_PREP), None),
+                ]
+            )
+            smoke_task = asyncio.create_task(
+                run_smoke_case(
+                    "choice_upper",
+                    runtime=runtime,
+                    observer=obs_wait,
+                    slot_map=slot_map,
+                    rules=rules,
+                    snapshot_holder=holder,
+                    settle_s=0.05,
+                )
+            )
+            await asyncio.wait_for(settle_entered.wait(), timeout=1.0)
+            t_stop = time.perf_counter()
+            runtime.stop_signal.trigger_stop("interrupt_smoke_settle")
+            await smoke_task
+            assert time.perf_counter() - t_stop < 0.25
+            assert DEFAULT_LIVE_CHOICE_SETTLE_S in recorded_waits
+
+            # Also verify V2MatchOrchestrator uses DEFAULT_LIVE_CHOICE_SETTLE_S on pick_choice
+            runtime.authorize_single_match("p1-4-v2-settle")
+            runtime.on_phase_observed(MatchPhase.AUGMENT_OR_ANVIL)
+            runtime.heartbeat_watchdog.disarm()
+            recorded_waits.clear()
+            settle_entered.clear()
+            orch_obs = _ScriptedV2Observer(
+                [
+                    (
+                        _compact_obs(
+                            phase=MatchPhase.AUGMENT_OR_ANVIL,
+                            choices=["A", "B", "C"],
+                            steps=[
+                                BatchStepSpec(op=BatchStepOp.TAP, x=500, y=380, purpose="choice")
+                            ],
+                        ),
+                        None,
+                    ),
+                    (_compact_obs(phase=MatchPhase.PVP_PREP), None),
+                ]
+            )
+            orch = V2MatchOrchestrator(
+                runtime=runtime,
+                observer=orch_obs,
+                slot_map=slot_map,
+                rules=rules,
+                snapshot_holder=holder,
+                post_batch_settle_s=0.05,
+                shop_post_capture_delay_s=DEFAULT_LIVE_SHOP_POST_CAPTURE_DELAY_S,
+            )
+            orch_task = asyncio.create_task(orch.step_once())
+            await asyncio.wait_for(settle_entered.wait(), timeout=1.0)
+            t_stop2 = time.perf_counter()
+            runtime.stop_signal.trigger_stop("interrupt_v2_settle")
+            await orch_task
+            assert time.perf_counter() - t_stop2 < 0.25
+            assert DEFAULT_LIVE_CHOICE_SETTLE_S in recorded_waits
+        finally:
+            runtime.stop_signal.event = real_event
+    finally:
+        await runtime.stop()
+
+
+def test_p1_5_ledger_verifier_zero_cost_guard_mixed_residual_and_sell_refresh() -> None:
+    slot_map = load_slot_map()
+    rules = load_rules_snapshot()
+    translator = BatchTranslator(slot_map, rules)
+    verifier = BatchLedgerVerifier()
+
+    # A. Same-round paid buy_shop_slot (no sell/orb) with actual_gold_delta == 0
+    #    even when shop_slot_emptied=True (animation jitter) -> UNCERTAIN, NEVER VERIFIED!
+    before_buy = _compact_obs(
+        round_str="3-2",
+        gold=30,
+        shop=["俄洛伊:1", "巴德:2", "", "", ""],
+        steps=[BatchStepSpec(op=BatchStepOp.SLOT_TAP, target="shop_0")],
+    )
+    b_buy = translator.translate(before_buy, grant_active=True)
+    t_buy = BatchExecutionTrace(
+        batch=b_buy,
+        step_traces=(
+            StepExecutionTrace(0, b_buy.steps[0], _ok_record("buy-0"), "buy-0", True),
+        ),
+    )
+    after_buy_zero = _compact_obs(
+        round_str="3-2",
+        gold=30,  # 0 gold spent for a 1-cost card!
+        shop=["", "巴德:2", "", "", ""],
+    )
+    v_buy_zero = verifier.verify_batch(t_buy, before_buy, after_buy_zero)
+    assert v_buy_zero.steps[0].status is VerifyStatus.UNCERTAIN
+
+    # B. Mixed batch [buy_xp(-4), buy_shop_slot(shop_2, cost=3)]:
+    #    actual_gold_delta == -4 and shop_2 NOT emptied -> buy_xp VERIFIED, buy_shop_slot REJECTED!
+    before_mix1 = _compact_obs(
+        round_str="3-2",
+        gold=30,
+        lvl=5,
+        shop=["", "", "璐璐:3", "", ""],
+        steps=[
+            BatchStepSpec(op=BatchStepOp.SLOT_TAP, target="buy_xp"),
+            BatchStepSpec(op=BatchStepOp.SLOT_TAP, target="shop_2"),
+        ],
+    )
+    b_mix1 = translator.translate(before_mix1, grant_active=True)
+    assert [s.action.name for s in b_mix1.steps] == ["buy_xp", "buy_shop_slot"]
+    t_mix1 = BatchExecutionTrace(
+        batch=b_mix1,
+        step_traces=(
+            StepExecutionTrace(0, b_mix1.steps[0], _ok_record("xp-1"), "xp-1", None),
+            StepExecutionTrace(1, b_mix1.steps[1], _ok_record("shop-2"), "shop-2", False),
+        ),
+    )
+    after_mix1 = _compact_obs(
+        round_str="3-2",
+        gold=26,  # only buy_xp(-4) deducted
+        lvl=5,
+        shop=["", "", "璐璐:3", "", ""],  # shop_2 still occupied!
+    )
+    v_mix1 = verifier.verify_batch(t_mix1, before_mix1, after_mix1)
+    assert v_mix1.steps[0].status is VerifyStatus.VERIFIED
+    assert v_mix1.steps[1].status is VerifyStatus.REJECTED
+
+    # C. Mixed batch [buy_xp(-4), refresh_shop(-2)]:
+    #    actual_gold_delta == -4 (only buy_xp paid) and after.shop has 1-char OCR jitter
+    #    -> refresh_shop MUST be UNCERTAIN, NEVER VERIFIED!
+    before_mix2 = _compact_obs(
+        round_str="3-2",
+        gold=30,
+        lvl=5,
+        shop=["俄洛伊:1", "巴德:2", "璐璐:3", "", ""],
+        steps=[
+            BatchStepSpec(op=BatchStepOp.SLOT_TAP, target="buy_xp"),
+            BatchStepSpec(op=BatchStepOp.SLOT_TAP, target="refresh_shop"),
+        ],
+    )
+    b_mix2 = translator.translate(before_mix2, grant_active=True)
+    assert [s.action.name for s in b_mix2.steps] == ["buy_xp", "refresh_shop"]
+    t_mix2 = BatchExecutionTrace(
+        batch=b_mix2,
+        step_traces=(
+            StepExecutionTrace(0, b_mix2.steps[0], _ok_record("xp-2"), "xp-2", None),
+            StepExecutionTrace(1, b_mix2.steps[1], _ok_record("ref-2"), "ref-2", None),
+        ),
+    )
+    after_mix2 = _compact_obs(
+        round_str="3-2",
+        gold=26,  # only -4 paid, NOT -6!
+        lvl=5,
+        shop=["俄洛依:1", "巴德:2", "璐璐:3", "", ""],  # 1-char jitter on card name
+    )
+    v_mix2 = verifier.verify_batch(t_mix2, before_mix2, after_mix2)
+    assert v_mix2.steps[1].status is VerifyStatus.UNCERTAIN
+
+    # D. Mixed batch [sell_unit(+3), refresh_shop(-2)] with net +1 gold:
+    #    has_gold_gain_op allows positive net delta -> BOTH sell_unit and refresh_shop VERIFIED!
+    before_sell_ref = _compact_obs(
+        round_str="3-2",
+        gold=20,
+        lvl=5,
+        board_cnt=5,
+        shop=["俄洛伊:1", "巴德:2", "璐璐:3", "", ""],
+        steps=[
+            BatchStepSpec(
+                op=BatchStepOp.DRAG,
+                x1=260,
+                y1=695,
+                x2=500,
+                y2=940,
+                purpose="sell_unit",
+            ),
+            BatchStepSpec(op=BatchStepOp.SLOT_TAP, target="refresh_shop"),
+        ],
+    )
+    b_sell_ref = translator.translate(before_sell_ref, grant_active=True)
+    assert [s.action.name for s in b_sell_ref.steps] == ["sell_unit", "refresh_shop"]
+    t_sell_ref = BatchExecutionTrace(
+        batch=b_sell_ref,
+        step_traces=(
+            StepExecutionTrace(0, b_sell_ref.steps[0], _ok_record("sell-1"), "sell-1", None),
+            StepExecutionTrace(1, b_sell_ref.steps[1], _ok_record("ref-3"), "ref-3", None),
+        ),
+    )
+    after_sell_ref = _compact_obs(
+        round_str="3-2",
+        gold=21,  # sold 3-cost (+3) and refreshed (-2) -> net +1 gold!
+        lvl=5,
+        board_cnt=5,
+        shop=["拉克丝:3", "厄斐琉斯:2", "纳尔:2", "", ""],
+    )
+    v_sell_ref = verifier.verify_batch(t_sell_ref, before_sell_ref, after_sell_ref)
+    assert v_sell_ref.actual_gold_delta == 1
+    assert [sv.status for sv in v_sell_ref.steps] == [
+        VerifyStatus.VERIFIED,
+        VerifyStatus.VERIFIED,
+    ]
+
+
+def test_p1_6_pure_coord_equip_snaps_to_slot_zero_center() -> None:
+    slot_map = load_slot_map()
+    rules = load_rules_snapshot()
+    translator = BatchTranslator(slot_map, rules)
+
+    obs = _compact_obs(
+        satchel_open=True,
+        items=["反曲之弓"],  # only slot 0 populated; (95, 225) is 0.063 <= 0.065 from slot 0
+        steps=[
+            BatchStepSpec(
+                op=BatchStepOp.DRAG,
+                x1=95,
+                y1=225,
+                x2=505,
+                y2=385,
+                purpose="equip_item",
+            )
+        ],
+    )
+    batch = translator.translate(obs, grant_active=True)
+    assert len(batch.steps) == 1
+    step = batch.steps[0]
+    assert step.action.name == "equip_item"
+    assert step.meta["item_slot"] == 0
+    expected_slot0_px = slot_map.item_slots[0].to_pixels(1920, 1092)
+    raw_px_x = round(0.095 * 1920)
+    assert (step.action.x, step.action.y) == expected_slot0_px
+    assert step.action.x != raw_px_x
+
+
+@pytest.mark.asyncio
+async def test_p2_7_shop_post_capture_delay_stop_interrupt_and_smoke_diagnostics(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    slot_map = load_slot_map()
+    rules = load_rules_snapshot()
+    driver = MockEmulatorDriver()
+    holder = LatestObservationHolder()
+    runtime = _make_manual_runtime(driver, holder, min_post_release_gap_s=0.0)
+
+    # Negative delay validation on BatchRunner and V2MatchOrchestrator
+    with pytest.raises(ValueError, match="shop_post_capture_delay_s"):
+        BatchRunner(runtime, slot_map, shop_post_capture_delay_s=-0.1)
+    with pytest.raises(ValueError, match="shop_post_capture_delay_s"):
+        V2MatchOrchestrator(
+            runtime=runtime,
+            observer=_ScriptedV2Observer([(_compact_obs(), None)]),
+            slot_map=slot_map,
+            rules=rules,
+            shop_post_capture_delay_s=-0.1,
+        )
+
+    before_obs = _compact_obs(
+        gold=30,
+        shop=["俄洛伊:1", "", "", "", ""],
+        steps=[BatchStepSpec(op=BatchStepOp.SLOT_TAP, target="shop_0")],
+    )
+    holder.update(before_obs.to_observed_game_state())
+    ref_frame = _make_shop_frame(0, populated=True)
+    capture_calls = 0
+
+    def _capture() -> np.ndarray:
+        nonlocal capture_calls
+        capture_calls += 1
+        return ref_frame
+
+    translator = BatchTranslator(slot_map, rules)
+    batch = translator.translate(before_obs, grant_active=True)
+    runner = BatchRunner(
+        runtime,
+        slot_map,
+        capture_bgr=_capture,
+        shop_post_capture_delay_s=0.5,
+    )
+
+    real_event = runtime.stop_signal.event
+    delay_entered = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    class _DelaySpyEvent:
+        def is_set(self) -> bool:
+            return real_event.is_set()
+
+        def set(self) -> None:
+            real_event.set()
+
+        def clear(self) -> None:
+            real_event.clear()
+
+        def wait(self, timeout: float | None = None) -> bool:
+            if timeout is not None and timeout >= 0.4:
+                loop.call_soon_threadsafe(delay_entered.set)
+            return real_event.wait(timeout)
+
+    await runtime.start()
+    try:
+        runtime.authorize_single_match("p2-7-delay")
+        runtime.on_phase_observed(MatchPhase.PVP_PREP)
+        runtime.heartbeat_watchdog.disarm()
+        snap = await runtime.visual_pool.capture_async()
+
+        runtime.stop_signal.event = _DelaySpyEvent()  # type: ignore[assignment]
+        try:
+            run_task = asyncio.create_task(
+                runner.execute_batch(batch, initial_snapshot=snap, reference_bgr=ref_frame)
+            )
+            await asyncio.wait_for(delay_entered.wait(), timeout=1.0)
+            t_stop = time.perf_counter()
+            runtime.stop_signal.trigger_stop("emergency_stop_during_shop_delay")
+            trace = await run_task
+            elapsed_after_stop = time.perf_counter() - t_stop
+        finally:
+            runtime.stop_signal.event = real_event
+
+        assert elapsed_after_stop < 0.25
+        assert len(trace.step_traces) == 1
+        assert trace.step_traces[0].record.status is VerifyStatus.VERIFIED
+        assert trace.step_traces[0].shop_slot_emptied is None
+        assert capture_calls == 1  # pre_bgr only; post_bgr skipped after stop!
+
+        # Verify fallback warning logs and drag_unit board_cnt < lvl unchanged hint
+        runtime.authorize_single_match("p2-7-diag")
+        runtime.on_phase_observed(MatchPhase.PVP_PREP)
+        runtime.heartbeat_watchdog.disarm()
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="lingpaw.drivers.m4_mechanics_smoke"):
+            drag_obs = _ScriptedV2Observer(
+                [
+                    (_compact_obs(lvl=5, board_cnt=3), None),
+                    (_compact_obs(lvl=5, board_cnt=3), None),
+                ]
+            )
+            drag_res = await run_smoke_case(
+                "drag_unit",
+                runtime=runtime,
+                observer=drag_obs,
+                slot_map=slot_map,
+                rules=rules,
+                snapshot_holder=holder,
+                settle_s=0.0,
+            )
+        assert drag_res.passed is False
+        assert "board_cnt unchanged despite board_cnt < lvl" in drag_res.details
+        assert any("drag_unit smoke falling back" in rec.message for rec in caplog.records)
+    finally:
+        await runtime.stop()

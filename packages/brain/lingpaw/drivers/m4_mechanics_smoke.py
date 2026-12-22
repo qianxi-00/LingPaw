@@ -36,7 +36,9 @@ from lingpaw.agent.batch_runner import (
 )
 from lingpaw.agent.match_loop import LatestObservationHolder
 from lingpaw.agent.v2_loop import (
+    DEFAULT_LIVE_CHOICE_SETTLE_S,
     DEFAULT_LIVE_POST_RELEASE_GAP_S,
+    DEFAULT_LIVE_SHOP_POST_CAPTURE_DELAY_S,
     LiveV2ObservationSource,
     V2ObservationSource,
     v2_cli_heartbeat_loop,
@@ -141,6 +143,14 @@ def _parse_drag_coords_1000(raw: str | None) -> tuple[float, float, float, float
     return (vals[0], vals[1], vals[2], vals[3])
 
 
+def _validate_choice_x(raw: float | None) -> float | None:
+    if raw is None:
+        return None
+    if not (0.0 <= raw <= 1000.0):
+        raise ValueError(f"choice_x out of 0..1000 range: {raw!r}")
+    return float(raw)
+
+
 def _find_first_equippable_slot(obs: CompactObservation, rules: RulesSnapshot) -> int | None:
     for idx, item_name in enumerate(obs.items):
         cleaned = item_name.strip()
@@ -162,7 +172,9 @@ def _build_smoke_steps_for_case(
     *,
     orb_xy: tuple[float, float] | None = None,
     drag_coords: tuple[float, float, float, float] | None = None,
+    choice_x: float | None = None,
 ) -> list[BatchStepSpec]:
+    validated_choice_x = _validate_choice_x(choice_x)
     if case_name == "xp_burst":
         return [BatchStepSpec(op=BatchStepOp.SLOT_TAP, target="buy_xp", repeat=4)]
 
@@ -196,6 +208,14 @@ def _build_smoke_steps_for_case(
                 board_mid = slot_map.board_grid[1][3]
                 x1, y1 = bench0.nx * 1000.0, bench0.ny * 1000.0
                 x2, y2 = board_mid.nx * 1000.0, board_mid.ny * 1000.0
+                logger.warning(
+                    "drag_unit smoke falling back to default coordinates "
+                    "(%.1f, %.1f) -> (%.1f, %.1f) (no --drag-coords or observer move_unit step)",
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                )
         return [
             BatchStepSpec(
                 op=BatchStepOp.DRAG,
@@ -237,6 +257,12 @@ def _build_smoke_steps_for_case(
         else:
             dst_pt = slot_map.board_grid[1][3]
             dst_x, dst_y = dst_pt.nx * 1000.0, dst_pt.ny * 1000.0
+            logger.warning(
+                "satchel_equip smoke falling back to default target coordinate "
+                "(%.1f, %.1f) (no observer equip_item step)",
+                dst_x,
+                dst_y,
+            )
         return [
             BatchStepSpec(
                 op=BatchStepOp.DRAG,
@@ -275,6 +301,12 @@ def _build_smoke_steps_for_case(
                 ox, oy = suggested_orb.x, suggested_orb.y
             else:
                 ox, oy = 380.0, 480.0
+                logger.warning(
+                    "orb_pickup smoke falling back to default coordinate (%.1f, %.1f) "
+                    "(no --orb-xy or observer orb step)",
+                    ox,
+                    oy,
+                )
         return [
             BatchStepSpec(
                 op=BatchStepOp.TAP,
@@ -287,12 +319,32 @@ def _build_smoke_steps_for_case(
         ]
 
     if case_name == "choice_upper":
-        # Deliberately pass y=520 (where "查看详情" sits) so translator clamping to [250, 460]
-        # is verified end-to-end!
+        # Priority: explicit --choice-x -> first choice tap in before.steps ->
+        # 405.0 (4-choose-1 avoids x=500 gap) -> 500.0. Always pass y=520.0 so
+        # translator clamping to [250, 460] is verified end-to-end!
+        if validated_choice_x is not None:
+            cx = validated_choice_x
+        else:
+            suggested_choice = next(
+                (
+                    st
+                    for st in before.steps
+                    if st.op is BatchStepOp.TAP
+                    and (st.purpose or "").strip().lower() == "choice"
+                    and st.x is not None
+                ),
+                None,
+            )
+            if suggested_choice is not None and suggested_choice.x is not None:
+                cx = suggested_choice.x
+            elif len(before.choices) == 4:
+                cx = 405.0
+            else:
+                cx = 500.0
         return [
             BatchStepSpec(
                 op=BatchStepOp.TAP,
-                x=500.0,
+                x=cx,
                 y=520.0,
                 hold_ms=int(UNITY_TAP_HOLD_MS),
                 purpose="choice",
@@ -312,13 +364,25 @@ async def run_smoke_case(
     snapshot_holder: LatestObservationHolder | None = None,
     capture_bgr: Callable[[], np.ndarray] | None = None,
     settle_s: float = 0.0,
+    shop_post_capture_delay_s: float = 0.0,
     orb_xy: tuple[float, float] | None = None,
     drag_coords: tuple[float, float, float, float] | None = None,
+    choice_x: float | None = None,
     ensure_satchel_for_orb: bool = False,
 ) -> SmokeCaseResult:
     """Execute one mechanics smoke case through ``BatchTranslator -> BatchRunner -> Verifier``."""
+    validated_choice_x = _validate_choice_x(choice_x)
+    if shop_post_capture_delay_s < 0.0:
+        raise ValueError(
+            f"shop_post_capture_delay_s must be >= 0, got {shop_post_capture_delay_s}"
+        )
     translator = BatchTranslator(slot_map, rules)
-    runner = BatchRunner(runtime, slot_map, capture_bgr=capture_bgr)
+    runner = BatchRunner(
+        runtime,
+        slot_map,
+        capture_bgr=capture_bgr,
+        shop_post_capture_delay_s=shop_post_capture_delay_s,
+    )
     verifier = BatchLedgerVerifier()
     playbook = MatchPlaybookMemory()
 
@@ -343,8 +407,8 @@ async def run_smoke_case(
             reference_bgr=before_bgr,
         )
         total_steps += len(open_trace.step_traces)
-        if settle_s > 0.0:
-            await asyncio.sleep(settle_s)
+        if settle_s > 0.0 and not runtime.stop_signal.is_stopped:
+            await asyncio.to_thread(runtime.stop_signal.event.wait, settle_s)
         reobs, reobs_bgr = await observer.observe(playbook=playbook, force=True)
         open_ver = verifier.verify_batch(open_trace, before_obs, reobs)
         if open_ver.overall_status is not VerifyStatus.VERIFIED or not reobs.satchel_open:
@@ -386,9 +450,23 @@ async def run_smoke_case(
                 reference_bgr=before_bgr,
             )
             total_steps += len(open_trace.step_traces)
-            if settle_s > 0.0:
-                await asyncio.sleep(settle_s)
-            before_obs, before_bgr = await observer.observe(playbook=playbook, force=True)
+            if settle_s > 0.0 and not runtime.stop_signal.is_stopped:
+                await asyncio.to_thread(runtime.stop_signal.event.wait, settle_s)
+            reobs, reobs_bgr = await observer.observe(playbook=playbook, force=True)
+            open_ver = verifier.verify_batch(open_trace, before_obs, reobs)
+            if open_ver.overall_status is not VerifyStatus.VERIFIED or not reobs.satchel_open:
+                dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                return SmokeCaseResult(
+                    case_name=case_name,
+                    passed=False,
+                    overall_status=open_ver.overall_status.value,
+                    steps_executed=total_steps,
+                    duration_ms=dur_ms,
+                    expected_gold_delta=0,
+                    actual_gold_delta=open_ver.actual_gold_delta,
+                    details=f"satchel_open failed before orb_pickup: {open_ver.feedback_line}",
+                )
+            before_obs, before_bgr = reobs, reobs_bgr
             if snapshot_holder is not None:
                 snapshot_holder.update(before_obs.to_observed_game_state())
             snap = await runtime.visual_pool.capture_async()
@@ -400,6 +478,7 @@ async def run_smoke_case(
         rules,
         orb_xy=orb_xy,
         drag_coords=drag_coords,
+        choice_x=validated_choice_x,
     )
     enriched_obs = before_obs.model_copy(update={"steps": proposed_steps})
     batch = translator.translate(
@@ -425,8 +504,13 @@ async def run_smoke_case(
         reference_bgr=before_bgr,
     )
     total_steps += len(trace.step_traces)
-    if settle_s > 0.0:
-        await asyncio.sleep(settle_s)
+    if settle_s > 0.0 and not runtime.stop_signal.is_stopped:
+        wait_s = (
+            max(settle_s, DEFAULT_LIVE_CHOICE_SETTLE_S)
+            if case_name == "choice_upper"
+            else settle_s
+        )
+        await asyncio.to_thread(runtime.stop_signal.event.wait, wait_s)
     after_obs, _after_bgr = await observer.observe(playbook=playbook, force=True)
     ver = verifier.verify_batch(trace, before_obs, after_obs)
     dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -442,6 +526,18 @@ async def run_smoke_case(
         details += (
             " [hint: board_cnt >= lvl before drag; vacate 1 board slot so deploy increases"
             " board_cnt]"
+        )
+    elif (
+        case_name == "drag_unit"
+        and ver.overall_status is VerifyStatus.UNCERTAIN
+        and before_obs.lvl is not None
+        and before_obs.board_cnt is not None
+        and before_obs.board_cnt < before_obs.lvl
+        and after_obs.board_cnt == before_obs.board_cnt
+    ):
+        details += (
+            " [hint: board_cnt unchanged despite board_cnt < lvl; check source bench slot"
+            " had a unit and target hex was empty rather than a swap]"
         )
     return SmokeCaseResult(
         case_name=case_name,
@@ -465,12 +561,19 @@ async def run_mechanics_smoke(
     snapshot_holder: LatestObservationHolder | None = None,
     capture_bgr: Callable[[], np.ndarray] | None = None,
     settle_s: float = 0.0,
+    shop_post_capture_delay_s: float = 0.0,
     min_post_release_gap_s: float = DEFAULT_LIVE_POST_RELEASE_GAP_S,
     orb_xy: tuple[float, float] | None = None,
     drag_coords: tuple[float, float, float, float] | None = None,
+    choice_x: float | None = None,
     ensure_satchel_for_orb: bool = False,
 ) -> SmokeSuiteReport:
     """Run one or more Step 2 mechanics smoke cases and return a structured report."""
+    validated_choice_x = _validate_choice_x(choice_x)
+    if shop_post_capture_delay_s < 0.0:
+        raise ValueError(
+            f"shop_post_capture_delay_s must be >= 0, got {shop_post_capture_delay_s}"
+        )
     started = utc_now_iso()
     results: list[SmokeCaseResult] = []
     for case in cases:
@@ -497,8 +600,10 @@ async def run_mechanics_smoke(
             snapshot_holder=snapshot_holder,
             capture_bgr=capture_bgr,
             settle_s=settle_s,
+            shop_post_capture_delay_s=shop_post_capture_delay_s,
             orb_xy=orb_xy,
             drag_coords=drag_coords,
+            choice_x=validated_choice_x,
             ensure_satchel_for_orb=ensure_satchel_for_orb,
         )
         results.append(res)
@@ -586,9 +691,11 @@ async def _run_live_smoke_cli(args: argparse.Namespace) -> int:
             snapshot_holder=holder,
             capture_bgr=_capture_live_bgr,
             settle_s=0.35,
+            shop_post_capture_delay_s=DEFAULT_LIVE_SHOP_POST_CAPTURE_DELAY_S,
             min_post_release_gap_s=DEFAULT_LIVE_POST_RELEASE_GAP_S,
             orb_xy=_parse_xy_1000(args.orb_xy),
             drag_coords=_parse_drag_coords_1000(args.drag_coords),
+            choice_x=_validate_choice_x(args.choice_x),
             ensure_satchel_for_orb=True,
         )
         out_path = save_smoke_report(
@@ -664,6 +771,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Optional 'x1,y1,x2,y2' (0..1000) coordinate override for drag_unit smoke test.",
+    )
+    parser.add_argument(
+        "--choice-x",
+        type=float,
+        default=None,
+        help="Optional x coordinate (0..1000) override for choice_upper smoke test.",
     )
     return parser
 

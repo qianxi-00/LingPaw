@@ -252,8 +252,8 @@ class BatchTranslator:
     - Strict phase allowlist & single-match grant gates;
     - ``t_rem <= 4.0s`` freeze (except emergency deploy) and ``t_rem <= 10.0s`` no refresh;
     - 3 hard batch-splitting rules (``R-V2-08``) + ``satchel_open`` gate (``R-V2-01``);
-    - Clamping for choice (``y in [250, 460]``), orb (``+35`` overshoot), carousel (``+35 deg``),
-      and inspect (excluding top-right corner);
+    - Clamping for choice (``y in [250, 460]``), orb (safe clamp, optional overshoot),
+      carousel (``+35 deg``), and inspect (excluding top-right corner);
     - Unity 60FPS touch physics (``70ms`` tap, ``130/380/100`` or ``250ms`` drag, ``WAIT``).
     """
 
@@ -262,7 +262,7 @@ class BatchTranslator:
         slot_map: SlotMap,
         rules: RulesSnapshot,
         *,
-        orb_overshoot_norm: float = 35.0,
+        orb_overshoot_norm: float = 0.0,
         carousel_lead_deg: float = 35.0,
     ) -> None:
         if orb_overshoot_norm < 0.0:
@@ -361,7 +361,8 @@ class BatchTranslator:
         item_name = obs.items[best_idx].strip()
         if not item_name:
             return None
-        return (best_idx, item_name, spec.x1, spec.y1)
+        slot_pt = self._slot_map.item_slots[best_idx]
+        return (best_idx, item_name, slot_pt.nx * 1000.0, slot_pt.ny * 1000.0)
 
     def _finalize_steps(
         self,
@@ -1142,10 +1143,16 @@ class BatchRunner:
         slot_map: SlotMap,
         *,
         capture_bgr: Callable[[], np.ndarray] | None = None,
+        shop_post_capture_delay_s: float = 0.0,
     ) -> None:
+        if shop_post_capture_delay_s < 0.0:
+            raise ValueError(
+                f"shop_post_capture_delay_s must be >= 0, got {shop_post_capture_delay_s}"
+            )
         self._runtime = runtime
         self._slot_map = slot_map
         self._capture_bgr = capture_bgr
+        self._shop_post_capture_delay_s = shop_post_capture_delay_s
 
     async def execute_batch(
         self,
@@ -1224,13 +1231,20 @@ class BatchRunner:
                     and self._capture_bgr is not None
                     and record.status is not VerifyStatus.CANCELLED
                 ):
-                    post_bgr = await asyncio.to_thread(self._capture_bgr)
-                    emptied = detect_shop_slot_emptied(
-                        pre_bgr,
-                        post_bgr,
-                        planned.shop_slot_index,
-                        self._slot_map,
-                    )
+                    aborted_delay = False
+                    if self._shop_post_capture_delay_s > 0.0:
+                        aborted_delay = await asyncio.to_thread(
+                            self._runtime.stop_signal.event.wait,
+                            self._shop_post_capture_delay_s,
+                        )
+                    if not aborted_delay and not self._runtime.stop_signal.is_stopped:
+                        post_bgr = await asyncio.to_thread(self._capture_bgr)
+                        emptied = detect_shop_slot_emptied(
+                            pre_bgr,
+                            post_bgr,
+                            planned.shop_slot_index,
+                            self._slot_map,
+                        )
 
                 traces.append(
                     StepExecutionTrace(

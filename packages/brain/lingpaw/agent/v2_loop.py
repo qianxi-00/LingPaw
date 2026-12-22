@@ -60,6 +60,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_COMBAT_STRATEGIST_WINDOW_S: Final[float] = 5.0
 DEFAULT_LIVE_POST_RELEASE_GAP_S: Final[float] = 0.13
+DEFAULT_LIVE_SHOP_POST_CAPTURE_DELAY_S: Final[float] = 0.09
+DEFAULT_LIVE_CHOICE_SETTLE_S: Final[float] = 0.75
 _SHARED_HTTP_LIMITS: Final[httpx.Limits] = httpx.Limits(
     max_connections=8,
     max_keepalive_connections=4,
@@ -280,6 +282,7 @@ class V2MatchOrchestrator:
         clock: Callable[[], float] = time.monotonic,
         combat_strategist_window_s: float = DEFAULT_COMBAT_STRATEGIST_WINDOW_S,
         post_batch_settle_s: float = 0.0,
+        shop_post_capture_delay_s: float = 0.0,
         pause_debounce_frames: int = 1,
         progress_callback: Callable[[str], None] | None = None,
         redact_secrets: Sequence[str] = (),
@@ -291,6 +294,10 @@ class V2MatchOrchestrator:
             )
         if post_batch_settle_s < 0.0:
             raise ValueError(f"post_batch_settle_s must be >= 0, got {post_batch_settle_s}")
+        if shop_post_capture_delay_s < 0.0:
+            raise ValueError(
+                f"shop_post_capture_delay_s must be >= 0, got {shop_post_capture_delay_s}"
+            )
 
         self._runtime = runtime
         self._observer = observer
@@ -303,7 +310,12 @@ class V2MatchOrchestrator:
         self._batch_runner = (
             batch_runner
             if batch_runner is not None
-            else BatchRunner(runtime, slot_map, capture_bgr=capture_bgr)
+            else BatchRunner(
+                runtime,
+                slot_map,
+                capture_bgr=capture_bgr,
+                shop_post_capture_delay_s=shop_post_capture_delay_s,
+            )
         )
         self._ledger_verifier = (
             ledger_verifier if ledger_verifier is not None else BatchLedgerVerifier()
@@ -820,7 +832,17 @@ class V2MatchOrchestrator:
         self._batches_executed += 1
 
         if self._post_batch_settle_s > 0.0 and not self._runtime.stop_signal.is_stopped:
-            await asyncio.sleep(self._post_batch_settle_s)
+            has_choice_step = any(
+                st.planned.action.name == "pick_choice"
+                and st.record.status is not VerifyStatus.CANCELLED
+                for st in trace.step_traces
+            )
+            settle_wait_s = (
+                max(self._post_batch_settle_s, DEFAULT_LIVE_CHOICE_SETTLE_S)
+                if has_choice_step
+                else self._post_batch_settle_s
+            )
+            await asyncio.to_thread(self._runtime.stop_signal.event.wait, settle_wait_s)
 
         # 6. Single post-batch observation + BatchLedgerVerifier (R-V2-04)
         all_cancelled = all(st.record.status is VerifyStatus.CANCELLED for st in trace.step_traces)
@@ -1150,6 +1172,7 @@ async def _run_live_v2_cli(args: argparse.Namespace) -> int:
         snapshot_holder=holder,
         capture_bgr=_capture_live_bgr,
         post_batch_settle_s=0.30,
+        shop_post_capture_delay_s=DEFAULT_LIVE_SHOP_POST_CAPTURE_DELAY_S,
         pause_debounce_frames=3,
         progress_callback=_emit_live_progress,
         redact_secrets=all_secrets,
@@ -1288,7 +1311,9 @@ if __name__ == "__main__":
 
 __all__ = [
     "DEFAULT_COMBAT_STRATEGIST_WINDOW_S",
+    "DEFAULT_LIVE_CHOICE_SETTLE_S",
     "DEFAULT_LIVE_POST_RELEASE_GAP_S",
+    "DEFAULT_LIVE_SHOP_POST_CAPTURE_DELAY_S",
     "LiveV2ObservationSource",
     "V2MatchOrchestrator",
     "V2MatchSummary",

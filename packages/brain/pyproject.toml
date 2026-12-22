@@ -35,6 +35,9 @@ packages = ["lingpaw"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "win32_live_input: opt into live host Win32 WM_INPUT/GetCursorPos hardware events",
+]
 
 [tool.ruff]
 line-length = 100

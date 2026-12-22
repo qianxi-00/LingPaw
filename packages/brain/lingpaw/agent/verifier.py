@@ -441,6 +441,23 @@ class BatchLedgerVerifier:
     def __init__(self, *, min_confidence: float = MIN_VERIFICATION_CONFIDENCE) -> None:
         self._min_confidence = min_confidence
 
+    @staticmethod
+    def _is_visually_unexecuted_paid_step(
+        st: StepExecutionTrace,
+        before: CompactObservation,
+        after: CompactObservation,
+    ) -> bool:
+        name = st.planned.action.name
+        if name == "buy_shop_slot":
+            compact_emptied = (
+                st.planned.shop_slot_index is not None
+                and _compact_shop_slot_emptied(st.planned.shop_slot_index, before, after)
+            )
+            return st.shop_slot_emptied is not True and not compact_emptied
+        if name == "refresh_shop":
+            return bool(before.shop) and before.shop == after.shop
+        return False
+
     def verify_batch(
         self,
         trace: BatchExecutionTrace,
@@ -454,10 +471,17 @@ class BatchLedgerVerifier:
             if before.gold is not None and after.gold is not None
             else None
         )
-        expected_gold_delta = sum(
+        active_traces = [
+            st for st in trace.step_traces if st.record.status is not VerifyStatus.CANCELLED
+        ]
+        expected_gold_delta = sum(st.planned.expected_gold_delta for st in active_traces)
+        effective_expected_gold_delta = sum(
             st.planned.expected_gold_delta
-            for st in trace.step_traces
-            if st.record.status is not VerifyStatus.CANCELLED
+            for st in active_traces
+            if not self._is_visually_unexecuted_paid_step(st, before, after)
+        )
+        has_gold_gain_op = any(
+            st.planned.action.name in {"sell_unit", "collect_orb"} for st in active_traces
         )
         low_conf = after.conf < self._min_confidence
 
@@ -468,6 +492,8 @@ class BatchLedgerVerifier:
                 before=before,
                 after=after,
                 expected_batch_gold_delta=expected_gold_delta,
+                effective_expected_gold_delta=effective_expected_gold_delta,
+                has_gold_gain_op=has_gold_gain_op,
                 actual_gold_delta=actual_gold_delta,
                 cross_round=cross_round,
                 low_conf=low_conf,
@@ -509,6 +535,8 @@ class BatchLedgerVerifier:
         before: CompactObservation,
         after: CompactObservation,
         expected_batch_gold_delta: int,
+        effective_expected_gold_delta: int,
+        has_gold_gain_op: bool,
         actual_gold_delta: int | None,
         cross_round: bool,
         low_conf: bool,
@@ -537,18 +565,37 @@ class BatchLedgerVerifier:
             if cross_round:
                 # Never emit false REJECTED on cross-round income jump!
                 return VerifyStatus.VERIFIED if local_emptied else VerifyStatus.UNCERTAIN
-            ledger_exact = (
-                actual_gold_delta is not None
-                and expected_batch_gold_delta < 0
-                and actual_gold_delta == expected_batch_gold_delta
+            cost_expected = st.planned.expected_gold_delta < 0
+            ledger_exact = actual_gold_delta is not None and (
+                (
+                    expected_batch_gold_delta < 0
+                    and actual_gold_delta == expected_batch_gold_delta
+                )
+                or (
+                    effective_expected_gold_delta < 0
+                    and actual_gold_delta == effective_expected_gold_delta
+                )
             )
             gold_decreased = actual_gold_delta is not None and actual_gold_delta < 0
-            if slot_emptied and (ledger_exact or gold_decreased or local_emptied):
+            gold_compatible = (
+                ledger_exact
+                or gold_decreased
+                or (not cost_expected)
+                or (has_gold_gain_op and actual_gold_delta is not None)
+            )
+            if slot_emptied and gold_compatible:
                 return VerifyStatus.VERIFIED
             if (
-                actual_gold_delta == 0
-                and not slot_emptied
+                not slot_emptied
                 and st.shop_slot_emptied is not True
+                and actual_gold_delta is not None
+                and (
+                    actual_gold_delta == 0
+                    or (
+                        not has_gold_gain_op
+                        and actual_gold_delta == effective_expected_gold_delta
+                    )
+                )
             ):
                 return VerifyStatus.REJECTED
             return VerifyStatus.UNCERTAIN
@@ -559,16 +606,22 @@ class BatchLedgerVerifier:
             )
             if cross_round:
                 return VerifyStatus.VERIFIED if level_increased else VerifyStatus.UNCERTAIN
-            ledger_exact = (
-                actual_gold_delta is not None
-                and expected_batch_gold_delta < 0
-                and actual_gold_delta == expected_batch_gold_delta
+            ledger_matched = actual_gold_delta is not None and (
+                (
+                    expected_batch_gold_delta < 0
+                    and actual_gold_delta == expected_batch_gold_delta
+                )
+                or (
+                    effective_expected_gold_delta < 0
+                    and actual_gold_delta == effective_expected_gold_delta
+                )
             )
-            if ledger_exact or (
-                level_increased and (actual_gold_delta is None or actual_gold_delta < 0)
+            if ledger_matched or (
+                level_increased
+                and (actual_gold_delta is None or actual_gold_delta < 0 or has_gold_gain_op)
             ):
                 return VerifyStatus.VERIFIED
-            if actual_gold_delta == 0 and not level_increased:
+            if actual_gold_delta == 0 and not level_increased and not has_gold_gain_op:
                 return VerifyStatus.REJECTED
             return VerifyStatus.UNCERTAIN
 
@@ -576,12 +629,16 @@ class BatchLedgerVerifier:
             cards_changed = before.shop != after.shop and bool(after.shop)
             if cross_round:
                 return VerifyStatus.VERIFIED if cards_changed else VerifyStatus.UNCERTAIN
-            gold_paid = (
-                actual_gold_delta is not None
-                and (
-                    actual_gold_delta == expected_batch_gold_delta
-                    or actual_gold_delta < 0
+            gold_paid = actual_gold_delta is not None and (
+                (
+                    expected_batch_gold_delta < 0
+                    and actual_gold_delta == expected_batch_gold_delta
                 )
+                or (
+                    effective_expected_gold_delta < 0
+                    and actual_gold_delta == effective_expected_gold_delta
+                )
+                or (has_gold_gain_op and actual_gold_delta is not None)
             )
             if cards_changed and gold_paid:
                 return VerifyStatus.VERIFIED
@@ -632,8 +689,22 @@ class BatchLedgerVerifier:
             gold_gained = (
                 not cross_round and actual_gold_delta is not None and actual_gold_delta > 0
             )
-            items_gained = len(after.items) > len(before.items)
-            if gold_gained or items_gained:
+            items_gained = (
+                before.satchel_open == after.satchel_open
+                and len(after.items) > len(before.items)
+            )
+            bench_gained = (
+                before.bench_cnt is not None
+                and after.bench_cnt is not None
+                and after.bench_cnt > before.bench_cnt
+            )
+            board_gained = (
+                not cross_round
+                and before.board_cnt is not None
+                and after.board_cnt is not None
+                and after.board_cnt > before.board_cnt
+            )
+            if gold_gained or items_gained or bench_gained or board_gained:
                 return VerifyStatus.VERIFIED
             return VerifyStatus.UNCERTAIN
 

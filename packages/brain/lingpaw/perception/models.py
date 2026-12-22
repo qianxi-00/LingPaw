@@ -248,6 +248,7 @@ class CompactObservation(BaseModel):
     hp: int | None = Field(default=None, ge=0)
     lvl: int | None = Field(default=None, ge=1, le=10)
     board_cnt: int | None = Field(default=None, ge=0)
+    bench_cnt: int | None = Field(default=None, ge=0, le=9)
     satchel_open: bool = False
     shop_open: bool = True
     sensitive: bool = False

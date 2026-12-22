@@ -727,8 +727,8 @@ def build_v2_system_prompt(rules: RulesSnapshot) -> str:
         "HP<40果断提质量锁血，备战满先清无关1费卡。\n"
         f"- 8散件：{components_str}。\n"
         f"- 10成装：{recipes_str}。\n"
-        f"- 装备黑名单：消耗品({consumables_str})严禁作为equip_item拖拽；"
-        f"窃贼手套({thief_str})仅可给0装备英雄。\n"
+        f"- 装备黑名单：消耗品({consumables_str})与窃贼手套({thief_str})"
+        "均严禁作为equip_item自动拖拽（留给人工处理）。\n"
         f"- 4核心阵容：\n{comps_lines}\n"
         "- S19要点：含棱彩阶/赛季之星(天选)双倍羁绊、K/DA格、心之钢/舞者/高能流行/五杀/电音；"
         "前排站R0、后排主C站R3防派克(Pyke)/刺客切后排；1-1非交互奇遇公告横幅输出"
@@ -747,7 +747,7 @@ def build_v2_system_prompt(rules: RulesSnapshot) -> str:
         "严禁把(26,130)背包开关当作装备拖拽起点。\n"
         "- 3/4/5选1弹窗(augment_or_anvil/encounter_or_portal)：tap(purpose='choice')必须落在"
         "卡面上半区x∈[80,920], y∈[250, 460]，严禁点y≈500..540「查看详情」。\n"
-        "- 捡法球：tap(purpose='orb')越过法球30~40归一化单位点空地穿球拾取，"
+        "- 捡法球：tap(purpose='orb')沿小小英雄走向越过法球30~40归一化单位点空地穿球拾取，"
         "防误弹棋子面板，后接wait_ms(1600)。\n"
         "- 选秀(carousel)：屏障解除后主动tap(purpose='carousel')内圈旋转方向+35°提前量。\n"
         "- 拆批(steps<=6)：buy_xp(repeat 1..6)、同屏不同shop_0..4、独立站位、orb+wait_ms、"
@@ -764,7 +764,8 @@ def build_v2_system_prompt(rules: RulesSnapshot) -> str:
         'carousel|augment_or_anvil|pve_prep|pvp_prep|combat|end_screen|known_popup|'
         'disconnected|paused_unknown|hard_stopped",\n'
         '  "conf": 0.0~1.0, "round": "3-2"|null, "t_rem": float|null,\n'
-        '  "gold": int|null, "hp": int|null, "lvl": 1..10|null, "board_cnt": int|null,\n'
+        '  "gold": int|null, "hp": int|null, "lvl": 1..10|null, '
+        '"board_cnt": int|null, "bench_cnt": 0..9|null,\n'
         '  "satchel_open": bool, "shop_open": bool, "sensitive": false,\n'
         '  "shop": ["俄洛伊:1", "", "巴德:2", "璐璐:3", ""],\n'
         '  "items": ["反曲之弓"], "choices": ["选项1"],\n'
@@ -1025,6 +1026,7 @@ def _normalize_compact_observation(
         ("hp", None, 0, 200),
         ("lvl", "level", 1, 10),
         ("board_cnt", "board_count", 0, 20),
+        ("bench_cnt", "bench_count", 0, 9),
     ):
         src_val = raw.get(key) if key in raw else (raw.get(alias) if alias else None)
         ival = _coerce_int(src_val)

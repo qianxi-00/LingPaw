@@ -31,6 +31,7 @@ from lingpaw.perception import (
     shop_card_cost_features,
     shop_slot_cost_bar_roi,
 )
+from lingpaw.perception.observer import _normalize_compact_observation
 from lingpaw.safety.models import MatchPhase
 
 _TEST_API_KEY = "sk-lingpaw-v2-secret-token-0123456789"
@@ -267,6 +268,39 @@ def test_compact_observation_parsing_and_bridge() -> None:
         )
 
 
+def test_compact_observation_and_normalizer_bench_cnt_bounds() -> None:
+    # Default is None for backward compatibility.
+    default_obs = CompactObservation(phase=MatchPhase.PVP_PREP, conf=0.9)
+    assert default_obs.bench_cnt is None
+
+    # Valid boundary values 0 and 9 pass strict validation.
+    for valid_cnt in (0, 4, 9):
+        obs = CompactObservation(phase=MatchPhase.PVP_PREP, conf=0.9, bench_cnt=valid_cnt)
+        assert obs.bench_cnt == valid_cnt
+
+    # Out-of-range values are rejected by CompactObservation.
+    for invalid_cnt in (-1, 10):
+        with pytest.raises(ValidationError):
+            CompactObservation(phase=MatchPhase.PVP_PREP, conf=0.9, bench_cnt=invalid_cnt)
+
+    # _normalize_compact_observation parses bench_cnt, bench_count alias, and nullifies invalid.
+    for raw_payload, expected in (
+        ({"phase": "pvp_prep", "conf": 0.9, "bench_cnt": 0}, 0),
+        ({"phase": "pvp_prep", "conf": 0.9, "bench_cnt": "5"}, 5),
+        ({"phase": "pvp_prep", "conf": 0.9, "bench_cnt": 9}, 9),
+        ({"phase": "pvp_prep", "conf": 0.9, "bench_count": 3}, 3),
+        ({"phase": "pvp_prep", "conf": 0.9, "bench_cnt": 2, "bench_count": 7}, 2),
+        ({"phase": "pvp_prep", "conf": 0.9, "bench_cnt": -1}, None),
+        ({"phase": "pvp_prep", "conf": 0.9, "bench_cnt": 10}, None),
+        ({"phase": "pvp_prep", "conf": 0.9, "bench_cnt": "bad"}, None),
+        ({"phase": "pvp_prep", "conf": 0.9, "bench_cnt": True}, None),
+    ):
+        norm = _normalize_compact_observation(raw_payload, frame_width=1920, frame_height=1092)
+        assert norm["bench_cnt"] == expected
+        validated = CompactObservation.model_validate(norm)
+        assert validated.bench_cnt == expected
+
+
 # ---------------------------------------------------------------------------
 # 3. Static S19 System Prompt & Append-Only MatchPlaybookMemory (R-V2-12)
 # ---------------------------------------------------------------------------
@@ -293,6 +327,10 @@ def test_build_v2_system_prompt_covers_s19_and_crosses_cache_threshold() -> None
     assert "B0..B8" in prompt
     assert "R0C0..R3C6" in prompt
     assert "窃贼手套" in prompt
+    assert "均严禁作为equip_item自动拖拽（留给人工处理）" in prompt
+    assert "仅可给0装备英雄" not in prompt
+    assert "沿小小英雄走向越过法球30~40归一化单位点空地穿球拾取" in prompt
+    assert '"bench_cnt": 0..9|null' in prompt
     assert "拆卸器" in prompt
     assert "Pyke" in prompt or "派克" in prompt
 
