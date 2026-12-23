@@ -2,10 +2,26 @@
 
 > **维护铁律**：每次会话开工第一顺位先读本文件；每完成一个里程碑、新增权威文件或敲定关键决策，必须先更新本文件再结束交接。
 
-- **最后更新**：2026-12-22
-- **当前阶段**：`Phase 2 架构收敛 · v2 Step 1.6 + Hermetic 单测隔离已静态验绿合入 dev → v3.1-revised 通用运行时方案待终审后启动 Wave 0.5 探针`
+- **最后更新**：2026-12-23
+- **当前阶段**：`Phase 2 工程实施完成（Wave 0.5 ~ Wave 3 全量合入 dev，963 Python + 75 Electron/跨进程 E2E 双跑全绿）→ 待真人实机/云端凭据补验后将 ADR-010 转 Accepted`
 - **当前活跃分支**：`dev`（远程：`https://github.com/qianxi-00/LingPaw`）
-- **当前主航道（2026-12-22 `ADR-002` 正式修订）**：Windows 10/11 **通用桌面具身 AI 伙伴**（`core/` + `windows_desktop` + `acp_coding` + 全双工语音与 OpenPet/L2 双窗舞台）。《金铲铲之战》（`com.tencent.jkchess` / S19「棱彩音乐盛典」）已正式降级为可插拔游戏卡带（`cartridges/jcc_s19/`），当前 Step 1.6 离线静态验绿入库，M4A Step 2/3 真机跑局暂缓，待具备实机条件时随时可复验。
+- **当前主航道（2026-12-22 `ADR-002` 正式修订）**：Windows 10/11 **通用桌面具身 AI 伙伴**（`core/` + `windows_desktop` + `acp_coding` + 全双工语音与 OpenPet/L2 双窗舞台）。《金铲铲之战》（`com.tencent.jkchess` / S19「棱彩音乐盛典」）已正式重构为可插拔游戏卡带（`cartridges/jcc_s19/`），离线与隔离门禁全绿，M4A 真机跑局待具备模拟器实机条件时随时可复验。
+
+---
+
+## 已完成（Phase 2 · v3 通用运行时、多卡带架构、全双工语音、双窗舞台与跨进程 E2E，2026-12-23）
+
+全部实测与验收数据已归档于唯一真源报告 [`docs/research/reports/v3-probes-report.md`](../research/reports/v3-probes-report.md) 与 [`docs/research/reports/v3-desktop-acceptance-report.md`](../research/reports/v3-desktop-acceptance-report.md)。
+
+全量集成门禁 100% 通过（Python `uv run pytest -q` **963 passed 连续 2 次全绿，零失败零抖动**、`ruff check .` 0 错误、`mypy --strict` **102 文件 0 错**；Electron `pnpm test` **75 passed 连续 2 次全绿，含 13 项原 v1 回归 + 真实 Python↔Node 跨进程 E2E**；`core/` 游戏专属词扫描 **0 命中**）：
+
+- [x] **Wave 0.5 前置探针与 PTC 实测校准**（`a6164f0`、`c1c7347`、`b3afda1`、`c00dd9c`）：
+  - `uia_probe --live` 本机 10/10 运行时校验全绿（Calculator P50 `21.81 ms` / P95 `22.79 ms`，`kill_ms = 3.97 ms`，`per_monitor_v2=true`，孤儿进程 `0`；单屏/未开 Edge·VS Code·保护窗已诚实标 `skipped_*`）；
+  - `qwen_live_probe --mock` 11/11 全绿（10 轮 + 3 次打断，16kHz 上行 / 24kHz→48kHz 下行，队列清空 P50 `0.009 ms`，入库即脱敏）；
+  - `ptc_shadow_eval --live`（`auto/deepseek-v4.1-flash` 20 个桌面任务）经零安全妥协人体工学校准后从 `15%`（3/20）跃升至 **`100%`（20/20 语法通过 + 20/20 执行通过 + 0 OS 副作用）**，Fuel P50 `14.0` / P95 `33.1` / Max `35`，延迟 P50 `1746.1 ms` / P95 `2614.2 ms`。
+- [x] **Wave 1A/B/C 核心运行时、PTC 沙箱与 `jcc_s19` 卡带剥离**（`d664c11`、`19fa038`、`95a827a`）：落地 `TaskScopeGrantManager`、`PhysicalInputLeaseManager`、`ConfirmGate`（UI/实体键独占、严禁语音放行）、`CoreSafetyRuntime`、`protocol/lingpaw-protocol.v2.json`、纯 AST Tree-Walk `RestrictedPTCRunner` + `HostToolProxy`、L0–L3 `HotFrameRing`、`UnifiedEnvEventBus`、`PrefixLockedLedger`、`EnvironmentCartridge` 5 方法协议、`CartridgeRegistry` 与 `JccS19Cartridge`（15 模块迁移 + 一周期兼容垫片）。
+- [x] **Wave 2A/B/C 三大核心能力落地**（`3edcd96`、`9ed8935`、`45ed5dc`）：落地 `WindowsDesktopCartridge`（可强杀 Job Object UIA 子进程、DPI V2 抓窗、仅 `idempotent_nav` 持租约单次指针回退、`side_effect_mutating` 严禁自动重试一律 `UNCERTAIN`、UAC 硬停与坐标命中测试拦截密码/敏感控件）、`AcpCodingCartridge`（ACP 协议协商、Job Object、并发管道、超时 auto-deny、只读 CLI 兜底）以及 `DualDecoupledOrchestrator` + `QwenAudioLiveAdapter` + `VoiceCancelGuard`。
+- [x] **Wave 3A/B 与跨进程总装验证**（`b1feaa1`、`f05135d`、`2b74a54`）：落地 Electron v2 双窗舞台（`pet-stage` + `overlay-l2` 双重 `setContentProtection(true)` + 沙箱 + `lingpaw-asset://` `realpathSync` 校验 + OpenPet 11-GIF/16 凝视 + WebRTC 16k/24k 音频桥 + 高危确认卡）、Brain `/v2/control` + `/v2/audio` 双通道 WS 服务（100 帧音频洪峰下急停 `< 50 ms` 零阻塞、`SixClocksLogger` v3 与 `DASHSCOPE_API_KEY` 脱敏）、卡带无关总装 `core/runtime/v3_bootstrap.py` 及真实 Python↔Node 跨进程 E2E 测试（75/75 全绿，零孤儿进程）。
 
 ---
 
@@ -97,8 +113,8 @@ Python + Electron 跨进程实连与双端门禁 100% 通过（Python `pytest` *
 
 ---
 
-## 下一步执行计划（按 [`docs/plans/phase2-v3-general-runtime-and-cartridge-plan.md`](../plans/phase2-v3-general-runtime-and-cartridge-plan.md) §3 推进）
+## 下一步执行计划（真人实机 / 云端凭据补验与 `ADR-010` 转正）
 
-1. **v3.1-revised 外部 Agent 终审确认**：将 [`docs/plans/phase2-v3-general-runtime-and-cartridge-plan.md`](../plans/phase2-v3-general-runtime-and-cartridge-plan.md) 交外部 Agent 复核确认 9 项修正全部闭环。
-2. **Wave 0.5 前置实测探针（3 路并行）**：运行 `uia_probe`（独立子进程/PrintWindow/多屏 DPI/遮挡实测）、`qwen_live_probe`（百炼 Workspace WSS/JSON/24kHz 实测）与 `ptc_shadow_eval`（Tree-Walk 影子模式校准 `fuel` 与语法成功率），归档 `docs/research/reports/v3-probes-report.md` 后将 `ADR-010` 转 `Accepted` 并启动 Wave 1–3 Agent Team 并行实施。
+1. **百炼真实云端语音实测（待填凭据）**：在 `.env` 填入 `DASHSCOPE_API_KEY` 与 `DASHSCOPE_WORKSPACE_ID`，运行 `uv run python -m lingpaw.probes.qwen_live_probe --live` 完成 10 轮问答 + 3 次打断验证，并核对 `session.commentary.append` 线上兼容性。
+2. **多屏异构 DPI 与真实桌面端到端验收**：在双屏异构 DPI（如 150%+100%）下开启 Edge / VS Code / Electron `overlay-l2` 复跑 `uv run python -m lingpaw.probes.uia_probe --live --iterations 15`，并由真人实测 L0–L3 预览确认卡、物理 `Esc`/键鼠接管与 L2 叠加层对齐；全部通过后将 `ADR-010` 升格为 `Accepted` 并清理 Wave 1C 兼容垫片。
 3. **（可选 / 待具备模拟器真机条件）金铲铲 `jcc_s19` 补验**：按既有 `m4_mechanics_smoke.py` 补跑 Step 2 物理冒烟与 Step 3 完整首局闭环。
