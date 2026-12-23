@@ -1,0 +1,357 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lingpaw.local/protocol/lingpaw-protocol.v2.json",
+  "title": "LingPaw Brain-Stage WebSocket Protocol v2.0",
+  "description": "Loopback only. All JSON messages except audio_hello use /v2/control. Sign the documented UTF-8 strings with HMAC-SHA256 using the UTF-8 owner secret, lowercase hex, decimal timestamps. After audio_hello, /v2/audio is binary only: network byte order !BIIH (uint8 frame_type, uint32 seq, uint32 sample_rate_hz, uint16 channels) then signed PCM16 little-endian samples. 0x01 UPLINK_PCM = 16000 Hz mono; 0x02 DOWNLINK_PCM = 24000 Hz mono; 0x03 FLUSH_PLAYBACK = 0 Hz, 0 channels, no payload.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "type", "seq", "ts_ms", "payload"],
+  "properties": {
+    "version": {"const": "2.0"},
+    "type": {
+      "type": "string",
+      "enum": [
+        "hello",
+        "hello_ack",
+        "heartbeat",
+        "heartbeat_ack",
+        "emergency_stop",
+        "resume_from_pause",
+        "set_embodiment_level",
+        "switch_cartridge",
+        "grant_task_scope",
+        "grant_single_match",
+        "confirm_request",
+        "confirm_decision",
+        "overlay_draw",
+        "overlay_clear",
+        "task_progress",
+        "voice_control",
+        "voice_state",
+        "user_text_command",
+        "state_update",
+        "safety_alert",
+        "action_event",
+        "error",
+        "audio_hello"
+      ]
+    },
+    "seq": {"$ref": "#/$defs/Counter"},
+    "ts_ms": {"$ref": "#/$defs/Counter"},
+    "payload": {"type": "object"}
+  },
+  "oneOf": [
+    {"properties": {"type": {"const": "hello"}, "payload": {"$ref": "#/$defs/HelloPayload"}}},
+    {"properties": {"type": {"const": "hello_ack"}, "payload": {"$ref": "#/$defs/HelloAckPayload"}}},
+    {"properties": {"type": {"const": "heartbeat"}, "payload": {"$ref": "#/$defs/HeartbeatPayload"}}},
+    {"properties": {"type": {"const": "heartbeat_ack"}, "payload": {"$ref": "#/$defs/HeartbeatAckPayload"}}},
+    {"properties": {"type": {"const": "emergency_stop"}, "payload": {"$ref": "#/$defs/EmergencyStopPayload"}}},
+    {"properties": {"type": {"const": "resume_from_pause"}, "payload": {"$ref": "#/$defs/ResumeFromPausePayload"}}},
+    {
+      "properties": {"type": {"const": "set_embodiment_level"}, "payload": {"$ref": "#/$defs/SetEmbodimentLevelPayload"}}
+    },
+    {"properties": {"type": {"const": "switch_cartridge"}, "payload": {"$ref": "#/$defs/SwitchCartridgePayload"}}},
+    {"properties": {"type": {"const": "grant_task_scope"}, "payload": {"$ref": "#/$defs/GrantTaskScopePayload"}}},
+    {
+      "properties": {"type": {"const": "grant_single_match"}, "payload": {"$ref": "#/$defs/GrantSingleMatchPayload"}}
+    },
+    {"properties": {"type": {"const": "confirm_request"}, "payload": {"$ref": "#/$defs/ConfirmRequestPayload"}}},
+    {"properties": {"type": {"const": "confirm_decision"}, "payload": {"$ref": "#/$defs/ConfirmDecisionPayload"}}},
+    {"properties": {"type": {"const": "overlay_draw"}, "payload": {"$ref": "#/$defs/OverlayDrawPayload"}}},
+    {"properties": {"type": {"const": "overlay_clear"}, "payload": {"$ref": "#/$defs/OverlayClearPayload"}}},
+    {"properties": {"type": {"const": "task_progress"}, "payload": {"$ref": "#/$defs/TaskProgressPayload"}}},
+    {"properties": {"type": {"const": "voice_control"}, "payload": {"$ref": "#/$defs/VoiceControlPayload"}}},
+    {"properties": {"type": {"const": "voice_state"}, "payload": {"$ref": "#/$defs/VoiceStatePayload"}}},
+    {"properties": {"type": {"const": "user_text_command"}, "payload": {"$ref": "#/$defs/UserTextCommandPayload"}}},
+    {"properties": {"type": {"const": "state_update"}, "payload": {"$ref": "#/$defs/StateUpdatePayload"}}},
+    {"properties": {"type": {"const": "safety_alert"}, "payload": {"$ref": "#/$defs/SafetyAlertPayload"}}},
+    {"properties": {"type": {"const": "action_event"}, "payload": {"$ref": "#/$defs/ActionEventPayload"}}},
+    {"properties": {"type": {"const": "error"}, "payload": {"$ref": "#/$defs/ErrorPayload"}}},
+    {"properties": {"type": {"const": "audio_hello"}, "payload": {"$ref": "#/$defs/AudioHelloPayload"}}}
+  ],
+  "$defs": {
+    "Counter": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+    "Id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "\\S"},
+    "Level": {"type": "string", "enum": ["L0", "L1", "L2", "L3"]},
+    "Nonce": {"type": "string", "minLength": 16, "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$"},
+    "AudioToken": {"type": "string", "minLength": 32, "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$"},
+    "Hmac": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$"},
+    "ConfirmId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "maxLength": 36
+    },
+    "NormalizedBox": {
+      "type": "array",
+      "description": "ClientRect-relative [left, top, right, bottom] on a 0..1000 scale; left < right and top < bottom.",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": {"type": "number", "minimum": 0, "maximum": 1000}
+    },
+    "HelloPayload": {
+      "type": "object",
+      "description": "First /v2/control message, Stage to Brain. Sign v2:hello:{client_nonce}:{ts_ms}.",
+      "additionalProperties": false,
+      "required": ["client_nonce", "client_version", "hmac_sha256"],
+      "properties": {
+        "client_nonce": {"$ref": "#/$defs/Nonce"},
+        "client_version": {"type": "string", "minLength": 1, "maxLength": 64},
+        "hmac_sha256": {"$ref": "#/$defs/Hmac"}
+      }
+    },
+    "HelloAckPayload": {
+      "type": "object",
+      "description": "Brain to Stage. Sign v2:hello_ack:{client_nonce}:{server_nonce}:{audio_session_token}:{ts_ms}. Issue a new random token for this control session only. Bind audio within 30 seconds; invalidate on control disconnect.",
+      "additionalProperties": false,
+      "required": [
+        "server_nonce",
+        "hmac_sha256",
+        "audio_session_token",
+        "session_counter",
+        "heartbeat_interval_ms",
+        "heartbeat_timeout_ms"
+      ],
+      "properties": {
+        "server_nonce": {"$ref": "#/$defs/Nonce"},
+        "hmac_sha256": {"$ref": "#/$defs/Hmac"},
+        "audio_session_token": {"$ref": "#/$defs/AudioToken"},
+        "session_counter": {"$ref": "#/$defs/Counter"},
+        "heartbeat_interval_ms": {"type": "integer", "minimum": 100, "maximum": 2000, "default": 1000},
+        "heartbeat_timeout_ms": {"const": 2500}
+      }
+    },
+    "HeartbeatPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["client_ts_ms"],
+      "properties": {"client_ts_ms": {"$ref": "#/$defs/Counter"}}
+    },
+    "HeartbeatAckPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["session_counter", "phase", "grant_active"],
+      "properties": {
+        "session_counter": {"$ref": "#/$defs/Counter"},
+        "phase": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "\\S"},
+        "grant_active": {"type": "boolean"}
+      }
+    },
+    "EmergencyStopPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason"],
+      "properties": {"reason": {"type": "string", "minLength": 1, "maxLength": 120, "pattern": "\\S"}}
+    },
+    "ResumeFromPausePayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["note"],
+      "properties": {"note": {"type": "string", "minLength": 0, "maxLength": 200}}
+    },
+    "SetEmbodimentLevelPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["level"],
+      "properties": {"level": {"$ref": "#/$defs/Level"}}
+    },
+    "SwitchCartridgePayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cartridge_id"],
+      "properties": {"cartridge_id": {"$ref": "#/$defs/Id"}}
+    },
+    "GrantTaskScopePayload": {
+      "type": "object",
+      "description": "Authorize exact window titles OR one absolute workspace path. The latter is an application-level check, never an OS sandbox.",
+      "additionalProperties": false,
+      "required": ["policy", "label"],
+      "properties": {
+        "policy": {"type": "string", "enum": ["window_allowlist", "workspace_scoped"]},
+        "label": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "\\S"},
+        "allowed_windows": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "\\S"}
+        },
+        "workspace_path": {"type": "string", "minLength": 1, "maxLength": 32767, "pattern": "\\S"},
+        "os_sandbox_enforced": {"const": false}
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "policy": {"const": "window_allowlist"},
+            "allowed_windows": true,
+            "workspace_path": false,
+            "os_sandbox_enforced": false
+          },
+          "required": ["allowed_windows"]
+        },
+        {
+          "properties": {
+            "policy": {"const": "workspace_scoped"},
+            "allowed_windows": false,
+            "workspace_path": true,
+            "os_sandbox_enforced": true
+          },
+          "required": ["workspace_path", "os_sandbox_enforced"]
+        }
+      ]
+    },
+    "GrantSingleMatchPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["match_label"],
+      "properties": {"match_label": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "\\S"}}
+    },
+    "ConfirmRequestPayload": {
+      "type": "object",
+      "description": "One-shot preview. Deadline is Brain monotonic milliseconds, not Unix time. Null ROI only for nonvisual actions.",
+      "additionalProperties": false,
+      "required": ["confirm_id", "cartridge_id", "expires_at_mono_ms", "action_summary", "risk_reason", "roi_norm_box"],
+      "properties": {
+        "confirm_id": {"$ref": "#/$defs/ConfirmId"},
+        "cartridge_id": {"$ref": "#/$defs/Id"},
+        "expires_at_mono_ms": {"$ref": "#/$defs/Counter"},
+        "action_summary": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "\\S"},
+        "risk_reason": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "\\S"},
+        "roi_norm_box": {"oneOf": [{"$ref": "#/$defs/NormalizedBox"}, {"type": "null"}]}
+      }
+    },
+    "ConfirmDecisionPayload": {
+      "type": "object",
+      "description": "Only an explicit human interaction may answer an outstanding request.",
+      "additionalProperties": false,
+      "required": ["confirm_id", "approved", "source"],
+      "properties": {
+        "confirm_id": {"$ref": "#/$defs/ConfirmId"},
+        "approved": {"type": "boolean"},
+        "source": {"type": "string", "enum": ["ui_click", "physical_key"]}
+      }
+    },
+    "OverlayDrawPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["overlay_id", "kind", "roi_norm_box", "label"],
+      "properties": {
+        "overlay_id": {"$ref": "#/$defs/Id"},
+        "kind": {"type": "string", "enum": ["box", "arrow", "label"]},
+        "roi_norm_box": {"$ref": "#/$defs/NormalizedBox"},
+        "label": {"type": "string", "minLength": 0, "maxLength": 200}
+      }
+    },
+    "OverlayClearPayload": {
+      "type": "object",
+      "description": "Null clears all overlays.",
+      "additionalProperties": false,
+      "required": ["overlay_id"],
+      "properties": {"overlay_id": {"type": ["string", "null"], "maxLength": 128}}
+    },
+    "TaskProgressPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task_id", "status", "summary"],
+      "properties": {
+        "task_id": {"$ref": "#/$defs/Id"},
+        "status": {"type": "string", "enum": ["pending", "running", "paused", "completed", "cancelled", "failed"]},
+        "summary": {"type": "string", "minLength": 0, "maxLength": 512}
+      }
+    },
+    "VoiceControlPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {"enabled": {"type": "boolean"}}
+    },
+    "VoiceStatePayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state"],
+      "properties": {"state": {"type": "string", "enum": ["off", "listening", "thinking", "speaking", "error"]}}
+    },
+    "UserTextCommandPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text"],
+      "properties": {"text": {"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "\\S"}}
+    },
+    "StateUpdatePayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "phase",
+        "session_counter",
+        "grant_active",
+        "grant_id",
+        "is_stopped",
+        "last_stop_reason",
+        "cartridge_id",
+        "embodiment_level",
+        "takeover_mode",
+        "escape_hotkey",
+        "thought_pill",
+        "active_batch",
+        "frame_id",
+        "state_revision"
+      ],
+      "properties": {
+        "phase": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "\\S"},
+        "session_counter": {"$ref": "#/$defs/Counter"},
+        "grant_active": {"type": "boolean"},
+        "grant_id": {"type": ["string", "null"], "maxLength": 128},
+        "is_stopped": {"type": "boolean"},
+        "last_stop_reason": {"type": ["string", "null"], "maxLength": 200},
+        "cartridge_id": {"type": ["string", "null"], "maxLength": 128},
+        "embodiment_level": {"$ref": "#/$defs/Level"},
+        "takeover_mode": {"type": "string", "enum": ["manual", "strict"]},
+        "escape_hotkey": {"type": ["string", "null"], "maxLength": 32},
+        "thought_pill": {"type": ["string", "null"], "maxLength": 80},
+        "active_batch": {"type": ["string", "null"], "maxLength": 64},
+        "frame_id": {"$ref": "#/$defs/Counter"},
+        "state_revision": {"$ref": "#/$defs/Counter"}
+      }
+    },
+    "SafetyAlertPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["severity", "phase", "reason", "description", "requires_manual_reset"],
+      "properties": {
+        "severity": {"type": "string", "enum": ["paused_unknown", "hard_stopped"]},
+        "phase": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "\\S"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 120, "pattern": "\\S"},
+        "description": {"type": "string", "minLength": 0, "maxLength": 400},
+        "requires_manual_reset": {"type": "boolean"}
+      }
+    },
+    "ActionEventPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task_id", "action_id", "action_name", "verify_status", "cancel_reason", "session_counter"],
+      "properties": {
+        "task_id": {"$ref": "#/$defs/Id"},
+        "action_id": {"$ref": "#/$defs/Id"},
+        "action_name": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "\\S"},
+        "verify_status": {"type": "string", "enum": ["verified", "rejected", "uncertain", "cancelled"]},
+        "cancel_reason": {"type": ["string", "null"], "maxLength": 120},
+        "session_counter": {"$ref": "#/$defs/Counter"}
+      }
+    },
+    "ErrorPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "\\S"},
+        "message": {"type": "string", "minLength": 1, "maxLength": 400, "pattern": "\\S"}
+      }
+    },
+    "AudioHelloPayload": {
+      "type": "object",
+      "description": "Only JSON frame on /v2/audio. Sign v2:audio_hello:{audio_session_token}:{ts_ms}; Brain verifies both the active control token and HMAC before accepting any binary frames.",
+      "additionalProperties": false,
+      "required": ["audio_session_token", "hmac_sha256"],
+      "properties": {"audio_session_token": {"$ref": "#/$defs/AudioToken"}, "hmac_sha256": {"$ref": "#/$defs/Hmac"}}
+    }
+  }
+}
