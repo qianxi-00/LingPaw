@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import json
 import logging
 import secrets
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Final, Literal
@@ -66,6 +68,18 @@ OverlayKind = Literal["box", "arrow", "label"]
 async def _maybe_await(result: Awaitable[None] | None) -> None:
     if inspect.isawaitable(result):
         await result
+
+
+def _clamp_optional(value: str | None, max_len: int) -> str | None:
+    if value is None:
+        return None
+    return value[:max_len]
+
+
+def _safe_v2_error(seq: int, code: str, message: str) -> dict[str, Any]:
+    safe_code = (code.strip() or "protocol_error")[:64]
+    safe_message = (message.strip() or "Protocol error")[:400]
+    return v2.build_error(seq=seq, code=safe_code, message=safe_message)
 
 
 def _as_v2_verify_status(verify_status: VerifyStatus | str) -> V2VerifyStatus:
@@ -255,7 +269,9 @@ class _V2ControlHub:
         self.audio_hub = audio_hub
         self.six_clocks = six_clocks
         self._clients: set[WebSocket] = set()
+        self._clients_by_session: dict[str, WebSocket] = {}
         self._seq: int = 0
+        self._flush_local = threading.local()
         self.cartridge_id: str | None = initial_cartridge_id
         self.embodiment_level: v2.EmbodimentLevel = initial_embodiment_level
         self.voice_enabled: bool = False
@@ -279,11 +295,34 @@ class _V2ControlHub:
     def active_client_count(self) -> int:
         return len(self._clients)
 
-    def register(self, websocket: WebSocket) -> None:
-        self._clients.add(websocket)
+    @property
+    def suppress_callback_flush(self) -> bool:
+        return bool(getattr(self._flush_local, "suppress", False))
 
-    def unregister(self, websocket: WebSocket) -> None:
+    def register(self, websocket: WebSocket, control_session_id: str) -> None:
+        self._clients.add(websocket)
+        self._clients_by_session[control_session_id] = websocket
+
+    def unregister(self, websocket: WebSocket, control_session_id: str) -> None:
         self._clients.discard(websocket)
+        if self._clients_by_session.get(control_session_id) is websocket:
+            del self._clients_by_session[control_session_id]
+
+    async def send_error_to_session(
+        self,
+        control_session_id: str,
+        code: str,
+        message: str,
+    ) -> bool:
+        websocket = self._clients_by_session.get(control_session_id)
+        if websocket is None:
+            return False
+        try:
+            await self.send_json(websocket, _safe_v2_error(self.next_seq(), code, message))
+            return True
+        except Exception:
+            self.unregister(websocket, control_session_id)
+            return False
 
     def current_grant_id(self) -> str | None:
         if self.core_runtime is not None:
@@ -302,36 +341,64 @@ class _V2ControlHub:
             return MatchPhase.STOPPED.value
         if self.runtime.current_phase is MatchPhase.PAUSED_UNKNOWN:
             return MatchPhase.PAUSED_UNKNOWN.value
+        if self.runtime.current_phase in (MatchPhase.STOPPED, MatchPhase.HARD_STOPPED):
+            return (
+                MatchPhase.AUTHORIZED.value
+                if self.current_grant_id() is not None
+                else MatchPhase.IDLE.value
+            )
         if self.current_grant_id() is not None and self.runtime.current_phase is MatchPhase.IDLE:
             return MatchPhase.AUTHORIZED.value
         return self.runtime.current_phase.value
 
-    def has_active_session(self) -> bool:
-        if self.core_runtime is not None and (
-            self.core_runtime.grant_manager.current_grant() is not None
-            or self.core_runtime.heartbeat_watchdog.is_armed
-            or self.core_runtime.input_guard.is_armed
-            or self.core_runtime.strict_guard.is_armed
-        ):
-            return True
+    def has_active_core_or_task_session(self) -> bool:
+        if self.core_runtime is not None:
+            return (
+                self.core_runtime.grant_manager.current_grant() is not None
+                or self.core_runtime.heartbeat_watchdog.is_armed
+                or self.core_runtime.input_guard.is_armed
+                or self.core_runtime.strict_guard.is_armed
+            )
+        return self.task_grant_manager.current_grant() is not None
+
+    def has_active_runtime_session(self) -> bool:
         return (
-            self.task_grant_manager.current_grant() is not None
-            or self.runtime.grant_manager.current_grant() is not None
+            self.runtime.grant_manager.current_grant() is not None
             or self.runtime.heartbeat_watchdog.is_armed
             or self.runtime.input_guard.is_armed
         )
+
+    def has_active_session(self) -> bool:
+        return self.has_active_core_or_task_session() or self.has_active_runtime_session()
 
     def record_heartbeat(self) -> None:
         self.runtime.record_heartbeat()
         if self.core_runtime is not None:
             self.core_runtime.record_heartbeat()
 
-    def trigger_emergency_stop(self, reason: str) -> int:
+    def trigger_emergency_stop(
+        self,
+        reason: str,
+        *,
+        emit_flush_in_callback: bool = True,
+    ) -> int:
         self.audio_hub.invalidate_all_tokens()
-        session = self.runtime.trigger_emergency_stop(reason)
+        prev_suppress = self.suppress_callback_flush
+        if not emit_flush_in_callback:
+            self._flush_local.suppress = True
+        try:
+            session = self.runtime.trigger_emergency_stop(reason)
+            if self.core_runtime is not None:
+                session = self.core_runtime.trigger_emergency_stop(reason)
+            return session
+        finally:
+            self._flush_local.suppress = prev_suppress
+
+    def trigger_core_only_emergency_stop(self, reason: str) -> int:
+        self.audio_hub.invalidate_all_tokens()
         if self.core_runtime is not None:
-            session = self.core_runtime.trigger_emergency_stop(reason)
-        return session
+            return self.core_runtime.trigger_emergency_stop(reason)
+        return self.runtime.trigger_emergency_stop(reason)
 
     def authorize_task_scope(
         self,
@@ -342,12 +409,19 @@ class _V2ControlHub:
         workspace_path: str | None = None,
     ) -> TaskScopeGrant:
         if self.core_runtime is not None:
-            return self.core_runtime.authorize(
+            grant = self.core_runtime.authorize(
                 policy,
                 label,
                 allowed_windows=allowed_windows,
                 workspace_path=workspace_path,
             )
+            if self.runtime.current_phase in (
+                MatchPhase.IDLE,
+                MatchPhase.STOPPED,
+                MatchPhase.HARD_STOPPED,
+            ):
+                self.runtime.on_phase_observed(MatchPhase.AUTHORIZED)
+            return grant
         if self.runtime.grant_manager.current_grant() is not None:
             self.runtime.grant_manager.revoke("grant_replaced")
         self.runtime.stop_signal.reset_for_new_session()
@@ -357,6 +431,7 @@ class _V2ControlHub:
             allowed_windows=allowed_windows,
             workspace_path=workspace_path,
         )
+        self.runtime.on_phase_observed(MatchPhase.AUTHORIZED)
         self.runtime.heartbeat_watchdog.arm()
         self.runtime.input_guard.arm()
         return grant
@@ -364,6 +439,12 @@ class _V2ControlHub:
     def authorize_single_match(self, match_label: str) -> str:
         if self.core_runtime is not None:
             grant = self.core_runtime.authorize("single_match", match_label)
+            if self.runtime.current_phase in (
+                MatchPhase.IDLE,
+                MatchPhase.STOPPED,
+                MatchPhase.HARD_STOPPED,
+            ):
+                self.runtime.on_phase_observed(MatchPhase.AUTHORIZED)
             return grant.grant_id
         token = self.runtime.authorize_single_match(match_label)
         return token.grant_id
@@ -382,6 +463,7 @@ class _V2ControlHub:
         grant_id = self.current_grant_id()
         eff_pill = self.runtime.thought_pill if thought_pill is None else thought_pill
         eff_batch = self.runtime.active_batch if active_batch is None else active_batch
+        eff_cartridge = self.cartridge_id if cartridge_id is None else cartridge_id
         if takeover_mode is not None:
             eff_mode = takeover_mode
         elif self.core_runtime is not None:
@@ -401,17 +483,17 @@ class _V2ControlHub:
             phase=self.current_phase(),
             session_counter=self._stop_signal.session_counter,
             grant_active=grant_id is not None,
-            grant_id=grant_id,
+            grant_id=_clamp_optional(grant_id, 128),
             is_stopped=self._stop_signal.is_stopped,
-            last_stop_reason=self._stop_signal.last_reason,
-            cartridge_id=self.cartridge_id if cartridge_id is None else cartridge_id,
+            last_stop_reason=_clamp_optional(self._stop_signal.last_reason, 200),
+            cartridge_id=_clamp_optional(eff_cartridge, 128),
             embodiment_level=(
                 self.embodiment_level if embodiment_level is None else embodiment_level
             ),
             takeover_mode=eff_mode,
-            escape_hotkey=eff_hotkey,
-            thought_pill=eff_pill,
-            active_batch=eff_batch,
+            escape_hotkey=_clamp_optional(eff_hotkey, 32),
+            thought_pill=_clamp_optional(eff_pill, 80),
+            active_batch=_clamp_optional(eff_batch, 64),
             frame_id=snap.frame_id,
             state_revision=snap.state_revision,
         )
@@ -772,21 +854,6 @@ def create_brain_app(
     if not owner_token or not owner_token.strip():
         raise ValueError("owner_token must not be empty")
 
-    @contextlib.asynccontextmanager
-    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        if manage_runtime_lifecycle:
-            await runtime.start()
-            if core_runtime is not None:
-                await core_runtime.start()
-        try:
-            yield
-        finally:
-            if manage_runtime_lifecycle:
-                if core_runtime is not None:
-                    await core_runtime.stop()
-                await runtime.stop()
-
-    app = BrainApp(title="LingPaw Brain", version="2.0", lifespan=_lifespan)
     hub = _BrainSessionHub(runtime, owner_token, six_clocks=six_clocks)
     audio_hub = AudioSessionHub(owner_token, on_uplink_pcm=on_uplink_pcm)
     v2_hub = _V2ControlHub(
@@ -798,13 +865,48 @@ def create_brain_app(
         initial_cartridge_id=initial_cartridge_id,
         initial_embodiment_level=initial_embodiment_level,
     )
+    audio_hub.set_error_callback(v2_hub.send_error_to_session)
 
     def _invalidate_audio_on_stop(_reason: str, _session: int) -> None:
         audio_hub.invalidate_all_tokens()
+        if not v2_hub.suppress_callback_flush:
+            audio_hub.schedule_flush_playback()
 
-    runtime.stop_signal.register_callback(_invalidate_audio_on_stop)
-    if core_runtime is not None and core_runtime.stop_signal is not runtime.stop_signal:
-        core_runtime.stop_signal.register_callback(_invalidate_audio_on_stop)
+    def _register_stop_callbacks() -> None:
+        runtime.stop_signal.register_callback(_invalidate_audio_on_stop)
+        if core_runtime is not None and core_runtime.stop_signal is not runtime.stop_signal:
+            core_runtime.stop_signal.register_callback(_invalidate_audio_on_stop)
+
+    def _unregister_stop_callbacks() -> None:
+        runtime.stop_signal.unregister_callback(_invalidate_audio_on_stop)
+        if core_runtime is not None and core_runtime.stop_signal is not runtime.stop_signal:
+            core_runtime.stop_signal.unregister_callback(_invalidate_audio_on_stop)
+
+    _register_stop_callbacks()
+
+    @contextlib.asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        audio_hub.bind_event_loop(asyncio.get_running_loop())
+        _register_stop_callbacks()
+        runtime_started = False
+        core_started = False
+        try:
+            if manage_runtime_lifecycle:
+                await runtime.start()
+                runtime_started = True
+                if core_runtime is not None:
+                    await core_runtime.start()
+                    core_started = True
+            yield
+        finally:
+            if manage_runtime_lifecycle:
+                if core_started and core_runtime is not None:
+                    await core_runtime.stop()
+                if runtime_started:
+                    await runtime.stop()
+            _unregister_stop_callbacks()
+
+    app = BrainApp(title="LingPaw Brain", version="2.0", lifespan=_lifespan)
 
     app.hub = hub
     app.v2_hub = v2_hub
@@ -1002,14 +1104,16 @@ def create_brain_app(
 
     @app.websocket("/v2/control")
     async def control_v2_ws(websocket: WebSocket) -> None:
+        audio_hub.bind_event_loop(asyncio.get_running_loop())
+
         if not _is_loopback_client(websocket):
             await websocket.accept()
             await v2_hub.send_json(
                 websocket,
-                v2.build_error(
-                    seq=v2_hub.next_seq(),
-                    code="forbidden_host",
-                    message="Only loopback WebSocket connections are permitted",
+                _safe_v2_error(
+                    v2_hub.next_seq(),
+                    "forbidden_host",
+                    "Only loopback WebSocket connections are permitted",
                 ),
             )
             await websocket.close(code=WS_CLOSE_FORBIDDEN_ORIGIN, reason="loopback_only")
@@ -1020,17 +1124,33 @@ def create_brain_app(
         control_session_id = f"ctl-{secrets.token_hex(8)}"
 
         try:
-            raw_hello = await websocket.receive_text()
+            first_event = await websocket.receive()
+            if first_event.get("type") == "websocket.disconnect":
+                return
+
+            raw_hello = first_event.get("text")
+            if not isinstance(raw_hello, str):
+                await v2_hub.send_json(
+                    websocket,
+                    _safe_v2_error(
+                        v2_hub.next_seq(),
+                        "invalid_handshake",
+                        "First /v2/control frame must be a JSON hello message",
+                    ),
+                )
+                await websocket.close(code=WS_CLOSE_AUTH_FAILED, reason="invalid_handshake")
+                return
+
             try:
                 parsed_hello = json.loads(raw_hello)
                 hello_msg = v2.validate_message(parsed_hello, channel="/v2/control")
             except (json.JSONDecodeError, ProtocolValidationError) as exc:
                 await v2_hub.send_json(
                     websocket,
-                    v2.build_error(
-                        seq=v2_hub.next_seq(),
-                        code="invalid_handshake",
-                        message=str(exc),
+                    _safe_v2_error(
+                        v2_hub.next_seq(),
+                        "invalid_handshake",
+                        str(exc),
                     ),
                 )
                 await websocket.close(code=WS_CLOSE_AUTH_FAILED, reason="invalid_handshake")
@@ -1039,10 +1159,10 @@ def create_brain_app(
             if hello_msg["type"] != "hello":
                 await v2_hub.send_json(
                     websocket,
-                    v2.build_error(
-                        seq=v2_hub.next_seq(),
-                        code="auth_required",
-                        message="First message must be a valid v2 'hello' handshake",
+                    _safe_v2_error(
+                        v2_hub.next_seq(),
+                        "auth_required",
+                        "First message must be a valid v2 'hello' handshake",
                     ),
                 )
                 await websocket.close(code=WS_CLOSE_AUTH_FAILED, reason="auth_required")
@@ -1058,17 +1178,17 @@ def create_brain_app(
             ):
                 await v2_hub.send_json(
                     websocket,
-                    v2.build_error(
-                        seq=v2_hub.next_seq(),
-                        code="auth_failed",
-                        message="Invalid HMAC-SHA256 handshake digest",
+                    _safe_v2_error(
+                        v2_hub.next_seq(),
+                        "auth_failed",
+                        "Invalid HMAC-SHA256 handshake digest",
                     ),
                 )
                 await websocket.close(code=WS_CLOSE_AUTH_FAILED, reason="auth_failed")
                 return
 
             authenticated = True
-            v2_hub.register(websocket)
+            v2_hub.register(websocket, control_session_id)
             v2_hub.record_heartbeat()
             audio_session_token = audio_hub.issue_token(control_session_id)
 
@@ -1084,16 +1204,31 @@ def create_brain_app(
             await v2_hub.send_json(websocket, v2_hub.build_current_state_message())
 
             while True:
-                raw_text = await websocket.receive_text()
+                event = await websocket.receive()
+                if event.get("type") == "websocket.disconnect":
+                    break
+
+                raw_text = event.get("text")
+                if not isinstance(raw_text, str):
+                    await v2_hub.send_json(
+                        websocket,
+                        _safe_v2_error(
+                            v2_hub.next_seq(),
+                            "text_frame_required",
+                            "Binary frames are not permitted on /v2/control; use /v2/audio",
+                        ),
+                    )
+                    continue
+
                 try:
                     parsed = json.loads(raw_text)
                 except json.JSONDecodeError as exc:
                     await v2_hub.send_json(
                         websocket,
-                        v2.build_error(
-                            seq=v2_hub.next_seq(),
-                            code="invalid_message",
-                            message=str(exc),
+                        _safe_v2_error(
+                            v2_hub.next_seq(),
+                            "invalid_message",
+                            str(exc),
                         ),
                     )
                     continue
@@ -1102,10 +1237,10 @@ def create_brain_app(
                 if forbidden_source_msg is not None:
                     await v2_hub.send_json(
                         websocket,
-                        v2.build_error(
-                            seq=v2_hub.next_seq(),
-                            code="invalid_confirm_source",
-                            message=forbidden_source_msg,
+                        _safe_v2_error(
+                            v2_hub.next_seq(),
+                            "invalid_confirm_source",
+                            forbidden_source_msg,
                         ),
                     )
                     continue
@@ -1115,10 +1250,10 @@ def create_brain_app(
                 except ProtocolValidationError as exc:
                     await v2_hub.send_json(
                         websocket,
-                        v2.build_error(
-                            seq=v2_hub.next_seq(),
-                            code="invalid_message",
-                            message=str(exc),
+                        _safe_v2_error(
+                            v2_hub.next_seq(),
+                            "invalid_message",
+                            str(exc),
                         ),
                     )
                     continue
@@ -1139,9 +1274,11 @@ def create_brain_app(
                     )
                 elif msg_type == "emergency_stop":
                     reason: str = msg_payload["reason"]
-                    v2_hub.trigger_emergency_stop(reason)
-                    await audio_hub.flush_playback()
-                    await app.broadcast_state()
+                    v2_hub.trigger_emergency_stop(reason, emit_flush_in_callback=False)
+                    await asyncio.gather(
+                        app.broadcast_state(),
+                        audio_hub.flush_playback(),
+                    )
                     if on_emergency_stop is not None:
                         await _maybe_await(on_emergency_stop(reason))
                 elif msg_type == "resume_from_pause":
@@ -1153,12 +1290,10 @@ def create_brain_app(
                     else:
                         await v2_hub.send_json(
                             websocket,
-                            v2.build_error(
-                                seq=v2_hub.next_seq(),
-                                code="not_paused",
-                                message=(
-                                    f"Cannot resume from phase '{v2_hub.current_phase()}'"
-                                ),
+                            _safe_v2_error(
+                                v2_hub.next_seq(),
+                                "not_paused",
+                                f"Cannot resume from phase '{v2_hub.current_phase()}'",
                             ),
                         )
                 elif msg_type == "set_embodiment_level":
@@ -1190,10 +1325,10 @@ def create_brain_app(
                     except (ValueError, RuntimeError, InterruptedError) as exc:
                         await v2_hub.send_json(
                             websocket,
-                            v2.build_error(
-                                seq=v2_hub.next_seq(),
-                                code="invalid_grant",
-                                message=str(exc),
+                            _safe_v2_error(
+                                v2_hub.next_seq(),
+                                "invalid_grant",
+                                str(exc),
                             ),
                         )
                         continue
@@ -1207,10 +1342,10 @@ def create_brain_app(
                     except (ValueError, RuntimeError, InterruptedError) as exc:
                         await v2_hub.send_json(
                             websocket,
-                            v2.build_error(
-                                seq=v2_hub.next_seq(),
-                                code="invalid_grant",
-                                message=str(exc),
+                            _safe_v2_error(
+                                v2_hub.next_seq(),
+                                "invalid_grant",
+                                str(exc),
                             ),
                         )
                         continue
@@ -1230,10 +1365,10 @@ def create_brain_app(
                     except ValueError as exc:
                         await v2_hub.send_json(
                             websocket,
-                            v2.build_error(
-                                seq=v2_hub.next_seq(),
-                                code="invalid_confirm_source",
-                                message=str(exc),
+                            _safe_v2_error(
+                                v2_hub.next_seq(),
+                                "invalid_confirm_source",
+                                str(exc),
                             ),
                         )
                         continue
@@ -1246,12 +1381,10 @@ def create_brain_app(
                     else:
                         await v2_hub.send_json(
                             websocket,
-                            v2.build_error(
-                                seq=v2_hub.next_seq(),
-                                code=f"confirm_{decision_status}",
-                                message=(
-                                    f"Confirmation '{confirm_id}' ended as '{decision_status}'"
-                                ),
+                            _safe_v2_error(
+                                v2_hub.next_seq(),
+                                f"confirm_{decision_status}",
+                                f"Confirmation '{confirm_id}' ended as '{decision_status}'",
                             ),
                         )
                 elif msg_type == "user_text_command":
@@ -1270,24 +1403,24 @@ def create_brain_app(
                 else:
                     await v2_hub.send_json(
                         websocket,
-                        v2.build_error(
-                            seq=v2_hub.next_seq(),
-                            code="unexpected_message_type",
-                            message=f"Client may not send message type '{msg_type}'",
+                        _safe_v2_error(
+                            v2_hub.next_seq(),
+                            "unexpected_message_type",
+                            f"Client may not send message type '{msg_type}'",
                         ),
                     )
         except WebSocketDisconnect:
             pass
         finally:
             if authenticated:
-                v2_hub.unregister(websocket)
+                v2_hub.unregister(websocket, control_session_id)
                 audio_hub.invalidate_control_token(control_session_id)
-                if (
-                    v2_hub.has_active_session()
-                    and v2_hub.active_client_count == 0
-                    and hub.active_client_count == 0
-                ):
-                    v2_hub.trigger_emergency_stop("ws_disconnected")
+                if v2_hub.active_client_count == 0:
+                    if hub.active_client_count == 0 and v2_hub.has_active_session():
+                        v2_hub.trigger_emergency_stop("ws_disconnected")
+                    elif v2_hub.has_active_core_or_task_session():
+                        # /v1/session cannot heartbeat or control CoreSafetyRuntime/TaskScopeGrant.
+                        v2_hub.trigger_core_only_emergency_stop("ws_disconnected")
                 await audio_hub.close_control_sessions(control_session_id)
 
     @app.websocket("/v2/audio")

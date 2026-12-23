@@ -27,7 +27,11 @@ from lingpaw.safety.models import MatchPhase, StateSnapshot, TargetSignature, Ve
 from lingpaw.safety.touch_guard import MockEmulatorDriver
 from lingpaw.server import protocol as v1
 from lingpaw.server import protocol_v2 as v2
-from lingpaw.server.audio_ws import AudioUplinkFrame
+from lingpaw.server.audio_ws import (
+    WS_CLOSE_POLICY_VIOLATION,
+    WS_CLOSE_UNSUPPORTED_DATA,
+    AudioUplinkFrame,
+)
 from lingpaw.server.six_clocks import SixClocksEntry, SixClocksLogger
 from lingpaw.server.ws_server import (
     WS_CLOSE_AUTH_FAILED,
@@ -387,7 +391,6 @@ async def test_v2_control_full_command_surface_confirm_voice_rejection_and_broad
         await core_runtime.stop()
         await runtime.stop()
 
-
 @pytest.mark.asyncio
 async def test_v2_audio_auth_binary_roundtrip_and_emergency_stop_flush_and_token_invalidation(
 ) -> None:
@@ -400,17 +403,14 @@ async def test_v2_audio_auth_binary_roundtrip_and_emergency_stop_flush_and_token
         on_uplink_pcm=uplink_frames.append,
     )
 
-    # Non-loopback host on /v2/audio closes 4403
+    # Non-loopback host on /v2/audio closes 4403 with ZERO JSON text frames
     remote_client = TestClient(app, client=("10.0.0.8", 44444))
     with remote_client.websocket_connect("/v2/audio") as ws:
-        err = v2.validate_message(json.loads(ws.receive_text()), channel="/v2/control")
-        assert err["type"] == "error"
-        assert err["payload"]["code"] == "forbidden_host"
         with pytest.raises(WebSocketDisconnect) as exc_info:
             ws.receive_text()
         assert exc_info.value.code == WS_CLOSE_FORBIDDEN_ORIGIN
 
-    # Unmatched audio_session_token closes 4401
+    # Unmatched audio_session_token closes 4401 with ZERO JSON text frames
     client = TestClient(app)
     bogus_token = "A" * 43
     with client.websocket_connect("/v2/audio") as ws:
@@ -418,9 +418,13 @@ async def test_v2_audio_auth_binary_roundtrip_and_emergency_stop_flush_and_token
             TEST_OWNER_TOKEN, seq=0, audio_session_token=bogus_token
         )
         ws.send_text(json.dumps(bogus_hello))
-        err = v2.validate_message(json.loads(ws.receive_text()), channel="/v2/control")
-        assert err["type"] == "error"
-        assert err["payload"]["code"] == "auth_failed"
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws.receive_text()
+        assert exc_info.value.code == WS_CLOSE_AUTH_FAILED
+
+    # Binary first frame on /v2/audio closes 4401 with ZERO JSON text frames
+    with client.websocket_connect("/v2/audio") as ws:
+        ws.send_bytes(v2.pack_audio_header(v2.UPLINK_PCM, 0) + b"\x00\x00")
         with pytest.raises(WebSocketDisconnect) as exc_info:
             ws.receive_text()
         assert exc_info.value.code == WS_CLOSE_AUTH_FAILED
@@ -437,15 +441,12 @@ async def test_v2_audio_auth_binary_roundtrip_and_emergency_stop_flush_and_token
                 _ = await ctl_ws.recv()  # initial state_update
                 audio_token: str = ack["payload"]["audio_session_token"]
 
-                # Bad HMAC with valid token -> 4401
+                # Bad HMAC with valid token -> immediate close 4401, zero JSON text frames
                 async with websockets.connect(aud_url) as bad_aud:
                     bad_audio_hello = v2.build_audio_hello(
                         "wrong-secret-token", seq=0, audio_session_token=audio_token
                     )
                     await bad_aud.send(json.dumps(bad_audio_hello))
-                    err_msg = json.loads(await bad_aud.recv())
-                    assert err_msg["type"] == "error"
-                    assert err_msg["payload"]["code"] == "auth_failed"
                     with pytest.raises(websockets.exceptions.ConnectionClosedError) as close_exc:
                         await bad_aud.recv()
                     assert close_exc.value.rcvd is not None
@@ -527,9 +528,6 @@ async def test_v2_audio_auth_binary_roundtrip_and_emergency_stop_flush_and_token
                             )
                         )
                     )
-                    err_msg = json.loads(await late_aud.recv())
-                    assert err_msg["type"] == "error"
-                    assert err_msg["payload"]["code"] == "auth_failed"
                     with pytest.raises(websockets.exceptions.ConnectionClosedError) as close_exc:
                         await late_aud.recv()
                     assert close_exc.value.rcvd is not None
@@ -607,7 +605,6 @@ async def test_v2_control_disconnect_triggers_emergency_stop_and_closes_paired_a
     finally:
         await core_runtime.stop()
         await runtime.stop()
-
 
 @pytest.mark.asyncio
 async def test_high_throughput_audio_flood_zero_hol_blocking_on_control_emergency_stop() -> None:
@@ -914,3 +911,332 @@ def test_v1_session_and_health_remain_100pct_backward_compatible() -> None:
         assert stopped["type"] == "state_update"
         assert stopped["payload"]["is_stopped"] is True
         assert stopped["payload"]["last_stop_reason"] == "v1_stop_check"
+
+
+@pytest.mark.asyncio
+async def test_emergency_stop_then_reauthorize_reports_authorized_phase() -> None:
+    """Defect 1 regression: emergency_stop -> grant_task_scope reports phase='authorized'."""
+    for use_core in (False, True):
+        runtime = _make_runtime()
+        core_runtime = (
+            CoreSafetyRuntime(takeover_mode="manual", heartbeat_timeout_s=2.5)
+            if use_core
+            else None
+        )
+        app = create_brain_app(runtime, TEST_OWNER_TOKEN, core_runtime=core_runtime)
+        await runtime.start()
+        if core_runtime is not None:
+            await core_runtime.start()
+        try:
+            async with (
+                _run_uvicorn(app) as port,
+                websockets.connect(f"ws://127.0.0.1:{port}/v2/control") as ws,
+            ):
+                await ws.send(json.dumps(v2.build_hello(TEST_OWNER_TOKEN, seq=0)))
+                _ = await ws.recv()  # hello_ack
+                _ = await ws.recv()  # initial state_update
+
+                await ws.send(json.dumps(v2.build_emergency_stop(seq=1, reason="stop_first")))
+                stopped = v2.validate_message(json.loads(await ws.recv()), channel="/v2/control")
+                assert stopped["payload"]["phase"] == "stopped"
+                assert stopped["payload"]["is_stopped"] is True
+                assert stopped["payload"]["grant_active"] is False
+
+                await ws.send(
+                    json.dumps(
+                        v2.build_grant_task_scope(
+                            seq=2,
+                            policy="window_allowlist",
+                            label="reauth_task",
+                            allowed_windows=("Calculator",),
+                        )
+                    )
+                )
+                reauth = v2.validate_message(json.loads(await ws.recv()), channel="/v2/control")
+                assert reauth["payload"]["phase"] == "authorized"
+                assert reauth["payload"]["is_stopped"] is False
+                assert reauth["payload"]["grant_active"] is True
+
+                await ws.send(json.dumps(v2.build_heartbeat(seq=3, client_ts_ms=v1.now_ts_ms())))
+                hb = v2.validate_message(json.loads(await ws.recv()), channel="/v2/control")
+                assert hb["type"] == "heartbeat_ack"
+                assert hb["payload"]["phase"] == "authorized"
+                assert hb["payload"]["grant_active"] is True
+        finally:
+            if core_runtime is not None:
+                await core_runtime.stop()
+            await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_v2_audio_post_auth_violations_close_strictly_without_json_and_notify_control(
+) -> None:
+    """Defect 2 & Polish 7: /v2/audio closes 1003/1008 (0 JSON frames), prunes expired tickets."""
+    runtime = _make_runtime()
+    app = create_brain_app(runtime, TEST_OWNER_TOKEN)
+
+    # Polish 7: Expired audio ticket is pruned on TTL check failure
+    expired_token = app.audio_hub.issue_token(
+        "ctl-expired",
+        issued_at_mono=time.monotonic() - (v2.AUDIO_TOKEN_TTL_S + 5.0),
+    )
+    assert app.audio_hub.pending_token_count == 1
+    client = TestClient(app)
+    with client.websocket_connect("/v2/audio") as ws:
+        ws.send_text(
+            json.dumps(
+                v2.build_audio_hello(
+                    TEST_OWNER_TOKEN,
+                    seq=0,
+                    audio_session_token=expired_token,
+                )
+            )
+        )
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws.receive_text()
+        assert exc_info.value.code == WS_CLOSE_AUTH_FAILED
+    assert app.audio_hub.pending_token_count == 0
+
+    await runtime.start()
+    try:
+        async with _run_uvicorn(app) as port:
+            ctl_url = f"ws://127.0.0.1:{port}/v2/control"
+            aud_url = f"ws://127.0.0.1:{port}/v2/audio"
+
+            async with websockets.connect(ctl_url) as ctl_ws:
+                await ctl_ws.send(json.dumps(v2.build_hello(TEST_OWNER_TOKEN, seq=0)))
+                ack = v2.validate_message(json.loads(await ctl_ws.recv()), channel="/v2/control")
+                _ = await ctl_ws.recv()
+                tok1: str = ack["payload"]["audio_session_token"]
+
+                # 1. Text frame post-auth on /v2/audio -> close 1003 (0 text on audio), error on ctl
+                async with websockets.connect(aud_url) as aud_ws:
+                    await aud_ws.send(
+                        json.dumps(
+                            v2.build_audio_hello(TEST_OWNER_TOKEN, seq=0, audio_session_token=tok1)
+                        )
+                    )
+                    await aud_ws.send("unexpected text frame")
+                    with pytest.raises(websockets.exceptions.ConnectionClosedError) as close_exc:
+                        await aud_ws.recv()
+                    assert close_exc.value.rcvd is not None
+                    assert close_exc.value.rcvd.code == WS_CLOSE_UNSUPPORTED_DATA
+
+                ctl_err = v2.validate_message(
+                    json.loads(await asyncio.wait_for(ctl_ws.recv(), timeout=1.0)),
+                    channel="/v2/control",
+                )
+                assert ctl_err["type"] == "error"
+                assert ctl_err["payload"]["code"] == "binary_frame_required"
+
+            async with websockets.connect(ctl_url) as ctl_ws2:
+                await ctl_ws2.send(json.dumps(v2.build_hello(TEST_OWNER_TOKEN, seq=0)))
+                ack2 = v2.validate_message(json.loads(await ctl_ws2.recv()), channel="/v2/control")
+                _ = await ctl_ws2.recv()
+                tok2: str = ack2["payload"]["audio_session_token"]
+
+                # 2. Malformed !BIIH binary frame -> close 1008, error routed to /v2/control
+                async with websockets.connect(aud_url) as aud_ws2:
+                    await aud_ws2.send(
+                        json.dumps(
+                            v2.build_audio_hello(TEST_OWNER_TOKEN, seq=0, audio_session_token=tok2)
+                        )
+                    )
+                    await aud_ws2.send(b"\x01\x02\x03")
+                    with pytest.raises(websockets.exceptions.ConnectionClosedError) as close_exc2:
+                        await aud_ws2.recv()
+                    assert close_exc2.value.rcvd is not None
+                    assert close_exc2.value.rcvd.code == WS_CLOSE_POLICY_VIOLATION
+
+                ctl_err2 = v2.validate_message(
+                    json.loads(await asyncio.wait_for(ctl_ws2.recv(), timeout=1.0)),
+                    channel="/v2/control",
+                )
+                assert ctl_err2["type"] == "error"
+                assert ctl_err2["payload"]["code"] == "invalid_audio_frame"
+
+            async with websockets.connect(ctl_url) as ctl_ws3:
+                await ctl_ws3.send(json.dumps(v2.build_hello(TEST_OWNER_TOKEN, seq=0)))
+                ack3 = v2.validate_message(json.loads(await ctl_ws3.recv()), channel="/v2/control")
+                _ = await ctl_ws3.recv()
+                tok3: str = ack3["payload"]["audio_session_token"]
+
+                # 3. Client-sent DOWNLINK_PCM -> close 1008, error routed to /v2/control
+                async with websockets.connect(aud_url) as aud_ws3:
+                    await aud_ws3.send(
+                        json.dumps(
+                            v2.build_audio_hello(TEST_OWNER_TOKEN, seq=0, audio_session_token=tok3)
+                        )
+                    )
+                    await aud_ws3.send(v2.pack_audio_header(v2.DOWNLINK_PCM, 1) + b"\x00\x00")
+                    with pytest.raises(websockets.exceptions.ConnectionClosedError) as close_exc3:
+                        await aud_ws3.recv()
+                    assert close_exc3.value.rcvd is not None
+                    assert close_exc3.value.rcvd.code == WS_CLOSE_POLICY_VIOLATION
+
+                ctl_err3 = v2.validate_message(
+                    json.loads(await asyncio.wait_for(ctl_ws3.recv(), timeout=1.0)),
+                    channel="/v2/control",
+                )
+                assert ctl_err3["type"] == "error"
+                assert ctl_err3["payload"]["code"] == "unexpected_audio_frame"
+    finally:
+        await runtime.stop()
+
+
+def test_v2_control_clamps_oversized_fields_and_handles_binary_frames_safely() -> None:
+    """Defect 3 regression: oversized errors/state clamp safely; binary frames are safe."""
+    runtime = _make_runtime()
+    runtime.stop_signal.trigger_stop("X" * 350)
+    app = create_brain_app(runtime, TEST_OWNER_TOKEN)
+    client = TestClient(app)
+
+    # 1. Binary frame BEFORE handshake returns v2 error + closes 4401 (no KeyError crash)
+    with client.websocket_connect("/v2/control") as ws:
+        ws.send_bytes(b"\x01\x02\x03\x04")
+        err = v2.validate_message(json.loads(ws.receive_text()), channel="/v2/control")
+        assert err["type"] == "error"
+        assert err["payload"]["code"] == "invalid_handshake"
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws.receive_text()
+        assert exc_info.value.code == WS_CLOSE_AUTH_FAILED
+
+    # 2. Oversized stop reason clamps to 200 chars in initial state_update; binary post-auth safe
+    with client.websocket_connect("/v2/control") as ws:
+        ws.send_text(json.dumps(v2.build_hello(TEST_OWNER_TOKEN, seq=0)))
+        _ = v2.validate_message(json.loads(ws.receive_text()), channel="/v2/control")
+        state = v2.validate_message(json.loads(ws.receive_text()), channel="/v2/control")
+        assert state["type"] == "state_update"
+        assert state["payload"]["last_stop_reason"] == "X" * 200
+
+        # Binary frame AFTER handshake returns error without dropping session
+        ws.send_bytes(b"\xde\xad\xbe\xef")
+        bin_err = v2.validate_message(json.loads(ws.receive_text()), channel="/v2/control")
+        assert bin_err["type"] == "error"
+        assert bin_err["payload"]["code"] == "text_frame_required"
+
+        # Oversized grant error message (> 400 chars) clamps cleanly to <= 400 chars
+        huge_path = "relative/" + ("a" * 500)
+        ws.send_text(
+            json.dumps(
+                v2.build_grant_task_scope(
+                    seq=1,
+                    policy="workspace_scoped",
+                    label="oversized_err_test",
+                    workspace_path=huge_path,
+                )
+            )
+        )
+        grant_err = v2.validate_message(json.loads(ws.receive_text()), channel="/v2/control")
+        assert grant_err["type"] == "error"
+        assert grant_err["payload"]["code"] == "invalid_grant"
+        assert 1 <= len(grant_err["payload"]["message"]) <= 400
+
+        # Connection remains healthy after binary & oversized error
+        ws.send_text(json.dumps(v2.build_heartbeat(seq=2, client_ts_ms=v1.now_ts_ms())))
+        hb = v2.validate_message(json.loads(ws.receive_text()), channel="/v2/control")
+        assert hb["type"] == "heartbeat_ack"
+
+
+@pytest.mark.asyncio
+async def test_v2_disconnect_stops_core_even_with_v1_open_and_non_ws_stop_flushes_audio() -> None:
+    """Defect 4 regression: v2 disconnect stops CoreSafetyRuntime even with /v1/session open;
+    hardware/non-WS StopSignal also emits 0x03 FLUSH_PLAYBACK on active /v2/audio streams."""
+    runtime = _make_runtime()
+    core_runtime = CoreSafetyRuntime(takeover_mode="manual", heartbeat_timeout_s=2.5)
+    app = create_brain_app(runtime, TEST_OWNER_TOKEN, core_runtime=core_runtime)
+
+    await runtime.start()
+    await core_runtime.start()
+    try:
+        async with _run_uvicorn(app) as port:
+            v1_url = f"ws://127.0.0.1:{port}/v1/session"
+            ctl_url = f"ws://127.0.0.1:{port}/v2/control"
+            aud_url = f"ws://127.0.0.1:{port}/v2/audio"
+
+            # Keep a /v1/session client connected throughout
+            async with websockets.connect(v1_url) as v1_ws:
+                await v1_ws.send(json.dumps(v1.build_hello(TEST_OWNER_TOKEN, seq=0)))
+                _ = await v1_ws.recv()  # v1 hello_ack
+                _ = await v1_ws.recv()  # v1 state_update
+
+                # Part A: Non-WS StopSignal (simulated hardware thread) flushes /v2/audio
+                async with websockets.connect(ctl_url) as ctl_ws:
+                    await ctl_ws.send(json.dumps(v2.build_hello(TEST_OWNER_TOKEN, seq=0)))
+                    ack = v2.validate_message(
+                        json.loads(await ctl_ws.recv()), channel="/v2/control"
+                    )
+                    _ = await ctl_ws.recv()
+                    aud_token: str = ack["payload"]["audio_session_token"]
+
+                    await ctl_ws.send(
+                        json.dumps(
+                            v2.build_grant_task_scope(
+                                seq=1,
+                                policy="window_allowlist",
+                                label="hw_flush_test",
+                                allowed_windows=("Calculator",),
+                            )
+                        )
+                    )
+                    _ = await ctl_ws.recv()
+
+                    async with websockets.connect(aud_url) as aud_ws:
+                        await aud_ws.send(
+                            json.dumps(
+                                v2.build_audio_hello(
+                                    TEST_OWNER_TOKEN,
+                                    seq=0,
+                                    audio_session_token=aud_token,
+                                )
+                            )
+                        )
+                        deadline = time.monotonic() + 1.0
+                        while (
+                            app.audio_hub.active_session_count == 0
+                            and time.monotonic() < deadline
+                        ):
+                            await asyncio.sleep(0.005)
+                        assert app.audio_hub.active_session_count == 1
+
+                        # Trigger hardware StopSignal from a worker thread (not /v2/control)
+                        await asyncio.to_thread(
+                            core_runtime.trigger_emergency_stop, "hardware_escape_key"
+                        )
+                        flush_frame = await asyncio.wait_for(aud_ws.recv(), timeout=1.0)
+                        assert isinstance(flush_frame, bytes)
+                        flush_hdr = v2.unpack_audio_header(flush_frame)
+                        assert flush_hdr.frame_type == v2.FLUSH_PLAYBACK
+
+                # Part B: Re-connect /v2/control, grant CoreSafetyRuntime, then drop /v2/control
+                # while /v1/session stays open -> CoreSafetyRuntime MUST stop immediately!
+                ctl_ws2 = await websockets.connect(ctl_url)
+                await ctl_ws2.send(json.dumps(v2.build_hello(TEST_OWNER_TOKEN, seq=0)))
+                _ = await ctl_ws2.recv()
+                _ = await ctl_ws2.recv()
+                await ctl_ws2.send(
+                    json.dumps(
+                        v2.build_grant_task_scope(
+                            seq=1,
+                            policy="window_allowlist",
+                            label="v1_coexist_disconnect",
+                            allowed_windows=("Notepad",),
+                        )
+                    )
+                )
+                granted = v2.validate_message(
+                    json.loads(await ctl_ws2.recv()), channel="/v2/control"
+                )
+                assert granted["payload"]["grant_active"] is True
+                assert app.hub.active_client_count == 1
+
+                await ctl_ws2.close()
+                deadline = time.monotonic() + 1.0
+                while not core_runtime.stop_signal.is_stopped and time.monotonic() < deadline:
+                    await asyncio.sleep(0.005)
+                assert core_runtime.stop_signal.is_stopped is True
+                assert core_runtime.stop_signal.last_reason == "ws_disconnected"
+                assert core_runtime.grant_manager.current_grant() is None
+    finally:
+        await core_runtime.stop()
+        await runtime.stop()

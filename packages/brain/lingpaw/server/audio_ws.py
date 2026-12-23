@@ -25,6 +25,8 @@ LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset(
 WS_CLOSE_AUTH_FAILED: Final[int] = 4401
 WS_CLOSE_FORBIDDEN_ORIGIN: Final[int] = 4403
 WS_CLOSE_CONTROL_DISCONNECTED: Final[int] = 1001
+WS_CLOSE_UNSUPPORTED_DATA: Final[int] = 1003
+WS_CLOSE_POLICY_VIOLATION: Final[int] = 1008
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +42,7 @@ class AudioUplinkFrame:
 
 
 AudioUplinkCallback = Callable[[AudioUplinkFrame], Awaitable[None] | None]
+AudioErrorCallback = Callable[[str, str, str], Awaitable[object] | object]
 
 
 @dataclass(slots=True)
@@ -73,22 +76,32 @@ class AudioSessionHub:
         owner_token: str,
         *,
         on_uplink_pcm: AudioUplinkCallback | None = None,
+        on_audio_error: AudioErrorCallback | None = None,
     ) -> None:
         if not owner_token or not owner_token.strip():
             raise ValueError("owner_token must not be empty")
         self._owner_token = owner_token
         self._on_uplink_pcm = on_uplink_pcm
+        self._on_audio_error = on_audio_error
         self._lock = threading.Lock()
         self._tickets: dict[str, _AudioTokenTicket] = {}
         self._clients: dict[str, _AudioClient] = {}
-        self._error_seq: int = 0
         self._downlink_seq: int = 0
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._background_tasks: set[asyncio.Task[int]] = set()
 
-    def next_error_seq(self) -> int:
+    def set_error_callback(self, callback: AudioErrorCallback | None) -> None:
+        self._on_audio_error = callback
+
+    def bind_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         with self._lock:
-            seq = self._error_seq
-            self._error_seq += 1
-            return seq
+            self._loop = loop
+
+    def _prune_expired_tickets_locked(self, now_mono: float) -> None:
+        for control_id, ticket in list(self._tickets.items()):
+            age = now_mono - ticket.issued_at_mono
+            if age < 0 or age >= v2.AUDIO_TOKEN_TTL_S:
+                del self._tickets[control_id]
 
     def _next_downlink_seq(self) -> int:
         with self._lock:
@@ -120,6 +133,7 @@ class AudioSessionHub:
             issued_at_mono=time.monotonic() if issued_at_mono is None else issued_at_mono,
         )
         with self._lock:
+            self._prune_expired_tickets_locked(time.monotonic())
             self._tickets[control_session_id] = ticket
         return token
 
@@ -145,7 +159,9 @@ class AudioSessionHub:
             return None
 
         candidate_token: str = validated["payload"]["audio_session_token"]
+        now_mono = time.monotonic()
         with self._lock:
+            self._prune_expired_tickets_locked(now_mono)
             matched_control_id: str | None = None
             matched_ticket: _AudioTokenTicket | None = None
             for control_id, ticket in list(self._tickets.items()):
@@ -160,6 +176,8 @@ class AudioSessionHub:
                 expected_token=matched_ticket.token,
                 issued_at_mono=matched_ticket.issued_at_mono,
             ):
+                if time.monotonic() - matched_ticket.issued_at_mono >= v2.AUDIO_TOKEN_TTL_S:
+                    self._tickets.pop(matched_control_id, None)
                 return None
             # Single-use handshake ticket: consume on successful bind.
             del self._tickets[matched_control_id]
@@ -224,6 +242,43 @@ class AudioSessionHub:
         header = v2.pack_audio_header(v2.FLUSH_PLAYBACK, self._next_downlink_seq())
         return await self._send_binary(header, control_session_id=control_session_id)
 
+    def schedule_flush_playback(self, *, control_session_id: str | None = None) -> None:
+        """Thread-safely schedule `0x03 FLUSH_PLAYBACK` onto the bound asyncio event loop."""
+        with self._lock:
+            loop = self._loop
+            has_clients = bool(self._clients)
+        if not has_clients or loop is None or loop.is_closed():
+            return
+
+        def _spawn() -> None:
+            task = loop.create_task(self.flush_playback(control_session_id=control_session_id))
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if running_loop is loop:
+            _spawn()
+        else:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_spawn)
+
+    async def notify_control_error(
+        self,
+        control_session_id: str,
+        code: str,
+        message: str,
+    ) -> None:
+        if self._on_audio_error is None:
+            return
+        with contextlib.suppress(Exception):
+            result = self._on_audio_error(control_session_id, code, message)
+            if inspect.isawaitable(result):
+                await result
+
     async def close_control_sessions(
         self,
         control_session_id: str,
@@ -251,33 +306,23 @@ class AudioSessionHub:
             await result
 
 
-async def _send_v2_error(
-    websocket: WebSocket,
-    *,
-    seq: int,
-    code: str,
-    message: str,
-    send_lock: asyncio.Lock | None = None,
-) -> None:
-    payload = v2.build_error(seq=seq, code=code, message=message)
-    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    if send_lock is not None:
-        async with send_lock:
-            await websocket.send_text(encoded)
-    else:
-        await websocket.send_text(encoded)
+async def _close_audio_client(client: _AudioClient, *, code: int, reason: str) -> None:
+    with contextlib.suppress(Exception):
+        async with client.send_lock:
+            await client.websocket.close(code=code, reason=reason)
 
 
 async def handle_audio_websocket(websocket: WebSocket, audio_hub: AudioSessionHub) -> None:
-    """Handle one `/v2/audio` WebSocket lifecycle (loopback -> `audio_hello` -> binary PCM)."""
+    """Handle one `/v2/audio` WebSocket lifecycle (loopback -> `audio_hello` -> binary PCM).
+
+    Per protocol v2.0, `/v2/audio` NEVER emits JSON `error` text frames. Pre-auth failures
+    close directly with 4403/4401 + reason; post-auth protocol violations close with 1003/1008
+    and optionally route a structured `error` frame to the paired `/v2/control` session.
+    """
+    audio_hub.bind_event_loop(asyncio.get_running_loop())
+
     if not is_loopback_client(websocket):
         await websocket.accept()
-        await _send_v2_error(
-            websocket,
-            seq=audio_hub.next_error_seq(),
-            code="forbidden_host",
-            message="Only loopback WebSocket connections are permitted",
-        )
         await websocket.close(code=WS_CLOSE_FORBIDDEN_ORIGIN, reason="loopback_only")
         return
 
@@ -291,36 +336,18 @@ async def handle_audio_websocket(websocket: WebSocket, audio_hub: AudioSessionHu
 
         raw_hello = first_event.get("text")
         if not isinstance(raw_hello, str):
-            await _send_v2_error(
-                websocket,
-                seq=audio_hub.next_error_seq(),
-                code="invalid_handshake",
-                message="First /v2/audio frame must be a JSON audio_hello message",
-            )
             await websocket.close(code=WS_CLOSE_AUTH_FAILED, reason="invalid_handshake")
             return
 
         try:
             parsed_hello = json.loads(raw_hello)
             v2.validate_message(parsed_hello, channel="/v2/audio")
-        except (json.JSONDecodeError, ProtocolValidationError) as exc:
-            await _send_v2_error(
-                websocket,
-                seq=audio_hub.next_error_seq(),
-                code="invalid_handshake",
-                message=str(exc),
-            )
+        except (json.JSONDecodeError, ProtocolValidationError):
             await websocket.close(code=WS_CLOSE_AUTH_FAILED, reason="invalid_handshake")
             return
 
         client = audio_hub.authenticate_and_bind(websocket, parsed_hello)
         if client is None:
-            await _send_v2_error(
-                websocket,
-                seq=audio_hub.next_error_seq(),
-                code="auth_failed",
-                message="Invalid, expired, or unmatched audio_session_token or HMAC",
-            )
             await websocket.close(code=WS_CLOSE_AUTH_FAILED, reason="auth_failed")
             return
 
@@ -331,26 +358,32 @@ async def handle_audio_websocket(websocket: WebSocket, audio_hub: AudioSessionHu
 
             raw_bytes = event.get("bytes")
             if not isinstance(raw_bytes, bytes):
-                await _send_v2_error(
-                    websocket,
-                    seq=audio_hub.next_error_seq(),
-                    code="binary_frame_required",
-                    message="Only binary !BIIH audio frames are permitted after audio_hello",
-                    send_lock=client.send_lock,
+                await audio_hub.notify_control_error(
+                    client.control_session_id,
+                    "binary_frame_required",
+                    "Only binary !BIIH audio frames are permitted after audio_hello",
                 )
-                continue
+                await _close_audio_client(
+                    client,
+                    code=WS_CLOSE_UNSUPPORTED_DATA,
+                    reason="binary_frame_required",
+                )
+                break
 
             try:
                 header = v2.unpack_audio_header(raw_bytes)
             except ProtocolValidationError as exc:
-                await _send_v2_error(
-                    websocket,
-                    seq=audio_hub.next_error_seq(),
-                    code="invalid_audio_frame",
-                    message=str(exc),
-                    send_lock=client.send_lock,
+                await audio_hub.notify_control_error(
+                    client.control_session_id,
+                    "invalid_audio_frame",
+                    str(exc),
                 )
-                continue
+                await _close_audio_client(
+                    client,
+                    code=WS_CLOSE_POLICY_VIOLATION,
+                    reason="invalid_audio_frame",
+                )
+                break
 
             if header.frame_type == v2.UPLINK_PCM:
                 pcm_payload = raw_bytes[v2.AUDIO_HEADER.size :]
@@ -368,13 +401,17 @@ async def handle_audio_websocket(websocket: WebSocket, audio_hub: AudioSessionHu
                 # Client-initiated playback flush acknowledgement (no-op on uplink).
                 pass
             else:
-                await _send_v2_error(
-                    websocket,
-                    seq=audio_hub.next_error_seq(),
-                    code="unexpected_audio_frame",
-                    message="Client may not send DOWNLINK_PCM frames on /v2/audio",
-                    send_lock=client.send_lock,
+                await audio_hub.notify_control_error(
+                    client.control_session_id,
+                    "unexpected_audio_frame",
+                    "Client may not send DOWNLINK_PCM frames on /v2/audio",
                 )
+                await _close_audio_client(
+                    client,
+                    code=WS_CLOSE_POLICY_VIOLATION,
+                    reason="unexpected_audio_frame",
+                )
+                break
 
             # Yield to the asyncio scheduler so bursty PCM traffic never starves /v2/control.
             await asyncio.sleep(0)
@@ -386,6 +423,7 @@ async def handle_audio_websocket(websocket: WebSocket, audio_hub: AudioSessionHu
 
 
 __all__ = [
+    "AudioErrorCallback",
     "AudioSessionHub",
     "AudioUplinkCallback",
     "AudioUplinkFrame",
@@ -393,6 +431,8 @@ __all__ = [
     "WS_CLOSE_AUTH_FAILED",
     "WS_CLOSE_CONTROL_DISCONNECTED",
     "WS_CLOSE_FORBIDDEN_ORIGIN",
+    "WS_CLOSE_POLICY_VIOLATION",
+    "WS_CLOSE_UNSUPPORTED_DATA",
     "handle_audio_websocket",
     "is_loopback_client",
 ]
