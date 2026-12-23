@@ -11,7 +11,7 @@
 | 探针 | 模块路径 | 实测模式 | 核心指标（实测值） | 门禁结论 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Wave 0.5A** `uia_probe` | `packages/brain/lingpaw/probes/uia_probe.py` / `uia_worker_proc.py` | 本机 Windows 实机 `--live --iterations 5` + 100 项离线回归 | `ok=true`；10/10 运行时校验全绿；Calculator 扫描 **P50 `21.81 ms` / P95 `22.79 ms` / Max `22.94 ms`**；软超时实耗 `261.26 ms` vs 上报 `261.25 ms`；强杀 **`3.97 ms`（`< 100 ms`）**；重启 `168.83 ms`；`per_monitor_v2=true`；**孤儿进程 `0`** | **运行时全绿；全矩阵部分待补**（本机单屏且未开 Edge / VS Code / `WDA_EXCLUDEFROMCAPTURE` 保护窗，`gate_passed=false` 诚实标出未测宿主） |
-| **Wave 0.5B** `qwen_live_probe` | `packages/brain/lingpaw/probes/qwen_live_probe.py` | 回环 `--mock` + 82 项协议/打断/脱敏单测 | `ok=true`；11/11 检查项全绿；`10/10` 轮 + `3/3` 打断；上行 `16000 Hz` / 下行 `24000 Hz -> 48000 Hz` 重采样验证；队列清空 **P50 `0.009 ms`（`< 5 ms`）**；11 字节 `!BIIH` 帧头校验通过；入库即脱敏零密钥回显 | **回环与契约全绿；真实百炼云端待补**（当前 `.env` 尚未配置 `DASHSCOPE_API_KEY` / `DASHSCOPE_WORKSPACE_ID`） |
+| **Wave 0.5B** `qwen_live_probe` | `packages/brain/lingpaw/probes/qwen_live_probe.py` + `core/voice/qwen_live.py` | **阿里云北京真实云端 `--live`**（单 `DASHSCOPE_API_KEY`，`wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen-audio-3.1-realtime-flash`）+ `--mock` + 99 项协议/打断/脱敏单测 | **`ok=true`；11/11 全绿**；真实云端 **`10/10` 轮问答 + `3/3` 原生 `response.cancel` 打断（0 错误）**；首音延迟 **Min `709.6 ms` / P50 `828.6 ms` / P95 `1984.1 ms`**；上行 `16000 Hz`（1078 帧） / 下行 `24000 Hz -> 48000 Hz`（30 帧重采样校验）；本地队列清空 **P50 `0.009 ms` / Max `0.014 ms`（`< 5 ms`）**；Fun-ASR 输入转写 39 增量 / 输出 171 增量；零密钥回显 | **PASS（真实百炼云端门禁全通过）** |
 | **Wave 0.5C** `ptc_shadow_eval` | `packages/brain/lingpaw/probes/ptc_shadow_eval.py` + `core/ptc/*` | 本机网关 `--live`（`auto/deepseek-v4.1-flash`，20 个 Windows 桌面任务）+ `--offline-mock` + 323 项沙箱单测 | 校准前 `syntax_pass_rate = 0.15`（3/20）；零安全妥协校准后 **`syntax_pass_rate = 1.00`（20/20）**、**`exec_pass_rate = 1.00`（20/20）**、**`shadow_side_effects = 0`**；Fuel P50 `14.0` / P95 `33.1` / Max `35`；写调用 Max `5`；延迟 P50 `1746.1 ms` / P95 `2614.2 ms` | **PASS（远超 `>= 90%` 语法通过率门禁）** |
 
 ---
@@ -45,15 +45,18 @@ uv run python -m lingpaw.probes.uia_probe --live --iterations 15
 
 ---
 
-## 3. Wave 0.5B：`qwen_live_probe` 协议与回环实测明细
+## 3. Wave 0.5B：`qwen_live_probe` 真实百炼云端实测与协议发现（`a4a5300`）
 
-- **官方百炼协议对齐**：确认服务端路由 `wss://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api-ws/v1/live?model=qwen-audio-3.1-live`，握手内有效模型默认 `qwen-audio-3.1-realtime-flash`，上行 `16000 Hz` PCM16 mono、下行 `24000 Hz` PCM16 mono（经 `start_ms/end_ms` 时长核验并重采样至本地播放率 `48000 Hz`）。
-- **回环实测（`--mock`，默认 20ms 全双工收发节拍）**：
-  - `10/10` 轮问答成功、`3/3` 次打断成功；
-  - `first_audio` P50 `2.984 ms` / P95 `3.947 ms`；
-  - `barge_in_flush`（同步清空本地队列，先于网络发送 `response.cancel`）**P50 `0.009 ms` / P95 `0.019 ms`**（远低于 `< 5 ms` 门禁）；
-  - 入库即脱敏验证：即便服务端在 `session.id` / `notes` / 错误消息中回显凭据，`repr(report)` 与 JSON 输出均零泄漏。
-- **待补实机项**：在 `.env` 配置 `DASHSCOPE_API_KEY` 与 `DASHSCOPE_WORKSPACE_ID` 后运行 `uv run python -m lingpaw.probes.qwen_live_probe --live` 完成真实云端 10 轮问答与 3 次打断复验。
+- **关键实测发现（单 API Key 公共端点 vs 空间端点）**：
+  - 百炼公共域名 `wss://dashscope.aliyuncs.com/api-ws/v1/live` 返回 `HTTP 404`（`/api-ws/v1/live` 仅限空间专属域名 `{WorkspaceId}.cn-beijing.maas.aliyuncs.com`）；
+  - **官方公共实时端点 `wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen-audio-3.1-realtime-flash` 仅需单个 `DASHSCOPE_API_KEY`（无需 `DASHSCOPE_WORKSPACE_ID`）即可直连**，返回 `session.created`（`voice: "longanqian_v3.1"`、`fun-asr` + `server_vad`）；
+  - 该端点遵循标准 OpenAI Realtime 线协议：`input_audio_buffer.append`（16kHz PCM16）、`conversation.item.create` + `response.create`（原生支持主动播报）、`response.audio.delta`（24kHz PCM16）、`conversation.item.input_audio_transcription.delta`（实测 Fun-ASR 使用累积 `text`+`stash` 字段）+ `.completed`，且 **`response.cancel` 原生生效**并直接返回 `response.done (status="cancelled")`；
+  - `LingPawSettings`、`QwenAudioLiveAdapter` 与 `qwen_live_probe.py` 已默认走单 Key `/api-ws/v1/realtime` 方言，并在配置 `DASHSCOPE_WORKSPACE_ID` 或显式 `/live` URL 时自动切换向下兼容空间方言。
+- **阿里云北京真实 `--live` 实测结果**（`uv run python -m lingpaw.probes.qwen_live_probe --live`，退出码 `0`，`ok: true`，11/11 检查项全绿）：
+  - **10 轮完整对话 + 3 次中途打断**：`turns = 10/10`、`barge_ins = 3/3`（`late_frames_ignored = 2`、`errors = 0`、`tolerated_cancel_errors = 0`）；
+  - **端到端首音延迟（`first_audio`）**：Min `709.601 ms` / **P50 `828.596 ms`** / P95 `1984.149 ms`；
+  - **本地打断清空（`barge_in_flush`，先于网络 `response.cancel`）**：Min `0.006 ms` / **P50 `0.009 ms`** / Max `0.014 ms`（远低于 `< 5 ms` 门禁），`flushed_frames = 6`、`dropped_frames = 0`；
+  - **双向音频与转写流**：上行 16kHz `1078` 帧（`685,464` 字节）、下行 24kHz `30` 帧（`495,360` 字节）并验证 `24kHz -> 48kHz` 重采样（`380,160 -> 760,320` 字节），收到 `39` 条 Fun-ASR 输入增量与 `171` 条输出转写增量，报告与日志零凭据泄漏。
 
 ---
 

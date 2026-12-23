@@ -10,8 +10,7 @@
 
 | 检查项 | 执行命令 | 实测结果 | 结论 |
 | :--- | :--- | :--- | :---: |
-| **Python 全量单测（Run 1）** | `uv run pytest -q` | **`963 passed`, 1 warning in `59.45s`**（0 failed，warning 为既有 Starlette `httpx` 弃用提示） | **PASS** |
-| **Python 全量单测（Run 2 连续）** | `uv run pytest -q` | **`963 passed`, 1 warning in `59.16s`**（0 failed，零抖动） | **PASS** |
+| **Python 全量单测（`dev` 合入后）** | `uv run pytest -q` | **`968 passed`, 1 warning in `62.34s`**（0 failed，含新增 `/api-ws/v1/realtime` 回归；合入前连续双跑 963/963 零抖动） | **PASS** |
 | **Python 静态检查** | `uv run ruff check .` | **`All checks passed!`**（0 errors） | **PASS** |
 | **Python 严格类型检查** | `uv run mypy lingpaw`（`--strict`） | **`Success: no issues found in 102 source files`**（0 errors） | **PASS** |
 | **Electron 舞台 + 跨进程 E2E（Run 1）** | `pnpm test` | **`75 passed, 0 failed, 0 skipped`**（含 13 项原 v1 回归 + 真实 Python↔Node 跨进程 E2E） | **PASS** |
@@ -25,7 +24,7 @@
 
 全部 10 个核心实施/校准分支均经独立只读交叉审查（发现的 P0/P1 缺陷全部闭环复验 `APPROVE` 后才零冲突合入 `dev`）：
 
-1. **Wave 0.5 前置探针**：`uia_probe`（`a6164f0`）、`qwen_live_probe`（`c1c7347`）、`ptc_shadow_eval` + 零安全妥协校准（`b3afda1` + `c00dd9c`，真实 LLM `--live` 20/20 = 100%）。详见 [`v3-probes-report.md`](v3-probes-report.md)。
+1. **Wave 0.5 前置探针**：`uia_probe`（`a6164f0`）、`qwen_live_probe` + 单 Key `/api-ws/v1/realtime` 双协议适配（`c1c7347` + `a4a5300`，阿里云北京真实 `--live` 10/10 轮 + 3/3 原生 `response.cancel` 打断全绿，首音 P50 `828.6 ms`）、`ptc_shadow_eval` + 零安全妥协校准（`b3afda1` + `c00dd9c`，真实 LLM `--live` 20/20 = 100%）。详见 [`v3-probes-report.md`](v3-probes-report.md)。
 2. **Wave 1A 核心安全与 v2 协议**（`d664c11`）：`TaskScopeGrantManager`（`single_match` / `window_allowlist` / `workspace_scoped`，显式 `os_sandbox_enforced=False`）、`PhysicalInputLeaseManager`（强制 `strict` 接管 + `>= 300 ms` 尾窗、禁止同句柄重入）、`ConfirmGate`（UI 点击 / 实体键独占，零语音审批）、`CoreSafetyRuntime`（同锁判代防旧回调撤防）及单一真源 `protocol/lingpaw-protocol.v2.json`（23 种消息 + `/v2/audio` 11 字节 `!BIIH`）。
 3. **Wave 1B Tree-Walk PTC、分级缓存与事件/账本**（`19fa038`）：生产级纯 Python AST Tree-Walk `RestrictedPTCRunner` + `HostToolProxy`（零 `exec`/`eval`/`compile`/`getattr`，超时/急停在真执行器释放前绝不提前退租）、L0–L3 `HotFrameRing`、`UnifiedEnvEventBus`、`PrefixLockedLedger`。
 4. **Wave 1C 卡带抽象与 `jcc_s19` 剥离**（`95a827a`）：5 方法 `EnvironmentCartridge` 协议、`CartridgeRegistry`、`JccS19Cartridge` 及 15 个旧模块迁移（保留一周期兼容垫片，敏感词硬停优先于元数据校验，批次回执保留 `uncertain_write`/`cancelled` 索引）。
@@ -38,11 +37,10 @@
 
 ---
 
-## 3. 诚实未覆盖项（待真实外设 / 云端凭据 / 模拟器实机补验）
+## 3. 诚实未覆盖项（待真人多屏桌面外设 / 模拟器实机补验）
 
-按「证据先于断言」原则，以下 4 项需要真人桌面外设、云端凭据或模拟器实机环境，**当前不宣称已实机通过**，`ADR-010` 保持 `Proposed` 直到下列实机门禁补齐：
+按「证据先于断言」原则，真实百炼云端语音 10 轮 + 3 次打断门禁已于 `a4a5300` 实机通过；以下 3 项仍需真人多屏桌面外设或模拟器实机环境，**当前不宣称已实机通过**，`ADR-010` 保持 `Proposed` 直到下列实机门禁补齐：
 
-1. **百炼真实云端语音门禁**：需在 `.env` 填入 `DASHSCOPE_API_KEY` 与 `DASHSCOPE_WORKSPACE_ID`，实跑 `uv run python -m lingpaw.probes.qwen_live_probe --live` 完成 10 轮问答 + 3 次打断验证，并核实 `session.commentary.append` 与线上协议兼容性。
-2. **多屏异构 DPI / 保护窗 / Edge / VS Code 实机矩阵**：当前本机为单屏环境，待连接异构 DPI 双屏（如 150%+100%）并开启 Edge / VS Code / Electron `overlay-l2` 后复跑 `uia_probe --live --iterations 15` 闭环全矩阵。
-3. **真人桌面端到端 L0–L3 交互与物理接管实机验收**：在真实可见桌面环境下由真人操作验证高危确认卡片弹窗、物理 `Esc`/键鼠移动 `> 6px` 抢占 `< 50 ms` 与 L2 透明叠加层像素对齐。
-4. **（可选）《金铲铲之战》`jcc_s19` 卡带 M4A 真机回归**：待具备登录态与 MuMu 模拟器实机条件时，补跑 `m4_mechanics_smoke.py` 与完整首局闭环。
+1. **多屏异构 DPI / 保护窗 / Edge / VS Code 实机矩阵**：当前本机为单屏环境，待连接异构 DPI 双屏（如 150%+100%）并开启 Edge / VS Code / Electron `overlay-l2` 后复跑 `uia_probe --live --iterations 15` 闭环全矩阵。
+2. **真人桌面端到端 L0–L3 交互与物理接管实机验收**：在真实可见桌面环境下由真人操作验证高危确认卡片弹窗、物理 `Esc`/键鼠移动 `> 6px` 抢占 `< 50 ms` 与 L2 透明叠加层像素对齐。
+3. **（可选）《金铲铲之战》`jcc_s19` 卡带 M4A 真机回归**：待具备登录态与 MuMu 模拟器实机条件时，补跑 `m4_mechanics_smoke.py` 与完整首局闭环。
