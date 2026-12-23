@@ -169,5 +169,8 @@ class Win32JobObject:
 
     def close(self) -> None:
         if sys.platform == "win32" and self._handle is not None:
-            _check(_api.CloseHandle(self._handle))
-            self._handle = None
+            handle = self._handle
+            try:
+                _check(_api.CloseHandle(handle))
+            finally:
+                self._handle = None

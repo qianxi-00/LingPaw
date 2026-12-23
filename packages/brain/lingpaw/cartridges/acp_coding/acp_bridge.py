@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -56,6 +55,7 @@ class _ProcessBridge:
         self._spawn: asyncio.Task[asyncio.subprocess.Process] | None = None
         self._closing: asyncio.Task[None] | None = None
         self._reading: asyncio.Task[bytes] | None = None
+        self._write_lock = asyncio.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._prompt_sent = False
         self._finished = False
@@ -114,21 +114,28 @@ class _ProcessBridge:
         return self._spawn.result()
 
     async def _write(self, data: bytes) -> None:
-        stream = self._process.stdin
-        if stream is None:
-            raise BrokenPipeError
-        stream.write(data)
-        await stream.drain()
+        async with self._write_lock:
+            stream = self._process.stdin
+            if stream is None:
+                raise BrokenPipeError
+            stream.write(data)
+            await stream.drain()
 
     async def _read(self) -> dict[str, Any] | None:
         stream = self._process.stdout
         if stream is None:
             raise BrokenPipeError
-        self._reading = asyncio.create_task(stream.readline())
+        reading = asyncio.create_task(stream.readline())
+        self._reading = reading
         try:
-            line = await self._reading
+            line = await reading
         finally:
-            self._reading = None
+            if not reading.done():
+                reading.cancel()
+                with suppress(asyncio.CancelledError, OSError, ValueError):
+                    await reading
+            if self._reading is reading:
+                self._reading = None
         self._check_active()
         if not line:
             return None
@@ -142,9 +149,12 @@ class _ProcessBridge:
 
     async def _shutdown(self) -> None:
         self._stop.unregister_callback(self._on_stop)
-        if self._job is None or self._spawn is None:
+        if self._job is None:
             return
+        process: asyncio.subprocess.Process | None = None
         try:
+            if self._spawn is None:
+                return
             try:
                 process = await self._spawn
             except (Exception, asyncio.CancelledError):
@@ -155,20 +165,23 @@ class _ProcessBridge:
                         await self._notify_cancel()
             self._job.terminate()
         finally:
-            self._job.close()
-        if self._reading is not None:
-            self._reading.cancel()
-            with suppress(asyncio.CancelledError, OSError, ValueError):
-                await self._reading
-        if sys.platform != "win32" and process.returncode is None:
-            with suppress(ProcessLookupError):
-                process.kill()
-        if process.stdin is not None:
-            process.stdin.close()
-        if process.stdout is not None and not process.stdout.at_eof():
-            with suppress(OSError):
-                await process.stdout.read()
-        await process.wait()
+            try:
+                self._job.close()
+            finally:
+                if self._reading is not None:
+                    self._reading.cancel()
+                    with suppress(asyncio.CancelledError, OSError, ValueError):
+                        await self._reading
+                if process is not None:
+                    if process.returncode is None:
+                        with suppress(ProcessLookupError, OSError):
+                            process.kill()
+                    if process.stdin is not None:
+                        process.stdin.close()
+                    if process.stdout is not None and not process.stdout.at_eof():
+                        with suppress(OSError):
+                            await process.stdout.read()
+                    await process.wait()
 
     def _begin_close(self) -> asyncio.Task[None]:
         if self._closing is None:
@@ -211,7 +224,7 @@ class AcpStdioBridge(_ProcessBridge):
         self._session_id = ""
         self._next_id = 0
         self._summary = ""
-        self._permission: asyncio.Task[None] | None = None
+        self._permissions: set[asyncio.Task[None]] = set()
 
     async def _send(self, **fields: object) -> None:
         frame = json.dumps({"jsonrpc": "2.0", **fields}, separators=(",", ":"))
@@ -257,35 +270,68 @@ class AcpStdioBridge(_ProcessBridge):
         self._check_active()
         self._next_id += 1
         await self._send(id=self._next_id, method=method, params=params)
-        while True:
-            frame = await self._read()
-            if frame is None:
-                raise EOFError("Agent exited before replying")
-            if frame.get("jsonrpc") != "2.0":
-                raise ValueError("Invalid JSON-RPC version")
-            if "method" not in frame:
-                if type(frame.get("id")) is not int or frame["id"] != self._next_id:
-                    raise ValueError("Unexpected JSON-RPC response ID")
-                result = frame.get("result")
-                if "error" in frame or not isinstance(result, dict):
-                    raise RuntimeError(f"ACP {method} failed")
-                return result
-            await self._incoming(frame)
+        read_task: asyncio.Task[dict[str, Any] | None] | None = None
+        try:
+            while True:
+                if read_task is None:
+                    read_task = asyncio.create_task(self._read())
+                waiters: set[asyncio.Task[Any]] = {read_task, *self._permissions}
+                done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+                for perm_task in list(self._permissions):
+                    if perm_task in done:
+                        self._permissions.discard(perm_task)
+                        perm_task.result()
+                if read_task in done:
+                    frame = read_task.result()
+                    read_task = None
+                    if frame is None:
+                        raise EOFError("Agent exited before replying")
+                    if frame.get("jsonrpc") != "2.0":
+                        raise ValueError("Invalid JSON-RPC version")
+                    if "method" not in frame:
+                        if type(frame.get("id")) is not int or frame["id"] != self._next_id:
+                            raise ValueError("Unexpected JSON-RPC response ID")
+                        result = frame.get("result")
+                        if "error" in frame or not isinstance(result, dict):
+                            raise RuntimeError(f"ACP {method} failed")
+                        return result
+                    await self._incoming(frame)
+        finally:
+            if read_task is not None:
+                if not read_task.done():
+                    read_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await read_task
+            for perm_task in list(self._permissions):
+                if not perm_task.done():
+                    perm_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await perm_task
+            self._permissions.clear()
 
     async def _incoming(self, frame: Mapping[str, Any]) -> None:
         method = frame["method"]
-        params = frame.get("params", {})
+        raw_params = frame.get("params")
+        params = {} if raw_params is None else raw_params
+        if not isinstance(params, Mapping):
+            raise ValueError("Invalid JSON-RPC params")
         if method in ("session/update", "session/request_permission") and (
             not self._session_id or params.get("sessionId") != self._session_id
         ):
             raise ValueError("ACP session mismatch")
         if "id" not in frame:
             if method == "session/update":
-                update = params["update"]
-                text = update.get("content", {}).get("text") or update.get("title")
-                if isinstance(text, str):
-                    self._summary = compact(text)
-                    self._emit("progress", self._summary, "silent_context")
+                update = params.get("update")
+                if isinstance(update, Mapping):
+                    content = update.get("content")
+                    text = content.get("text") if isinstance(content, Mapping) else None
+                    if not isinstance(text, str) or not text:
+                        text = update.get("title")
+                    if isinstance(text, str):
+                        summary = compact(text)
+                        if summary:
+                            self._summary = summary
+                            self._emit("progress", self._summary, "silent_context")
             return
         request_id = frame["id"]
         if type(request_id) not in (str, int):
@@ -293,11 +339,7 @@ class AcpStdioBridge(_ProcessBridge):
         if method != "session/request_permission":
             await self._send(id=request_id, error={"code": -32601, "message": "Method not found"})
             return
-        self._permission = asyncio.create_task(self._request_permission(request_id, params))
-        try:
-            await self._permission
-        finally:
-            self._permission = None
+        self._permissions.add(asyncio.create_task(self._request_permission(request_id, params)))
 
     async def _request_permission(self, request_id: int | str, params: Mapping[str, Any]) -> None:
         tool = params["toolCall"]
@@ -328,8 +370,11 @@ class AcpStdioBridge(_ProcessBridge):
         self._emit("permission_approved", title, "silent_context")
 
     async def _notify_cancel(self) -> None:
-        if self._permission is not None:
-            self._permission.cancel()
+        pending = tuple(self._permissions)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         if self._session_id:
             await self._send(method="session/cancel", params={"sessionId": self._session_id})
             await self._process.wait()
@@ -403,24 +448,46 @@ class CliReadOnlyFallbackBridge(_ProcessBridge):
     def read_only(self) -> Literal[True]:
         return True
 
+    async def _write_prompt(self, prompt: str) -> None:
+        stream = self._process.stdin
+        if stream is None:
+            raise BrokenPipeError
+        data = prompt.encode("utf-8") + b"\n"
+        try:
+            for offset in range(0, len(data), 16384):
+                self._check_active()
+                await self._write(data[offset : offset + 16384])
+        finally:
+            stream.close()
+
     async def _prompt(self, prompt: str) -> str:
-        await self._write(prompt.encode() + b"\n")
-        if self._process.stdin is not None:
-            self._process.stdin.close()
+        writer = asyncio.create_task(self._write_prompt(prompt))
         summary = ""
-        while (frame := await self._read()) is not None:
-            if frame.get("type") == "result":
-                if frame.get("is_error") is not False or not isinstance(frame.get("result"), str):
-                    raise RuntimeError("CLI analysis failed")
-                summary = compact(frame["result"])
-            elif frame.get("type") == "assistant":
-                for block in frame["message"]["content"]:
-                    if block["type"] == "text":
-                        self._emit("progress", compact(block["text"]), "silent_context")
-                    elif block["type"] == "tool_use" and block["name"] not in (
-                        "Read", "Glob", "Grep"
+        try:
+            while (frame := await self._read()) is not None:
+                if frame.get("type") == "result":
+                    if frame.get("is_error") is not False or not isinstance(
+                        frame.get("result"), str
                     ):
-                        raise PermissionError("Non-read-only CLI tool")
+                        raise RuntimeError("CLI analysis failed")
+                    summary = compact(frame["result"])
+                elif frame.get("type") == "assistant":
+                    for block in frame["message"]["content"]:
+                        if block["type"] == "text":
+                            self._emit("progress", compact(block["text"]), "silent_context")
+                        elif block["type"] == "tool_use" and block["name"] not in (
+                            "Read",
+                            "Glob",
+                            "Grep",
+                        ):
+                            raise PermissionError("Non-read-only CLI tool")
+            with suppress(BrokenPipeError, ConnectionResetError):
+                await writer
+        finally:
+            if not writer.done():
+                writer.cancel()
+            with suppress(asyncio.CancelledError, BrokenPipeError, ConnectionResetError, OSError):
+                await writer
         if await self._process.wait() != 0 or not summary:
             raise RuntimeError("Missing successful CLI result")
         return summary

@@ -1,4 +1,4 @@
-"""ACP task state and the structural Wave 1C cartridge boundary."""
+"""ACP task state and event records."""
 
 from __future__ import annotations
 
@@ -7,11 +7,10 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict
-
+from lingpaw.cartridges.base import CartridgeEvent
 from lingpaw.logging_redaction import redact_text
 
 SUPPORTED_ACP_PROTOCOL_VERSIONS = ("1", "2025-01", "2")
@@ -68,47 +67,6 @@ class PermissionRequest:
         }
 
 
-class CartridgeManifest(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    cartridge_id: str = "acp_coding"
-    display_name: str = "ACP Coding"
-    grant_policy: Literal["workspace_scoped"] = "workspace_scoped"
-    compact_tool_signature: str = (
-        "spawn_task(prompt, workspace_path=None), get_task_status(task_id), "
-        "cancel_task(task_id). Workspace path checks are not an OS sandbox."
-    )
-
-
-class PreDispatchVerdict(BaseModel):
-    allow: bool
-    abort_reason: str = ""
-    hard_stop: bool = False
-    requires_confirmation: bool = False
-    confirm_prompt: str = ""
-
-
-@dataclass(frozen=True, slots=True)
-class CartridgeToolDescriptor:
-    name: str
-    handler: Callable[..., Any]
-    effect_class: Literal["read_only", "side_effect_mutating"]
-    high_risk_matcher: None = None
-    requires_physical_lease: bool = False
-
-
-class CartridgeEvent(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    event_id: str
-    cartridge_id: str = "acp_coding"
-    timestamp_mono: float
-    event_type: str
-    summary_text: str
-    roi_norm_box: None = None
-    policy: EventPolicy
-
-
 @dataclass(slots=True)
 class AcpTaskRecord:
     """Workspace scoping is an application check, not OS filesystem isolation."""
@@ -124,6 +82,7 @@ class AcpTaskRecord:
         self.summary = compact(summary)
         event = CartridgeEvent(
             event_id=uuid4().hex,
+            cartridge_id="acp_coding",
             timestamp_mono=time.monotonic(),
             event_type=kind,
             summary_text=f"{self.task_id}: {self.summary}",

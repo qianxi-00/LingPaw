@@ -7,7 +7,7 @@ import ctypes
 import json
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
@@ -23,6 +23,14 @@ from lingpaw.cartridges.acp_coding import (
     CliReadOnlyFallbackBridge,
     PermissionRequest,
     Win32JobObject,
+)
+from lingpaw.cartridges.base import (
+    CartridgeEvent,
+    CartridgeManifest,
+    CartridgeRegistry,
+    CartridgeToolDescriptor,
+    EnvironmentCartridge,
+    PreDispatchVerdict,
 )
 from lingpaw.safety.stop_signal import StopSignal
 
@@ -630,3 +638,250 @@ async def test_workspace_junction_cannot_escape_grant(tmp_path: Path) -> None:
             await cart.spawn_task("review", "link")
     finally:
         await cart.close()
+
+
+async def test_cartridge_registers_with_shared_registry_and_base_contracts(
+    tmp_path: Path,
+) -> None:
+    cart = AcpCodingCartridge(_command("plain"), tmp_path, StopSignal(), _approve)
+    registry = CartridgeRegistry()
+    assert isinstance(cart, EnvironmentCartridge)
+    assert isinstance(cart.manifest, CartridgeManifest)
+    registry.register(cart)
+    assert registry.switch("acp_coding") is cart
+    assert registry.active is cart
+    assert registry.list() == (cart.manifest,)
+    verdict = cart.pre_dispatch_guard("spawn_task", ("review",), {}, {})
+    assert isinstance(verdict, PreDispatchVerdict) and verdict.allow
+    tools = cart.get_ptc_toolbox()
+    assert all(isinstance(desc, CartridgeToolDescriptor) for desc in tools.values())
+    try:
+        task_id = await cart.spawn_task("review")
+        await _wait_status(cart, task_id, "completed")
+        _, _, events = await cart.capture_and_extract()
+        assert events and all(isinstance(event, CartridgeEvent) for event in events)
+    finally:
+        await cart.close()
+
+
+async def test_session_update_tolerates_list_and_null_content(tmp_path: Path) -> None:
+    command = _command("plain")
+    old = (
+        'update = {"sessionUpdate": "agent_message_chunk", '
+        '"content": {"type": "text", "text": "ready"}}\n'
+        'send(method="session/update", params={"sessionId": "local", "update": update})'
+    )
+    new = '''
+for upd in (
+    {"sessionUpdate": "tool_call", "title": "Read file", "content": []},
+    {"sessionUpdate": "tool_call_update", "content": None},
+    {"sessionUpdate": "tool_call_update", "title": "After null", "content": None},
+    None,
+):
+    send(method="session/update", params={"sessionId": "local", "update": upd})
+'''.strip()
+    assert old in command[2]
+    command[2] = command[2].replace(old, new)
+    events: list[tuple[str, str, str]] = []
+    bridge = AcpStdioBridge(
+        command,
+        tmp_path,
+        AcpPermissionGate(StopSignal(), _approve),
+        event_sink=lambda *event: events.append(event),
+    )
+    try:
+        await bridge.start()
+        assert await asyncio.wait_for(bridge.send_prompt("review"), 3) == "After null"
+        assert events == [
+            ("progress", "Read file", "silent_context"),
+            ("progress", "After null", "silent_context"),
+        ]
+    finally:
+        await bridge.close()
+
+
+async def test_acp_stdout_drains_concurrently_during_permission_wait(tmp_path: Path) -> None:
+    command = _command("edit")
+    target = '    response = receive()'
+    injection = '''    padding = "p" * 200
+    for idx in range(1200):
+        send(
+            method="session/update",
+            params={
+                "sessionId": "local",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"chunk-{idx}-{padding}"},
+                },
+            },
+        )
+    send(
+        method="session/update",
+        params={
+            "sessionId": "local",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "drained-all"},
+            },
+        },
+    )
+    response = receive()'''
+    assert target in command[2]
+    command[2] = command[2].replace(target, injection, 1)
+    drained = asyncio.Event()
+
+    def on_event(kind: str, text: str, _policy: str) -> None:
+        if kind == "progress" and text == "drained-all":
+            drained.set()
+
+    async def confirm_after_drain(request: PermissionRequest) -> dict[str, object]:
+        await asyncio.wait_for(drained.wait(), 5)
+        return _decision(request, "ui_click")
+
+    bridge = AcpStdioBridge(
+        command,
+        tmp_path,
+        AcpPermissionGate(StopSignal(), confirm_after_drain),
+        event_sink=on_event,
+    )
+    try:
+        await bridge.start()
+        assert await asyncio.wait_for(bridge.send_prompt("review"), 10) == "drained-all"
+    finally:
+        await bridge.close()
+
+
+async def test_cli_large_prompt_concurrent_stdin_stdout_no_deadlock(tmp_path: Path) -> None:
+    large_prompt = "X" * (256 * 1024)
+    script = r"""
+import json, sys
+pad = "y" * 200
+for idx in range(1200):
+    print(json.dumps({"type": "system", "seq": idx, "pad": pad}), flush=True)
+data = sys.stdin.buffer.read()
+assert len(data) == int(sys.argv[1]) + 1
+print(json.dumps({"type": "result", "result": "large-ok", "is_error": False}), flush=True)
+"""
+    bridge = CliReadOnlyFallbackBridge(
+        [sys.executable, "-c", script, str(len(large_prompt))],
+        tmp_path,
+        StopSignal(),
+    )
+    try:
+        await bridge.start()
+        assert await asyncio.wait_for(bridge.send_prompt(large_prompt), 10) == "large-ok"
+    finally:
+        await bridge.close()
+
+
+async def test_cancel_task_allowed_after_subdir_deleted_mid_run(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    subdir = root / "ephemeral"
+    subdir.mkdir(parents=True)
+    command = _command("hang")
+    marker = 'send(id=new["id"], result={"sessionId": "local"})'
+    assert marker in command[2]
+    command[2] = command[2].replace(marker, marker + '\nos.chdir("..")', 1)
+    cart = AcpCodingCartridge(command, root, StopSignal(), _approve)
+    try:
+        task_id = await cart.spawn_task("review", "ephemeral")
+        await _wait_status(cart, task_id, "running")
+        subdir.rmdir()
+        assert not subdir.exists()
+        assert cart.pre_dispatch_guard("cancel_task", (task_id,), {}, {}).allow
+        status = await cart.cancel_task(task_id)
+        assert status["status"] == "cancelled"
+    finally:
+        await cart.close()
+
+
+async def test_verify_and_summarize_allows_live_progress_without_false_uncertain(
+    tmp_path: Path,
+) -> None:
+    cart = AcpCodingCartridge(_command("hang"), tmp_path, StopSignal(), _approve)
+    try:
+        _, before, _ = await cart.capture_and_extract()
+        task_id = await cart.spawn_task("review")
+        await _wait_status(cart, task_id, "running")
+        _, after, _ = await cart.capture_and_extract()
+        # Simulate live progress arriving between capture and verify_and_summarize
+        cart._records[task_id].record("progress", "step 2", "silent_context")
+        receipt = await cart.verify_and_summarize(before, after, [])
+        assert receipt == "acp: running=1"
+        assert await cart.verify_and_summarize(after, after, []) == "acp: unchanged"
+        # Forged terminal claim on a live task must still be flagged uncertain
+        forged = {"tasks": {task_id: {**after["tasks"][task_id], "status": "completed"}}}
+        assert await cart.verify_and_summarize(before, forged, []) == "acp: uncertain"
+        # Transitioning from live -> cancelled after capture should also remain non-uncertain
+        await cart.cancel_task(task_id)
+        assert await cart.verify_and_summarize(before, after, []) == "acp: running=1"
+    finally:
+        await cart.close()
+
+
+async def test_shutdown_cleanup_survives_terminate_oserror_and_clears_job_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge = AcpStdioBridge(
+        _command("hang"), tmp_path, AcpPermissionGate(StopSignal(), _approve)
+    )
+    await bridge.start()
+    prompt_task = asyncio.create_task(bridge.send_prompt("review"))
+    await asyncio.sleep(0.05)
+
+    def boom(self: Win32JobObject) -> None:
+        raise OSError("simulated terminate failure")
+
+    monkeypatch.setattr(Win32JobObject, "terminate", boom)
+    with pytest.raises(OSError, match="simulated terminate failure"):
+        await asyncio.wait_for(bridge.close(), 3)
+    with pytest.raises((asyncio.CancelledError, OSError)):
+        await asyncio.wait_for(prompt_task, 3)
+    assert bridge._reading is None
+    assert bridge._process.returncode is not None
+
+    if sys.platform == "win32":
+        from lingpaw.cartridges.acp_coding import job_object as job_mod
+
+        job = Win32JobObject()
+        real_handle = job._handle
+        assert real_handle is not None
+        monkeypatch.setattr(job_mod._api, "CloseHandle", lambda _h: 0)
+        with pytest.raises(OSError):
+            job.close()
+        assert job._handle is None
+        monkeypatch.undo()
+        job_mod._api.CloseHandle(real_handle)
+
+
+async def test_permission_gate_on_stop_ignores_closed_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    signal = StopSignal()
+    captured: list[Callable[[str, int], None]] = []
+    original_register = signal.register_callback
+
+    def spy_register(cb: Callable[[str, int], None]) -> None:
+        captured.append(cb)
+        original_register(cb)
+
+    monkeypatch.setattr(signal, "register_callback", spy_register)
+
+    async def quick_confirm(request: PermissionRequest) -> dict[str, object]:
+        return _decision(request, "ui_click")
+
+    def run_in_temp_loop() -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            gate = AcpPermissionGate(signal, quick_confirm)
+            outcome = loop.run_until_complete(
+                gate.request_permission(PermissionRequest(1, "s", "read_only", "read"))
+            )
+            assert outcome == "approved"
+        finally:
+            loop.close()
+
+    await asyncio.to_thread(run_in_temp_loop)
+    assert len(captured) == 1
+    # Must not raise RuntimeError even though its captured loop is already closed
+    captured[0]("Esc", 1)

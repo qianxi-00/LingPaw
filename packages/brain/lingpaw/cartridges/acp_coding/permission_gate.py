@@ -7,6 +7,7 @@ import math
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from dataclasses import replace
 
 from lingpaw.safety.stop_signal import StopSignal
@@ -47,7 +48,9 @@ class AcpPermissionGate:
         stopped = asyncio.Event()
 
         def on_stop(_reason: str, _session: int) -> None:
-            loop.call_soon_threadsafe(stopped.set)
+            if not loop.is_closed():
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(stopped.set)
 
         def cancelled() -> bool:
             return self.stop_signal.is_stopped or epoch != self.stop_signal.session_counter

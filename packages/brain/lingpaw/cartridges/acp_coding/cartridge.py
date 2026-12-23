@@ -11,24 +11,39 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from lingpaw.cartridges.base import (
+    CartridgeEvent,
+    CartridgeManifest,
+    CartridgeToolDescriptor,
+    EnvironmentCartridge,
+    PreDispatchVerdict,
+)
 from lingpaw.safety.stop_signal import StopSignal
 
 from .acp_bridge import AcpStdioBridge, CliReadOnlyFallbackBridge, CodingAgentBridge
 from .models import (
     AcpTaskRecord,
     AcpTaskStatus,
-    CartridgeEvent,
-    CartridgeManifest,
-    CartridgeToolDescriptor,
     EventPolicy,
-    PreDispatchVerdict,
 )
 from .permission_gate import AcpPermissionGate, ConfirmCallback
 
 _Tool = Callable[..., Coroutine[Any, Any, object]]
+_DEFAULT_TOOL_SIGNATURE = (
+    "spawn_task(prompt, workspace_path=None), get_task_status(task_id), "
+    "cancel_task(task_id). Workspace path checks are not an OS sandbox."
+)
+_LIVE_STATUSES = frozenset(
+    {
+        AcpTaskStatus.STARTING.value,
+        AcpTaskStatus.RUNNING.value,
+        AcpTaskStatus.WAITING_PERMISSION.value,
+    }
+)
+_ALL_STATUSES = frozenset(status.value for status in AcpTaskStatus)
 
 
-class AcpCodingCartridge:
+class AcpCodingCartridge(EnvironmentCartridge):
     """One trusted workspace grant and stop epoch; never an OS filesystem sandbox."""
 
     def __init__(
@@ -69,13 +84,15 @@ class AcpCodingCartridge:
 
     @property
     def manifest(self) -> CartridgeManifest:
-        manifest = CartridgeManifest()
+        signature = _DEFAULT_TOOL_SIGNATURE
         if self._cli:
-            return CartridgeManifest(
-                compact_tool_signature=manifest.compact_tool_signature
-                + " CLI: read-only analysis; no per-action approval."
-            )
-        return manifest
+            signature += " CLI: read-only analysis; no per-action approval."
+        return CartridgeManifest(
+            cartridge_id="acp_coding",
+            display_name="ACP Coding",
+            compact_tool_signature=signature,
+            grant_policy="workspace_scoped",
+        )
 
     @property
     def _stopped(self) -> bool:
@@ -106,6 +123,10 @@ class AcpCodingCartridge:
                 if not isinstance(prompt, str) or not prompt.strip():
                     raise ValueError("Missing prompt")
                 self._workspace(bound.arguments.get("workspace_path"))
+            elif tool_name == "cancel_task":
+                record = self._records[bound.arguments["task_id"]]
+                if not Path(record.workspace_path).resolve(strict=False).is_relative_to(self._root):
+                    raise ValueError("Outside the authorized workspace")
             else:
                 self._workspace(self._records[bound.arguments["task_id"]].workspace_path)
         except (KeyError, OSError, TypeError, ValueError, RuntimeError):
@@ -253,9 +274,20 @@ class AcpCodingCartridge:
         counts: Counter[str] = Counter()
         for task_id, snapshot in after.items():
             record = self._records.get(task_id)
-            if record is None or record.snapshot() != snapshot:
+            if record is None or not isinstance(snapshot, Mapping):
+                return "acp: uncertain"
+            status = snapshot.get("status")
+            if (
+                snapshot.get("task_id") != record.task_id
+                or snapshot.get("workspace_path") != record.workspace_path
+                or snapshot.get("os_sandbox_enforced") is not False
+                or not isinstance(status, str)
+                or status not in _ALL_STATUSES
+            ):
+                return "acp: uncertain"
+            if record.snapshot() != snapshot and status not in _LIVE_STATUSES:
                 return "acp: uncertain"
             if before.get(task_id) != snapshot:
-                counts[record.status.value] += 1
+                counts[status] += 1
         changes = " ".join(f"{status}={count}" for status, count in counts.items())
         return "acp: " + (changes or "unchanged")
