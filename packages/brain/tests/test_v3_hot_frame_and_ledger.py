@@ -143,6 +143,48 @@ def test_ring_age_rect_and_epoch_invalidation() -> None:
     assert not ring.snapshots()
 
 
+def test_external_push_invalidates_old_pixels_and_in_flight_capture() -> None:
+    ring = HotFrameRing()
+    frame = np.zeros((90, 160), dtype=np.uint8)
+
+    def sample(timestamp: float, epoch: int) -> bool:
+        return ring.capture_if_due(
+            "L3", timestamp, lambda: frame, lambda _: _entry(epoch, timestamp)
+        )
+
+    assert not sample(0.0, 1)
+    assert sample(0.2, 1)
+    assert not ring.push(_entry(1, 0.3))
+    assert not sample(0.4, 2) and not sample(0.6, 2)
+    assert ring.push(_entry(2, 0.7))
+    assert not sample(0.8, 3)
+    assert sample(1.0, 3)
+    frame.fill(255)
+    assert not sample(1.2, 4)
+
+    def interleaved_push(_: np.ndarray) -> HotFrameEntry:
+        assert ring.push(_entry(4, 1.4))
+        return _entry(5, 1.4)
+
+    assert not ring.capture_if_due("L3", 1.4, lambda: frame, interleaved_push)
+    assert ring.snapshots()[-1].frame_epoch_id == 4
+
+
+def test_uia_snapshot_and_meta_snapshot_share_one_owned_value() -> None:
+    payload = {"labels": ["original"]}
+    entry = HotFrameEntry(1, 0.0, 91, _RECT, "hash-1", "frame-1", uia_snapshot=payload)
+    assert entry == _entry(1, 0.0)
+    assert entry.uia_snapshot is entry.meta_snapshot
+    assert _entry(1, 0.0).uia_snapshot == payload
+    ring = HotFrameRing()
+    assert ring.push(entry)
+    payload["labels"].clear()
+    fresh = ring.get_fresh(0.01, _RECT)
+    assert fresh is not None and fresh.uia_snapshot == {"labels": ["original"]}
+    fresh.uia_snapshot.clear()
+    assert ring.snapshots() == (_entry(1, 0.0),)
+
+
 def test_move_discards_in_flight_encoding_and_rearms_gate_for_identical_pixels() -> None:
     ring = HotFrameRing()
     assert ring.push(_entry(1, 0.0))
@@ -199,6 +241,48 @@ async def test_event_bus_fanout_is_bounded_and_isolates_subscribers() -> None:
     assert await second.get() == pause and first.empty()
     with pytest.raises(ValidationError):
         UnifiedEnvEvent.model_validate({"source": "test", "kind": "event", "policy": "unknown"})
+
+
+@pytest.mark.parametrize("pause", [False, True])
+async def test_event_bus_releases_all_superseded_publishers(pause: bool) -> None:
+    bus = UnifiedEnvEventBus(maxsize=2)
+    queue = bus.subscribe()
+    old = UnifiedEnvEvent(source="test", kind="old", policy=EnvResponsePolicy.URGENT_OVERLAY)
+    await bus.publish(old)
+    await bus.publish(old)
+    waiting = [asyncio.create_task(bus.publish(old)) for _ in range(5)]
+    await asyncio.sleep(0)
+    assert not any(task.done() for task in waiting)
+    if pause:
+        stop = UnifiedEnvEvent(source="test", kind="stop", policy=EnvResponsePolicy.HARD_PAUSE)
+        await asyncio.wait_for(bus.publish(stop), timeout=1.0)
+    else:
+        bus.unsubscribe(queue)
+    await asyncio.wait_for(asyncio.gather(*waiting), timeout=1.0)
+    if pause:
+        assert queue.get_nowait() == stop
+        queue.task_done()
+        await bus.publish(old)
+        assert queue.get_nowait() == old
+        queue.task_done()
+    assert queue.empty()
+    await asyncio.wait_for(queue.join(), timeout=1.0)
+
+
+async def test_pause_supersedes_stale_fanout_even_for_later_subscribers() -> None:
+    bus = UnifiedEnvEventBus(maxsize=1)
+    queues = [bus.subscribe() for _ in range(3)]
+    old = UnifiedEnvEvent(source="test", kind="old")
+    await bus.publish(old)
+    blocked = asyncio.create_task(bus.publish(old))
+    await asyncio.sleep(0)
+    stop = UnifiedEnvEvent(source="test", kind="stop", policy=EnvResponsePolicy.HARD_PAUSE)
+    await asyncio.wait_for(bus.publish(stop), timeout=1.0)
+    await asyncio.wait_for(blocked, timeout=1.0)
+    for queue in queues:
+        assert queue.get_nowait() == stop
+        queue.task_done()
+        assert queue.empty()
 
 
 def test_static_prefix_is_byte_identical_and_only_request_tail_has_an_image() -> None:

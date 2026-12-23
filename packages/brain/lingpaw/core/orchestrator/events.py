@@ -26,6 +26,19 @@ class UnifiedEnvEvent(BaseModel):
     occurred_at_mono: float = Field(default_factory=time.monotonic)
 
 
+class _SubscriberQueue(asyncio.Queue[UnifiedEnvEvent]):
+    """Wake all publishers to recheck membership and priority before occupying a slot."""
+
+    def __init__(self, maxsize: int) -> None:
+        super().__init__(maxsize)
+        self.space = asyncio.Event()
+
+    def get_nowait(self) -> UnifiedEnvEvent:
+        event = super().get_nowait()
+        self.space.set()
+        return event
+
+
 class UnifiedEnvEventBus:
     """Ordinary publications apply backpressure. A hard pause supersedes queued context."""
 
@@ -33,10 +46,11 @@ class UnifiedEnvEventBus:
         if maxsize <= 0:
             raise ValueError("A positive queue bound is required")
         self._maxsize = maxsize
-        self._subscribers: set[asyncio.Queue[UnifiedEnvEvent]] = set()
+        self._subscribers: set[_SubscriberQueue] = set()
+        self._pause_epoch = 0
 
     def subscribe(self) -> asyncio.Queue[UnifiedEnvEvent]:
-        queue: asyncio.Queue[UnifiedEnvEvent] = asyncio.Queue(self._maxsize)
+        queue = _SubscriberQueue(self._maxsize)
         self._subscribers.add(queue)
         return queue
 
@@ -47,14 +61,25 @@ class UnifiedEnvEventBus:
             queue.task_done()
 
     def unsubscribe(self, queue: asyncio.Queue[UnifiedEnvEvent]) -> None:
-        if queue in self._subscribers:
+        if isinstance(queue, _SubscriberQueue) and queue in self._subscribers:
             self._subscribers.remove(queue)
             self._drain(queue)
 
     async def publish(self, event: UnifiedEnvEvent) -> None:
-        for queue in tuple(self._subscribers):
-            if queue not in self._subscribers:
-                continue
-            if event.policy == EnvResponsePolicy.HARD_PAUSE:
+        if event.policy == EnvResponsePolicy.HARD_PAUSE:
+            self._pause_epoch += 1
+            for queue in self._subscribers:
                 self._drain(queue)
-            await queue.put(event.model_copy(deep=True))
+                queue.put_nowait(event.model_copy(deep=True))
+            return
+
+        epoch = self._pause_epoch
+        for queue in tuple(self._subscribers):
+            while queue in self._subscribers:
+                if epoch != self._pause_epoch:
+                    return
+                if not queue.full():
+                    queue.put_nowait(event.model_copy(deep=True))
+                    break
+                queue.space.clear()
+                await queue.space.wait()

@@ -98,6 +98,14 @@ class HotFrameEntry:
     perceptual_hash: str
     jpeg_b64: str
     meta_snapshot: dict[str, Any] = field(default_factory=dict)
+    uia_snapshot: dict[str, Any] = field(default_factory=dict, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.uia_snapshot and self.meta_snapshot and self.uia_snapshot != self.meta_snapshot:
+            raise ValueError("Conflicting snapshot aliases")
+        snapshot = self.meta_snapshot or self.uia_snapshot
+        object.__setattr__(self, "uia_snapshot", snapshot)
+        object.__setattr__(self, "meta_snapshot", snapshot)
 
 
 class HotFrameRing:
@@ -146,7 +154,7 @@ class HotFrameRing:
                 raise
 
     def push(self, entry: HotFrameEntry) -> bool:
-        """Accept a stabilized snapshot, never letting late producers roll back an epoch."""
+        """An external snapshot has no raw grid; rearm debounce and fence in-flight samples."""
         return self._store(entry, None)
 
     def _store(self, entry: HotFrameEntry, gate: DirtyWindowChangeGate | None) -> bool:
@@ -171,6 +179,8 @@ class HotFrameRing:
                     self._frames.pop()
             self._frames.append(stored)
             self._last_epoch = stored.frame_epoch_id
+            if gate is None:
+                self._gate = DirtyWindowChangeGate()
             return True
 
     def get_fresh(

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import math
+import threading
 import time
 from collections.abc import Callable, Mapping
-from concurrent.futures import Future
-from contextlib import AbstractContextManager, nullcontext
+from concurrent.futures import Future, wait
+from contextlib import AbstractContextManager, ExitStack
 from typing import Any
 
 from lingpaw.safety.stop_signal import StopSignal
@@ -24,6 +26,8 @@ from .models import (
 DispatchGuard = Callable[[ToolDescriptor, tuple[Any, ...], dict[str, Any]], bool]
 ConfirmCallback = Callable[[str], bool | Future[bool]]
 LeaseFactory = Callable[[], AbstractContextManager[Any]]
+_CANCEL_GRACE_S = 0.25
+_logger = logging.getLogger(__name__)
 
 
 def bounded_copy(value: Any, quota: PTCQuotaConfig, *, host_return: bool = False) -> Any:
@@ -127,17 +131,79 @@ class HostToolProxy:
         else:
             self.tool_trace.append(method)
 
-    def _resolve(self, result: Any) -> Any:
-        if type(result) is Future:
+    def _resolve(
+        self,
+        result: Any,
+        tool: ToolDescriptor | None = None,
+        lease: ExitStack | None = None,
+        cancel: Callable[[], None] | None = None,
+    ) -> Any:
+        if not isinstance(result, Future):
+            return result
+        try:
+            while not result.done():
+                self.check_active()
+                self.stop_signal.event.wait(min(0.005, self.deadline - self.clock()))
+        except (FatalPolicyError, StopAbortedError) as error:
+            if isinstance(error, FatalPolicyError) and tool is not None:
+                self.stop_signal.trigger_stop("ptc_tool_timeout")
+            if tool is not None and tool.cancel_hook is not None:
+                try:
+                    tool.cancel_hook()
+                except Exception:
+                    _logger.error("Tool cancellation hook failed")
+            if cancel is not None:
+                cancel()
+            elif tool is None or tool.effect_class == "read_only":
+                result.cancel()
+            if not result.done():
+                wait((result,), timeout=_CANCEL_GRACE_S)
+            if lease is not None and not result.done():
+                held = lease.pop_all()
+                result.add_done_callback(lambda _: held.close())
+            raise
+        return result.result()
+
+    def _invoke(
+        self,
+        tool: ToolDescriptor,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        lease: ExitStack | None,
+    ) -> Any:
+        future: Future[Any] = Future()
+        pending: Future[Any] | None = None
+        cancelled = threading.Event()
+
+        def cancel() -> None:
+            cancelled.set()
+            if tool.effect_class == "read_only":
+                future.cancel()
+                if pending is not None:
+                    pending.cancel()
+
+        def worker() -> None:
+            nonlocal pending
+            if not future.set_running_or_notify_cancel():
+                return
             try:
-                while not result.done():
-                    self.check_active()
-                    self.stop_signal.event.wait(min(0.005, self.deadline - self.clock()))
-                return result.result()
-            finally:
-                if not result.done():
-                    result.cancel()
-        return result
+                self.check_active()
+                result = tool.handler(*args, **kwargs)
+                if isinstance(result, Future):
+                    pending = result
+                    if cancelled.is_set() and tool.effect_class == "read_only":
+                        pending.cancel()
+                    result = pending.result()
+                future.set_result(result)
+            except BaseException as error:
+                future.set_exception(error)
+
+        thread = threading.Thread(target=worker, name="lingpaw-ptc-tool", daemon=True)
+        thread.start()
+        try:
+            return self._resolve(future, tool, lease, cancel)
+        finally:
+            thread.join(timeout=_CANCEL_GRACE_S if future.done() else 0.0)
 
     def _dispatch(self, tool: ToolDescriptor, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         physical = tool.requires_physical_lease or tool.name.startswith(("pointer_", "keyboard_"))
@@ -152,8 +218,8 @@ class HostToolProxy:
             if self.write_calls >= self.quota.max_write_calls:
                 raise FatalPolicyError("write_quota")
             self.write_calls += 1
-        if self.shadow_mode:
-            return ToolResult(ok=True, code="shadow")
+            if self.shadow_mode:
+                return ToolResult(ok=True, code="shadow")
         matcher = tool.high_risk_matcher
         reason = matcher(*args, **kwargs) if matcher is not None else None
         if reason is not None or tool.effect_class == "side_effect_mutating":
@@ -170,14 +236,13 @@ class HostToolProxy:
         elif self.pre_dispatch_guard(tool, args, kwargs) is not True:
             raise FatalPolicyError("dispatch_denied")
         self.check_active()
-        lease: AbstractContextManager[Any] = nullcontext()
-        if physical:
-            if self.physical_lease_factory is None:
-                raise FatalPolicyError("lease_required")
-            lease = self.physical_lease_factory()
-        with lease:
+        with ExitStack() as lease:
+            if physical:
+                if self.physical_lease_factory is None:
+                    raise FatalPolicyError("lease_required")
+                lease.enter_context(self.physical_lease_factory())
             self.check_active()
-            return self._resolve(tool.handler(*args, **kwargs))
+            return self._invoke(tool, args, kwargs, lease if physical else None)
         raise FatalPolicyError("lease_failed")
 
     def sleep_ms(self, ms: int) -> None:
@@ -221,8 +286,9 @@ class HostToolProxy:
                     "candidates": result.candidates,
                 }
             return sanitize_tool_return(result)
-        except FatalPolicyError:
-            self.check_active()
+        except FatalPolicyError as error:
+            if error.code != "deadline_exceeded":
+                self.check_active()
             raise
         except Exception as error:
             self.check_active()

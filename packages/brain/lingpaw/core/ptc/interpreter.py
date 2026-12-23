@@ -305,7 +305,7 @@ class RestrictedPTCRunner:
         self.last_report = report
         return report
 
-    def _submit(self, source: str) -> Future[PTCExecutionReport]:
+    def _submit(self, source: str) -> tuple[Future[PTCExecutionReport], threading.Thread]:
         host = self._new_host()
         future: Future[PTCExecutionReport] = Future()
 
@@ -317,15 +317,25 @@ class RestrictedPTCRunner:
             except BaseException as error:
                 future.set_exception(error)
 
-        threading.Thread(target=worker, name="lingpaw-ptc-worker", daemon=True).start()
-        return future
+        thread = threading.Thread(target=worker, name="lingpaw-ptc-worker", daemon=True)
+        thread.start()
+        return future, thread
 
     def run(self, source: str) -> PTCExecutionReport:
-        return self._submit(source).result()
+        future, thread = self._submit(source)
+        try:
+            return future.result()
+        finally:
+            thread.join(timeout=0.5)
 
     async def run_async(self, source: str) -> PTCExecutionReport:
+        future, thread = self._submit(source)
         try:
-            return await asyncio.wrap_future(self._submit(source))
+            return await asyncio.wrap_future(future)
         except asyncio.CancelledError:
             self.stop_signal.trigger_stop("ptc_cancelled")
+            await asyncio.to_thread(thread.join, 0.5)
             raise
+        finally:
+            if future.done():
+                thread.join(timeout=0.5)

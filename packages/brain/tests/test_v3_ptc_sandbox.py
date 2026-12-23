@@ -8,11 +8,12 @@ import json
 import threading
 import time
 from collections.abc import Iterator
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from lingpaw.core.ptc import (
     FatalPolicyError,
@@ -24,7 +25,20 @@ from lingpaw.core.ptc import (
     ToolResult,
     sanitize_tool_return,
 )
+from lingpaw.runtime.five_unit_runtime import VisualPerceptionPool
+from lingpaw.safety.action_executor import ExecutionRecord, SingleConsumerActionExecutor
+from lingpaw.safety.models import (
+    ActionEnvelope,
+    ActionKind,
+    MatchPhase,
+    SemanticAction,
+    SingleMatchGrantManager,
+    StateSnapshot,
+    TargetSignature,
+    VerifyStatus,
+)
 from lingpaw.safety.stop_signal import StopSignal
+from lingpaw.safety.touch_guard import IdempotentTouchGuard, MockEmulatorDriver
 
 
 @pytest.mark.parametrize(
@@ -116,6 +130,26 @@ def test_utf8_byte_limit_precedes_parsing(monkeypatch: pytest.MonkeyPatch) -> No
 def test_default_static_limits(source: str, code: str) -> None:
     with pytest.raises(FatalPolicyError, match=code):
         PTCStaticValidator().validate(source)
+
+
+@pytest.mark.parametrize(
+    ("name", "limit"),
+    [
+        ("max_loop_iterations", 16),
+        ("max_read_calls", 24),
+        ("max_write_calls", 12),
+        ("max_source_bytes", 8192),
+        ("max_ast_nodes", 300),
+        ("max_ast_depth", 8),
+        ("max_literal_len", 4096),
+        ("max_wall_time_s", 8.0),
+    ],
+)
+def test_quota_overrides_can_only_tighten_limits(name: str, limit: int | float) -> None:
+    PTCQuotaConfig.model_validate({name: limit})
+    PTCQuotaConfig.model_validate({name: limit - 1})
+    with pytest.raises(ValidationError):
+        PTCQuotaConfig.model_validate({name: limit + 1})
 
 
 def test_container_literal_and_inclusive_thresholds() -> None:
@@ -255,7 +289,7 @@ ctx.bad()
     assert not report.done_summary
 
 
-def test_shadow_mode_never_invokes_real_hooks_or_handlers_and_enforces_quotas() -> None:
+def test_shadow_mode_branches_on_sanitized_reads_without_real_writes() -> None:
     def forbidden(*_args: Any) -> Any:
         pytest.fail("shadow call reached a host hook")
 
@@ -264,17 +298,27 @@ def test_shadow_mode_never_invokes_real_hooks_or_handlers_and_enforces_quotas() 
             "pointer_click": ToolDescriptor(
                 "pointer_click", forbidden, "idempotent_nav", forbidden
             ),
-            "read": ToolDescriptor("read", forbidden, "read_only"),
+            "read": ToolDescriptor("read", lambda: ToolResult(ok=True, data=[42]), "read_only"),
+            "bad": ToolDescriptor("bad", object, "read_only"),
+            "save": ToolDescriptor("save", forbidden, "side_effect_mutating"),
         },
         shadow_mode=True,
-        pre_dispatch_guard=forbidden,
+        pre_dispatch_guard=lambda tool, *_: tool.effect_class == "read_only",
         confirm_callback=forbidden,
         physical_lease_factory=forbidden,
     )
-    report = runner.run("ctx.pointer_click(1)\nctx.read()\nctx.sleep_ms(2500)\nctx.done('ok')")
+    report = runner.run("""
+result = ctx.read()
+if result["data"][0] == 42:
+    ctx.pointer_click(1)
+    ctx.save()
+    ctx.sleep_ms(2500)
+    ctx.done("ok")
+""")
     assert report.shadow_mode and report.ok and report.elapsed_ms < 1000
-    assert report.tool_trace == ("pointer_click", "read", "sleep_ms", "done")
-    assert report.write_calls == report.read_calls == 1
+    assert report.tool_trace == ("read", "pointer_click", "save", "sleep_ms", "done")
+    assert report.done_summary == "ok" and report.write_calls == 2 and report.read_calls == 1
+    assert runner.run("ctx.bad()").aborted_reason == "unsanitized_value"
     reads = runner.run("ctx.read()\n" * 25)
     writes = runner.run("ctx.pointer_click()\n" * 13)
     assert reads.aborted_reason == "read_quota" and reads.read_calls == 24
@@ -411,7 +455,11 @@ async def test_stop_releases_physical_lease_and_cancels_pending_action() -> None
         return pending
 
     runner = RestrictedPTCRunner(
-        {"pointer_click": ToolDescriptor("pointer_click", submit, "idempotent_nav")},
+        {
+            "pointer_click": ToolDescriptor(
+                "pointer_click", submit, "idempotent_nav", cancel_hook=pending.cancel
+            )
+        },
         stop_signal=stop,
         pre_dispatch_guard=lambda *_args: True,
         physical_lease_factory=lease,
@@ -422,6 +470,126 @@ async def test_stop_releases_physical_lease_and_cancels_pending_action() -> None
     with pytest.raises(StopAbortedError):
         await running
     assert released.is_set() and pending.cancelled()
+
+
+async def test_write_deadline_keeps_lease_until_real_executor_finishes_cleanup() -> None:
+    entered, proceed = threading.Event(), threading.Event()
+    stop = StopSignal()
+    grants = SingleMatchGrantManager()
+    target = TargetSignature("button")
+    snapshot = StateSnapshot(1, 1, MatchPhase.LOBBY, time.monotonic(), {target.label: target})
+    perception = VisualPerceptionPool(lambda *_: snapshot, initial_snapshot=snapshot)
+    action = ActionEnvelope(
+        action_id="delayed-tap",
+        action=SemanticAction(ActionKind.TAP, "tap", 10, 20),
+        expected_session=stop.session_counter,
+        frame_id=1,
+        state_revision=1,
+        expected_phase=snapshot.phase,
+        expires_at_monotonic=time.monotonic() + 10,
+        target_identity=target,
+        grant_id=grants.issue_grant().grant_id,
+    )
+
+    class SlowDriver(MockEmulatorDriver):
+        def raw_touch_down(self, contact: int, x: int, y: int) -> int:
+            entered.set()
+            proceed.wait(2.0)
+            return super().raw_touch_down(contact, x, y)
+
+    driver = SlowDriver()
+    guard = IdempotentTouchGuard(driver)
+    executor = SingleConsumerActionExecutor(guard, stop, grants, perception)
+    submitted: list[Future[ExecutionRecord]] = []
+    lease_exits: list[float] = []
+
+    def submit() -> Future[ExecutionRecord]:
+        submitted.append(executor.submit(action))
+        return submitted[0]
+
+    @contextmanager
+    def lease() -> Iterator[None]:
+        try:
+            yield
+        finally:
+            lease_exits.append(time.monotonic())
+
+    runner = RestrictedPTCRunner(
+        {"pointer_click": ToolDescriptor("pointer_click", submit, "idempotent_nav")},
+        stop_signal=stop,
+        pre_dispatch_guard=lambda *_: True,
+        physical_lease_factory=lease,
+        clock=lambda: 10.0 if entered.is_set() else 0.0,
+    )
+    executor.start()
+    try:
+        running = asyncio.create_task(runner.run_async("ctx.pointer_click()"))
+        assert await asyncio.to_thread(entered.wait, 1.0)
+        assert await asyncio.to_thread(stop.event.wait, 1.0)
+        assert stop.last_reason == "ptc_tool_timeout" and not lease_exits
+        proceed.set()
+        report = await asyncio.wait_for(running, 1.0)
+        assert report.aborted_reason == "deadline_exceeded"
+        record = submitted[0].result(timeout=1.0)
+        assert record.status == VerifyStatus.CANCELLED and record.cleanup_clean
+        assert not guard.active_contacts and record.finished_at <= lease_exits[0]
+        assert [event[1] for event in driver.events] == ["touch_down", "touch_up"]
+        assert not any(
+            stamp > lease_exits[0] for stamp, op, *_ in driver.events if op == "touch_down"
+        )
+    finally:
+        proceed.set()
+        executor.stop()
+        perception.shutdown()
+
+
+@pytest.mark.parametrize("abort", ["stop", "timeout", "cancel"])
+@pytest.mark.parametrize("returns_future", [False, True])
+async def test_running_read_is_cancelled_and_worker_reaped(
+    abort: str, returns_future: bool
+) -> None:
+    entered, cancel, cleaned = threading.Event(), threading.Event(), threading.Event()
+    signal = StopSignal()
+
+    def read() -> None:
+        entered.set()
+        cancel.wait(2.0)
+        cleaned.set()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        tool = ToolDescriptor(
+            "read",
+            (lambda: pool.submit(read)) if returns_future else read,
+            "read_only",
+            cancel_hook=cancel.set,
+        )
+        runner = RestrictedPTCRunner(
+            {"read": tool},
+            stop_signal=signal,
+            clock=lambda: 10.0 if abort == "timeout" and entered.is_set() else 0.0,
+        )
+        running = asyncio.create_task(runner.run_async("ctx.read()\nctx.done('late')"))
+        try:
+            assert await asyncio.to_thread(entered.wait, 1.0)
+            if abort == "timeout":
+                assert (await running).aborted_reason == "deadline_exceeded"
+            elif abort == "cancel":
+                running.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await running
+                assert signal.last_reason == "ptc_cancelled"
+            else:
+                signal.trigger_stop("takeover")
+                with pytest.raises(StopAbortedError):
+                    await running
+            assert cancel.is_set() and cleaned.is_set()
+            assert runner.last_report is not None and not runner.last_report.done_summary
+            assert not any(
+                worker.name in {"lingpaw-ptc-worker", "lingpaw-ptc-tool"}
+                for worker in threading.enumerate()
+            )
+        finally:
+            cancel.set()
 
 
 async def test_stop_does_not_wait_for_diagnostic_counter_lock() -> None:
