@@ -11,6 +11,7 @@ import struct
 import time
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -22,9 +23,19 @@ from lingpaw.logging_redaction import REDACTED, SecretRedactingFilter, redact_te
 from lingpaw.probes.qwen_live_probe import (
     AUDIO_FRAME_HEADER_SIZE,
     BARGE_IN_FLUSH_BUDGET_MS,
-    DEFAULT_DOWNLINK_SAMPLE_RATE_HZ,
-    DEFAULT_UPLINK_SAMPLE_RATE_HZ,
+    DEFAULT_SESSION_MODEL,
+    DEFAULT_VAD_SILENCE_DURATION_MS,
+    LIVE_FRAME_PACING_SECONDS,
+    MAX_STRAY_FRAMES_AFTER_BARGE_IN,
     MOCK_API_KEY,
+    OFFICIAL_SESSION_MODELS,
+    QWEN_AUDIO_REALTIME_FLASH_MODEL,
+    QWEN_AUDIO_REALTIME_PREVIEW_MODEL,
+    QWEN_AUDIO_SERVICE_MODEL,
+    TOLERATED_CANCEL_ERROR_CODES,
+    VAD_SILENCE_MARGIN_MS,
+    WIRE_DOWNLINK_SAMPLE_RATE_HZ,
+    WIRE_UPLINK_SAMPLE_RATE_HZ,
     AudioFrame,
     AudioFrameError,
     AudioFrameType,
@@ -36,6 +47,11 @@ from lingpaw.probes.qwen_live_probe import (
     QwenLiveProbeError,
     QwenProtocolError,
     ServerEventKind,
+    _build_checks,
+    _load_pcm16_frames,
+    _ProbeSession,
+    _SessionStats,
+    _silence_frames_pcm16,
     build_auth_headers,
     build_input_audio_append,
     build_response_cancel,
@@ -49,12 +65,14 @@ from lingpaw.probes.qwen_live_probe import (
     encode_flush_playback_frame,
     encode_uplink_pcm_frame,
     main,
+    next_frame_seq,
     parse_server_event,
     resample_pcm16_mono,
     run_live_probe,
     run_mock_probe,
     running_mock_qwen_server,
     target_sample_count,
+    trailing_silence_ms,
 )
 
 _ENV_VARS = (
@@ -89,6 +107,44 @@ def _sine_pcm16(
     timeline = np.arange(sample_count, dtype=np.float64) / float(sample_rate_hz)
     wave = np.sin(2.0 * np.pi * freq_hz * timeline) * amplitude * 32767.0
     return np.rint(wave).astype("<i2").tobytes()
+
+
+def _make_config(**overrides: Any) -> QwenLiveProbeConfig:
+    values: dict[str, Any] = {
+        "api_key": SecretStr("plainSecretValue12345"),
+        "workspace_id": "ws-demo",
+        "session_model": DEFAULT_SESSION_MODEL,
+    }
+    values.update(overrides)
+    return QwenLiveProbeConfig(_env_file=None, **values)
+
+
+def _session_update_payload(
+    model: str,
+    *,
+    turn_type: str = "server_vad",
+    silence_duration_ms: int | None = None,
+) -> dict[str, Any]:
+    turn_detection: dict[str, Any] = {
+        "type": turn_type,
+        "input_audio_format": "pcm",
+        "output_audio_format": "pcm",
+    }
+    if turn_type == "server_vad":
+        turn_detection["silence_duration_ms"] = (
+            DEFAULT_VAD_SILENCE_DURATION_MS
+            if silence_duration_ms is None
+            else silence_duration_ms
+        )
+    return {
+        "type": "session.update",
+        "event_id": "evt_update_test",
+        "session": {
+            "model": model,
+            "turn_detection": turn_detection,
+            "delegation": {"type": "client"},
+        },
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -129,9 +185,9 @@ def test_v2_audio_header_layout_and_roundtrip() -> None:
     assert flush.payload == b""
 
     uplink_raw = encode_uplink_pcm_frame(3, pcm)
-    assert decode_audio_frame(uplink_raw).sample_rate_hz == DEFAULT_UPLINK_SAMPLE_RATE_HZ
+    assert decode_audio_frame(uplink_raw).sample_rate_hz == WIRE_UPLINK_SAMPLE_RATE_HZ
     assert decode_audio_frame(encode_downlink_pcm_frame(4, pcm)).sample_rate_hz == (
-        DEFAULT_DOWNLINK_SAMPLE_RATE_HZ
+        WIRE_DOWNLINK_SAMPLE_RATE_HZ
     )
 
 
@@ -178,6 +234,27 @@ def test_v2_audio_encoder_rejects_invalid_inputs() -> None:
         encode_audio_frame(AudioFrameType.UPLINK_PCM, 0, 16000, 70000)
     with pytest.raises(AudioFrameError):
         encode_audio_frame(AudioFrameType.FLUSH_PLAYBACK, 0, 0, 0, b"\x00")
+
+
+def test_frame_sequence_wraps_modulo_uint32() -> None:
+    assert next_frame_seq(0) == 1
+    assert next_frame_seq(0xFFFFFFFE) == 0xFFFFFFFF
+    assert next_frame_seq(0xFFFFFFFF) == 0
+    assert encode_audio_frame(AudioFrameType.UPLINK_PCM, 0xFFFFFFFF, 16000, 1, b"\x00\x00")
+    assert encode_audio_frame(AudioFrameType.UPLINK_PCM, 0, 16000, 1, b"\x00\x00")
+
+    session = _ProbeSession(
+        cast(Any, None),
+        _make_config(),
+        mode="mock",
+        idle_turn_end_seconds=None,
+        turn_timeout_seconds=1.0,
+    )
+    session._seq = 0xFFFFFFFF
+    assert session._next_seq() == 0xFFFFFFFF
+    assert session._seq == 0
+    assert session._next_seq() == 0
+    assert session._next_seq() == 1
 
 
 # ---------------------------------------------------------------------------
@@ -340,20 +417,43 @@ async def test_bounded_audio_queue_async_get_wakes_on_put() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_default_session_model_is_official_frontend_model_distinct_from_route() -> None:
+    assert DEFAULT_SESSION_MODEL == QWEN_AUDIO_REALTIME_FLASH_MODEL
+    assert DEFAULT_SESSION_MODEL == "qwen-audio-3.1-realtime-flash"
+    assert QWEN_AUDIO_SERVICE_MODEL == "qwen-audio-3.1-live"
+    assert DEFAULT_SESSION_MODEL != QWEN_AUDIO_SERVICE_MODEL
+    assert {
+        QWEN_AUDIO_REALTIME_FLASH_MODEL,
+        QWEN_AUDIO_REALTIME_PREVIEW_MODEL,
+    } == OFFICIAL_SESSION_MODELS
+    assert WIRE_UPLINK_SAMPLE_RATE_HZ == 16000
+    assert WIRE_DOWNLINK_SAMPLE_RATE_HZ == 24000
+    config = QwenLiveProbeConfig(_env_file=None)
+    assert config.session_model == QWEN_AUDIO_REALTIME_FLASH_MODEL
+    assert config.wss_url_template().endswith("?model={service_model}")
+    scoped = _make_config()
+    assert scoped.resolved_wss_url() == (
+        "wss://ws-demo.cn-beijing.maas.aliyuncs.com/api-ws/v1/live?model=qwen-audio-3.1-live"
+    )
+
+
 def test_config_loads_from_env_and_coerces_blanks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    assert QwenLiveProbeConfig(_env_file=None).session_model == QWEN_AUDIO_REALTIME_FLASH_MODEL
+
     monkeypatch.setenv("DASHSCOPE_API_KEY", "plainSecretValue12345")
     monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "  ws-demo-01  ")
-    monkeypatch.setenv("QWEN_AUDIO_SESSION_MODEL", "qwen-audio-4.0-realtime-preview")
+    monkeypatch.setenv("QWEN_AUDIO_SESSION_MODEL", QWEN_AUDIO_REALTIME_PREVIEW_MODEL)
     config = QwenLiveProbeConfig(_env_file=None)
     assert config.api_key is not None
     assert config.api_key.get_secret_value() == "plainSecretValue12345"
     assert config.workspace_id == "ws-demo-01"
-    assert config.session_model == "qwen-audio-4.0-realtime-preview"
+    assert config.session_model == QWEN_AUDIO_REALTIME_PREVIEW_MODEL
     assert config.uplink_sample_rate_hz == 16000
     assert config.downlink_sample_rate_hz == 24000
     assert config.missing_credential_names() == []
+    # The service route stays qwen-audio-3.1-live even when the frontend model is overridden.
     assert config.resolved_wss_url() == (
         "wss://ws-demo-01.cn-beijing.maas.aliyuncs.com/api-ws/v1/live?model=qwen-audio-3.1-live"
     )
@@ -498,11 +598,7 @@ async def test_run_live_probe_without_credentials_raises_missing_credentials() -
 
 
 def test_event_builders_match_official_wire_contract() -> None:
-    config = QwenLiveProbeConfig(
-        _env_file=None,
-        api_key=SecretStr("plainSecretValue12345"),
-        workspace_id="ws-demo",
-    )
+    config = _make_config()
     tool = {
         "type": "function",
         "name": "lookup_stock",
@@ -526,7 +622,8 @@ def test_event_builders_match_official_wire_contract() -> None:
     assert update["type"] == "session.update"
     assert update["event_id"] == "evt_update_1"
     session = update["session"]
-    assert session["model"] == "qwen-audio-3.1-live"
+    assert session["model"] == QWEN_AUDIO_REALTIME_FLASH_MODEL
+    assert session["model"] != QWEN_AUDIO_SERVICE_MODEL
     assert session["modalities"] == ["text", "audio"]
     assert session["voice"] == "zhixia"
     assert session["instructions"] == "You are LingPaw."
@@ -547,7 +644,9 @@ def test_event_builders_match_official_wire_contract() -> None:
     assert auto_one["event_id"] != auto_two["event_id"]
     assert 0 < len(auto_one["event_id"]) <= 128
 
-    duplex = build_session_update(config, turn_detection_type="duplex")
+    preview_config = _make_config(session_model=QWEN_AUDIO_REALTIME_PREVIEW_MODEL)
+    duplex = build_session_update(preview_config, turn_detection_type="duplex")
+    assert duplex["session"]["model"] == QWEN_AUDIO_REALTIME_PREVIEW_MODEL
     assert duplex["session"]["turn_detection"] == {
         "type": "duplex",
         "input_audio_format": "pcm",
@@ -582,13 +681,13 @@ def test_parse_server_event_handles_all_contract_events() -> None:
             {
                 "type": "session.created",
                 "event_id": "e1",
-                "session": {"id": "sess_1", "model": "qwen-audio-3.1-live"},
+                "session": {"id": "sess_1", "model": "qwen-audio-3.1-realtime-flash"},
             }
         )
     )
     assert created.kind is ServerEventKind.SESSION_CREATED
     assert created.session_id == "sess_1"
-    assert created.session_model == "qwen-audio-3.1-live"
+    assert created.session_model == "qwen-audio-3.1-realtime-flash"
 
     updated = parse_server_event(
         json.dumps(
@@ -692,6 +791,7 @@ def test_parse_server_event_handles_all_contract_events() -> None:
                     "type": "invalid_request_error",
                     "code": "invalid_event_state",
                     "message": "bad state",
+                    "event_id": "evt_update_client",
                 },
             }
         )
@@ -699,6 +799,7 @@ def test_parse_server_event_handles_all_contract_events() -> None:
     assert error.kind is ServerEventKind.ERROR
     assert error.error_code == "invalid_event_state"
     assert error.error_message == "bad state"
+    assert error.error_event_id == "evt_update_client"
 
     closed = parse_server_event(
         json.dumps(
@@ -706,7 +807,7 @@ def test_parse_server_event_handles_all_contract_events() -> None:
                 "type": "session.closed",
                 "event_id": "e10",
                 "reason": "close_requested",
-                "session": {"id": "sess_1", "model": "qwen-audio-3.1-live"},
+                "session": {"id": "sess_1", "model": "qwen-audio-3.1-realtime-flash"},
             }
         )
     )
@@ -777,8 +878,63 @@ def test_choose_barge_in_turns_is_evenly_spread() -> None:
         choose_barge_in_turns(2, 3)
 
 
+def test_tolerated_cancel_error_codes_are_explicit() -> None:
+    assert "unsupported_event" in TOLERATED_CANCEL_ERROR_CODES
+    assert "unknown_event_type" in TOLERATED_CANCEL_ERROR_CODES
+    for unrelated in (
+        "insufficient_quota",
+        "invalid_api_key",
+        "invalid_event_state",
+        "server_error",
+    ):
+        assert unrelated not in TOLERATED_CANCEL_ERROR_CODES
+
+
 # ---------------------------------------------------------------------------
-# Loopback mock WSS E2E
+# VAD silence padding helpers (F2)
+# ---------------------------------------------------------------------------
+
+
+def test_trailing_silence_exceeds_vad_silence_duration_by_margin() -> None:
+    assert trailing_silence_ms(DEFAULT_VAD_SILENCE_DURATION_MS) == (
+        DEFAULT_VAD_SILENCE_DURATION_MS + VAD_SILENCE_MARGIN_MS
+    )
+    assert trailing_silence_ms(500) == 700
+    assert trailing_silence_ms(900) == 1100
+    assert trailing_silence_ms(0) == VAD_SILENCE_MARGIN_MS
+
+    frames_16k = _silence_frames_pcm16(16000, 700.0)
+    assert len(frames_16k) == 35
+    assert all(len(frame) == 640 for frame in frames_16k)
+    assert all(not any(frame) for frame in frames_16k)
+    frames_8k = _silence_frames_pcm16(8000, 700.0)
+    assert len(frames_8k) == 35
+    assert all(len(frame) == 320 for frame in frames_8k)
+    assert _silence_frames_pcm16(16000, 0) == []
+
+
+def test_load_pcm16_frames_validates_input(tmp_path: Path) -> None:
+    pcm_file = tmp_path / "input.pcm"
+    tone = _sine_pcm16(16000, 45.0, 440.0)
+    pcm_file.write_bytes(tone)
+    frames = _load_pcm16_frames(pcm_file, 16000)
+    assert len(frames) == 3
+    assert all(len(frame) % 2 == 0 for frame in frames)
+    assert b"".join(frames) == tone
+
+    empty = tmp_path / "empty.pcm"
+    empty.write_bytes(b"")
+    with pytest.raises(ValueError, match="empty"):
+        _load_pcm16_frames(empty, 16000)
+
+    odd = tmp_path / "odd.pcm"
+    odd.write_bytes(b"\x00\x01\x02")
+    with pytest.raises(ValueError, match="even"):
+        _load_pcm16_frames(odd, 16000)
+
+
+# ---------------------------------------------------------------------------
+# Loopback mock WSS: handshake, auth, VAD, and negative-path behavior
 # ---------------------------------------------------------------------------
 
 
@@ -804,19 +960,9 @@ async def test_mock_server_rejects_bad_auth_and_invalid_events() -> None:
             created = parse_server_event(await websocket.recv())
             assert created.kind is ServerEventKind.SESSION_CREATED
 
-            bad_update = {
-                "type": "session.update",
-                "event_id": "evt_bad_update",
-                "session": {
-                    "model": "qwen-audio-3.1-live",
-                    "turn_detection": {
-                        "type": "server_vad",
-                        "input_audio_format": "opus",
-                        "output_audio_format": "pcm",
-                    },
-                    "delegation": {"type": "client"},
-                },
-            }
+            bad_update = _session_update_payload(QWEN_AUDIO_REALTIME_FLASH_MODEL)
+            session = bad_update["session"]
+            session["turn_detection"]["input_audio_format"] = "opus"
             await websocket.send(json.dumps(bad_update))
             invalid_config = parse_server_event(await websocket.recv())
             assert invalid_config.kind is ServerEventKind.ERROR
@@ -841,6 +987,107 @@ async def test_mock_server_rejects_bad_auth_and_invalid_events() -> None:
         assert state.session_closes_received == 1
 
 
+async def test_mock_server_rejects_service_route_as_session_model() -> None:
+    mock_config = MockQwenServerConfig(expected_api_key="expected-mock-key")
+    async with running_mock_qwen_server(mock_config) as (url, _state), connect(
+        url,
+        additional_headers={"Authorization": "Bearer expected-mock-key"},
+        proxy=None,
+    ) as websocket:
+        await websocket.recv()  # session.created
+
+        # The service route name is not a valid frontend session.model.
+        await websocket.send(json.dumps(_session_update_payload(QWEN_AUDIO_SERVICE_MODEL)))
+        rejected = parse_server_event(await websocket.recv())
+        assert rejected.kind is ServerEventKind.ERROR
+        assert rejected.error_code == "invalid_session_configuration"
+        assert "official frontend model" in (rejected.error_message or "")
+
+        # Duplex requires the 4.0 preview frontend model.
+        await websocket.send(
+            json.dumps(_session_update_payload(QWEN_AUDIO_REALTIME_FLASH_MODEL, turn_type="duplex"))
+        )
+        duplex_rejected = parse_server_event(await websocket.recv())
+        assert duplex_rejected.kind is ServerEventKind.ERROR
+        assert duplex_rejected.error_code == "invalid_session_configuration"
+        assert QWEN_AUDIO_REALTIME_PREVIEW_MODEL in (duplex_rejected.error_message or "")
+
+        await websocket.send(
+            json.dumps(
+                _session_update_payload(QWEN_AUDIO_REALTIME_PREVIEW_MODEL, turn_type="duplex")
+            )
+        )
+        updated = parse_server_event(await websocket.recv())
+        assert updated.kind is ServerEventKind.SESSION_UPDATED
+        assert updated.session_model == QWEN_AUDIO_REALTIME_PREVIEW_MODEL
+
+        await websocket.send(
+            json.dumps(_session_update_payload(QWEN_AUDIO_REALTIME_FLASH_MODEL))
+        )
+        updated_flash = parse_server_event(await websocket.recv())
+        assert updated_flash.kind is ServerEventKind.SESSION_UPDATED
+        assert updated_flash.session_model == QWEN_AUDIO_REALTIME_FLASH_MODEL
+
+
+async def test_mock_vad_waits_for_configured_silence_duration() -> None:
+    mock_config = MockQwenServerConfig(
+        expected_api_key="expected-mock-key", chunk_delay_seconds=0.0
+    )
+    async with running_mock_qwen_server(mock_config) as (url, _state):
+        config = _make_config(
+            api_key=SecretStr("expected-mock-key"),
+            workspace_id="ws-mock",
+            wss_url=url,
+        )
+        async with connect(
+            url,
+            additional_headers={"Authorization": "Bearer expected-mock-key"},
+            proxy=None,
+        ) as websocket:
+            await websocket.recv()  # session.created
+            await websocket.send(
+                json.dumps(
+                    build_session_update(
+                        config,
+                        event_id="evt_update_vad",
+                        vad_silence_duration_ms=500,
+                    )
+                )
+            )
+            updated = parse_server_event(await websocket.recv())
+            assert updated.kind is ServerEventKind.SESSION_UPDATED
+
+            speech_frame = _sine_pcm16(16000, 20.0, 440.0)
+            silence_frame = b"\x00\x00" * 320
+            await websocket.send(
+                json.dumps(build_input_audio_append(speech_frame, event_id="evt_s1"))
+            )
+            await websocket.send(
+                json.dumps(build_input_audio_append(silence_frame, event_id="evt_z1"))
+            )
+            started = parse_server_event(await websocket.recv())
+            assert started.kind is ServerEventKind.SPEECH_STARTED
+            # Only 20 ms of silence so far: far below the handshake's 500 ms VAD threshold.
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(websocket.recv(), timeout=0.15)
+
+            # 24 more 20 ms silence frames bring the total to exactly 500 ms.
+            for index in range(24):
+                await websocket.send(
+                    json.dumps(
+                        build_input_audio_append(silence_frame, event_id=f"evt_z_{index}")
+                    )
+                )
+            stopped = parse_server_event(await websocket.recv())
+            assert stopped.kind is ServerEventKind.SPEECH_STOPPED
+            assert (stopped.end_ms or 0.0) >= 500.0
+
+
+# ---------------------------------------------------------------------------
+# Loopback mock WSS E2E
+# ---------------------------------------------------------------------------
+
+
 async def test_mock_probe_e2e_10_turns_3_barge_ins() -> None:
     report = await run_mock_probe()
     assert isinstance(report, ProbeReport)
@@ -848,37 +1095,63 @@ async def test_mock_probe_e2e_10_turns_3_barge_ins() -> None:
     assert report.ok is True, report.to_dict()
     assert report.turns_requested == 10
     assert report.turns_completed == 10
+    assert report.turns_failed == 0
     assert report.barge_ins_requested == 3
     assert report.barge_ins_completed == 3
     assert all(report.checks.values()), report.checks
 
-    assert report.uplink_frames_sent == 10 * 9
-    assert report.uplink_pcm_bytes_sent == 10 * 9 * 640
-    assert report.downlink_frames_received > 0
-    assert report.downlink_pcm_bytes_received == report.downlink_frames_received * 960
-    assert report.resampled_input_bytes > 0
-    assert report.resampled_output_bytes == report.resampled_input_bytes * 2
+    # 8 synthetic speech frames + 35 silence frames (700 ms > 500 ms VAD) per turn.
+    assert report.uplink_frames_sent == 10 * 43
+    assert report.uplink_local_pcm_bytes_sent == 10 * 43 * 640
+    assert report.uplink_wire_pcm_bytes_sent == 10 * 43 * 640
+    assert report.downlink_frames_received == 7 * 12 + 3 * 3
+    assert report.downlink_wire_pcm_bytes_received == report.downlink_frames_received * 960
+    assert report.downlink_wire_rate_validated_frames == report.downlink_frames_received
+    assert report.playback_resample_input_bytes == (
+        report.downlink_frames_received - report.queue_flushed_frames
+    ) * 960
+    assert report.playback_resample_output_bytes == report.playback_resample_input_bytes * 2
 
     assert report.first_audio_latency_ms.samples == 10
     assert report.first_audio_latency_ms.min_ms <= report.first_audio_latency_ms.p50_ms
     assert report.first_audio_latency_ms.p50_ms <= report.first_audio_latency_ms.p95_ms
-    assert report.barge_in_latency_ms.samples == 3
-    assert report.queue_flush_latency_ms.samples == 3
-    assert report.queue_flush_latency_ms.max_ms < BARGE_IN_FLUSH_BUDGET_MS
+    assert report.barge_in_flush_latency_ms.samples == 3
+    assert report.barge_in_cancel_send_latency_ms.samples == 3
+    assert report.barge_in_total_latency_ms.samples == 3
+    assert report.barge_in_flush_latency_ms.max_ms < BARGE_IN_FLUSH_BUDGET_MS
     assert report.queue_flushed_frames >= 3
     assert report.queue_dropped_frames == 0
-    assert report.transcript_deltas >= 10
+    assert report.input_transcript_deltas == 10
+    assert report.output_transcript_deltas == 10
     assert report.speech_started_events == 10
     assert report.speech_stopped_events == 10
     assert report.error_events == 0
     assert report.tolerated_cancel_errors == 0
+    assert report.turn_failures == []
 
     payload = json.loads(report.to_json())
     assert payload["ok"] is True
     assert payload["protocol"]["v2_audio_header_bytes"] == 11
-    assert payload["protocol"]["uplink"]["sample_rate_hz"] == 16000
-    assert payload["protocol"]["downlink"]["sample_rate_hz"] == 24000
+    assert payload["protocol"]["service_model"] == QWEN_AUDIO_SERVICE_MODEL
+    assert payload["protocol"]["session_model"] == QWEN_AUDIO_REALTIME_FLASH_MODEL
+    assert payload["protocol"]["effective_session_model"] == QWEN_AUDIO_REALTIME_FLASH_MODEL
+    assert payload["protocol"]["uplink"] == {
+        "wire_format": "pcm_s16le",
+        "wire_sample_rate_hz": 16000,
+        "local_sample_rate_hz": 16000,
+        "channels": 1,
+        "resampled_to_wire": False,
+    }
+    assert payload["protocol"]["downlink"] == {
+        "wire_format": "pcm_s16le",
+        "wire_sample_rate_hz": 24000,
+        "local_sample_rate_hz": 48000,
+        "channels": 1,
+        "resampled_from_wire": True,
+    }
+    assert payload["turns"] == {"requested": 10, "completed": 10, "failed": 0}
     assert payload["latency_ms"]["first_audio"]["samples"] == 10
+    assert payload["latency_ms"]["barge_in_flush"]["samples"] == 3
     assert payload["queue"]["flushed_frames"] >= 3
     assert any("mock server:" in note for note in report.notes)
     assert MOCK_API_KEY not in report.to_json()
@@ -888,11 +1161,437 @@ async def test_mock_probe_supports_zero_barge_ins() -> None:
     report = await run_mock_probe(turns=2, barge_ins=0)
     assert report.ok is True, report.to_dict()
     assert report.turns_completed == 2
+    assert report.turns_failed == 0
     assert report.barge_ins_completed == 0
-    assert report.barge_in_latency_ms.samples == 0
-    assert report.queue_flush_latency_ms.samples == 0
+    assert report.barge_in_flush_latency_ms.samples == 0
+    assert report.uplink_frames_sent == 2 * 43
+    assert report.downlink_frames_received == 2 * 12
+    assert report.playback_resample_input_bytes == 24 * 960
+    assert report.playback_resample_output_bytes == 24 * 1920
     assert report.checks["barge_in_flushed_buffered_audio"] is True
     assert report.checks["queue_flush_under_5ms"] is True
+
+
+async def test_mock_probe_vad_silence_padding_scales_with_configured_vad() -> None:
+    report = await run_mock_probe(turns=1, barge_ins=0, vad_silence_duration_ms=900)
+    assert report.ok is True, report.to_dict()
+    # 8 speech frames + 55 silence frames (1100 ms > 900 ms configured VAD silence).
+    assert report.uplink_frames_sent == 8 + 55
+    assert any("trailing silence 1100 ms (VAD silence 900 ms)" in note for note in report.notes)
+
+
+# ---------------------------------------------------------------------------
+# F3: per-turn success accounting
+# ---------------------------------------------------------------------------
+
+
+async def test_mock_probe_failed_turns_are_not_counted_as_success() -> None:
+    mock_config = MockQwenServerConfig(
+        failed_turn_indices=frozenset({2, 4, 7, 9, 10}),
+        chunk_delay_seconds=0.001,
+    )
+    report = await run_mock_probe(turns=10, barge_ins=3, mock_config=mock_config)
+    assert report.ok is False
+    assert report.turns_completed == 5
+    assert report.turns_failed == 5
+    assert len(report.turn_failures) == 5
+    assert all("status=failed" in failure for failure in report.turn_failures)
+    assert report.first_audio_latency_ms.samples == 5
+    assert report.checks["turns_completed"] is False
+    assert report.checks["first_audio_latency_sampled_per_turn"] is False
+    # Barge-in turns (probe turns 3, 6, 8 -> mock turns 3, 6, 8) still succeeded.
+    assert report.barge_ins_completed == 3
+    payload = report.to_dict()
+    assert payload["turns"] == {"requested": 10, "completed": 5, "failed": 5}
+    assert len(payload["failures"]) == 5
+
+
+async def test_mock_probe_empty_audio_turn_is_not_counted_as_success() -> None:
+    mock_config = MockQwenServerConfig(
+        empty_audio_turn_indices=frozenset({1}),
+        chunk_delay_seconds=0.001,
+    )
+    report = await run_mock_probe(turns=2, barge_ins=0, mock_config=mock_config)
+    assert report.ok is False
+    assert report.turns_completed == 1
+    assert report.turns_failed == 1
+    assert report.turn_failures == ["turn 1: no downlink audio received"]
+    assert report.checks["turns_completed"] is False
+
+
+async def test_mock_probe_failed_barge_in_turn_is_not_counted() -> None:
+    # turns=3, barge_ins=1 -> barge-in on probe turn 2 (mock turn 2).
+    mock_config = MockQwenServerConfig(
+        failed_turn_indices=frozenset({2}),
+        chunk_delay_seconds=0.001,
+    )
+    report = await run_mock_probe(turns=3, barge_ins=1, mock_config=mock_config)
+    assert report.ok is False
+    assert report.turns_completed == 2
+    assert report.turns_failed == 1
+    assert report.barge_ins_completed == 0
+    assert report.checks["barge_ins_completed"] is False
+    assert report.checks["turns_completed"] is False
+    assert any("barge-in not triggered" in failure for failure in report.turn_failures)
+
+
+# ---------------------------------------------------------------------------
+# F4: strict cancel-error handling and stray-frame accounting
+# ---------------------------------------------------------------------------
+
+
+async def test_live_probe_tolerates_associated_unsupported_cancel_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "plainLiveSecretKey98765"
+    mock_config = MockQwenServerConfig(
+        expected_api_key=secret,
+        cancel_error_code="unsupported_event",
+        honor_cancel=True,
+        chunk_delay_seconds=0.001,
+    )
+    async with running_mock_qwen_server(mock_config) as (url, state):
+        monkeypatch.setenv("DASHSCOPE_API_KEY", secret)
+        monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "ws-loopback")
+        monkeypatch.setenv("QWEN_AUDIO_WSS_URL", url)
+        config = QwenLiveProbeConfig(_env_file=None)
+        report = await run_live_probe(
+            config,
+            turns=2,
+            barge_ins=1,
+            turn_timeout_seconds=5.0,
+            idle_turn_end_seconds=None,
+            frame_pacing_seconds=0.0,
+        )
+        assert report.ok is True, report.to_dict()
+        assert report.barge_ins_completed == 1
+        assert report.error_events == 1
+        assert report.tolerated_cancel_errors == 1
+        assert report.checks["no_fatal_protocol_errors"] is True
+        assert state.cancels_received == 1
+
+
+async def test_live_probe_fails_on_unrelated_error_after_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "plainLiveSecretKey98765"
+    mock_config = MockQwenServerConfig(
+        expected_api_key=secret,
+        cancel_error_code="insufficient_quota",
+        cancel_error_event_id="evt_unrelated",
+        honor_cancel=False,
+        chunk_delay_seconds=0.001,
+    )
+    async with running_mock_qwen_server(mock_config) as (url, _state):
+        monkeypatch.setenv("DASHSCOPE_API_KEY", secret)
+        monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "ws-loopback")
+        monkeypatch.setenv("QWEN_AUDIO_WSS_URL", url)
+        config = QwenLiveProbeConfig(_env_file=None)
+        report = await run_live_probe(
+            config,
+            turns=2,
+            barge_ins=1,
+            turn_timeout_seconds=5.0,
+            idle_turn_end_seconds=None,
+            frame_pacing_seconds=0.0,
+        )
+        assert report.ok is False
+        assert report.error is not None
+        assert "insufficient_quota" in report.error
+        assert report.turns_completed == 1
+        assert report.barge_ins_completed == 0
+        assert report.tolerated_cancel_errors == 0
+        assert secret not in report.to_json()
+
+
+async def test_live_probe_fails_on_mismatched_cancel_error_event_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "plainLiveSecretKey98765"
+    mock_config = MockQwenServerConfig(
+        expected_api_key=secret,
+        cancel_error_code="unsupported_event",
+        cancel_error_event_id="evt_unrelated",
+        honor_cancel=True,
+        chunk_delay_seconds=0.001,
+    )
+    async with running_mock_qwen_server(mock_config) as (url, _state):
+        monkeypatch.setenv("DASHSCOPE_API_KEY", secret)
+        monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "ws-loopback")
+        monkeypatch.setenv("QWEN_AUDIO_WSS_URL", url)
+        config = QwenLiveProbeConfig(_env_file=None)
+        report = await run_live_probe(
+            config,
+            turns=2,
+            barge_ins=1,
+            turn_timeout_seconds=5.0,
+            idle_turn_end_seconds=None,
+            frame_pacing_seconds=0.0,
+        )
+        assert report.ok is False
+        assert report.error is not None
+        assert "unsupported_event" in report.error
+        assert report.tolerated_cancel_errors == 0
+        assert report.barge_ins_completed == 0
+
+
+async def test_post_cancel_stray_frames_ignored_and_bounded() -> None:
+    within_bound = MockQwenServerConfig(
+        stray_chunks_after_cancel=MAX_STRAY_FRAMES_AFTER_BARGE_IN,
+        chunk_delay_seconds=0.001,
+    )
+    report = await run_mock_probe(turns=2, barge_ins=1, mock_config=within_bound)
+    assert report.ok is True, report.to_dict()
+    assert report.barge_ins_completed == 1
+    assert report.late_frames_after_barge_in == MAX_STRAY_FRAMES_AFTER_BARGE_IN
+    # 12 frames from turn 1 + 3 accepted frames before cancel on turn 2; stray frames excluded.
+    assert report.downlink_frames_received == 15
+    assert report.downlink_wire_pcm_bytes_received == 15 * 960
+
+    over_bound = MockQwenServerConfig(
+        stray_chunks_after_cancel=MAX_STRAY_FRAMES_AFTER_BARGE_IN + 1,
+        chunk_delay_seconds=0.001,
+    )
+    failed = await run_mock_probe(turns=2, barge_ins=1, mock_config=over_bound)
+    assert failed.ok is False
+    assert failed.barge_ins_completed == 0
+    assert failed.turns_completed == 1
+    assert failed.turns_failed == 1
+    assert failed.late_frames_after_barge_in == MAX_STRAY_FRAMES_AFTER_BARGE_IN + 1
+    assert any("stray frames" in failure for failure in failed.turn_failures)
+
+
+async def test_barge_in_turn_fails_when_server_completes_response() -> None:
+    mock_config = MockQwenServerConfig(honor_cancel=False, chunk_delay_seconds=0.001)
+    report = await run_mock_probe(turns=2, barge_ins=1, mock_config=mock_config)
+    assert report.ok is False
+    assert report.barge_ins_completed == 0
+    assert report.turns_completed == 1
+    assert report.turns_failed == 1
+    assert report.late_frames_after_barge_in > 0
+    assert any("server did not cancel response" in failure for failure in report.turn_failures)
+    assert report.checks["barge_ins_completed"] is False
+
+
+# ---------------------------------------------------------------------------
+# F5: barge-in flush ordering and latency measurement
+# ---------------------------------------------------------------------------
+
+
+class _SlowSendWebSocket:
+    def __init__(self, delay_seconds: float) -> None:
+        self.delay_seconds = delay_seconds
+        self.sent: list[str] = []
+
+    async def send(self, message: str) -> None:
+        await asyncio.sleep(self.delay_seconds)
+        self.sent.append(message)
+
+
+async def test_barge_in_flushes_locally_before_slow_cancel_send() -> None:
+    websocket = _SlowSendWebSocket(delay_seconds=0.12)
+    session = _ProbeSession(
+        cast(Any, websocket),
+        _make_config(),
+        mode="mock",
+        idle_turn_end_seconds=None,
+        turn_timeout_seconds=5.0,
+    )
+    for _ in range(3):
+        session.queue.put_nowait(b"\x01\x00" * 480)
+    assert session.queue.qsize() == 3
+
+    started = time.perf_counter()
+    task = asyncio.create_task(session._trigger_barge_in())
+    await asyncio.sleep(0.02)
+    # Local playback is already flushed while the cancel send is still blocked on the network.
+    assert session.queue.qsize() == 0
+    assert not task.done()
+    assert session.stats.flushed_frames_total == 3
+    assert session.stats.barge_in_flush_latency_samples[0] < BARGE_IN_FLUSH_BUDGET_MS
+    assert session.stats.barge_in_cancel_send_latency_samples == []
+
+    flushed = await asyncio.wait_for(task, timeout=1.0)
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    assert flushed == 3
+    assert len(websocket.sent) == 1
+    assert json.loads(websocket.sent[0])["type"] == "response.cancel"
+    assert session.stats.barge_in_cancel_send_latency_samples[0] >= 100.0
+    assert session.stats.barge_in_total_latency_samples[0] >= 100.0
+    assert elapsed_ms >= 100.0
+    assert session._generation == 1
+
+
+def test_queue_flush_budget_uses_trigger_to_clear_latency() -> None:
+    stats = _SessionStats()
+    stats.barge_in_flush_latency_samples.extend([0.4, 0.9])
+    stats.barge_in_cancel_send_latency_samples.extend([250.0, 250.0])
+    stats.barge_in_total_latency_samples.extend([250.4, 250.9])
+    checks = _build_checks(stats, turns=0, barge_ins=2)
+    assert checks["queue_flush_under_5ms"] is True
+
+    stats.barge_in_flush_latency_samples.append(6.0)
+    checks = _build_checks(stats, turns=0, barge_ins=3)
+    assert checks["queue_flush_under_5ms"] is False
+
+
+# ---------------------------------------------------------------------------
+# F6: report-wide secret scrubbing
+# ---------------------------------------------------------------------------
+
+
+async def test_report_scrubs_server_echoed_secrets_across_all_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "plainCanarySecretValue12345"
+    mock_config = MockQwenServerConfig(
+        expected_api_key=secret,
+        echo_auth_in_session_id=True,
+        chunk_delay_seconds=0.001,
+    )
+    async with running_mock_qwen_server(mock_config) as (url, state):
+        monkeypatch.setenv("DASHSCOPE_API_KEY", secret)
+        monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "ws-loopback")
+        monkeypatch.setenv("QWEN_AUDIO_WSS_URL", url)
+        config = QwenLiveProbeConfig(_env_file=None)
+        report = await run_live_probe(
+            config,
+            turns=1,
+            barge_ins=0,
+            turn_timeout_seconds=5.0,
+            idle_turn_end_seconds=None,
+            frame_pacing_seconds=0.0,
+        )
+        assert report.ok is True, report.to_dict()
+        assert secret not in report.to_json()
+        serialized = report.to_dict()
+        assert secret not in json.dumps(serialized, ensure_ascii=False)
+        assert secret not in json.dumps(serialized["notes"], ensure_ascii=False)
+        assert secret not in str(serialized["protocol"]["session_id"])
+        assert REDACTED in str(serialized["protocol"]["session_id"])
+        assert REDACTED in json.dumps(serialized["notes"], ensure_ascii=False)
+        assert state.session_updates[0]["model"] == QWEN_AUDIO_REALTIME_FLASH_MODEL
+
+
+# ---------------------------------------------------------------------------
+# F7: wire-format resampling and wire sample-rate validation
+# ---------------------------------------------------------------------------
+
+
+async def test_probe_enforces_wire_rates_for_non_wire_local_rates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "plainLiveSecretKey98765"
+    mock_config = MockQwenServerConfig(expected_api_key=secret, chunk_delay_seconds=0.001)
+    async with running_mock_qwen_server(mock_config) as (url, state):
+        monkeypatch.setenv("DASHSCOPE_API_KEY", secret)
+        monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "ws-loopback")
+        monkeypatch.setenv("QWEN_AUDIO_WSS_URL", url)
+        config = QwenLiveProbeConfig(
+            _env_file=None,
+            uplink_sample_rate_hz=8000,
+            downlink_sample_rate_hz=16000,
+        )
+        report = await run_live_probe(
+            config,
+            turns=2,
+            barge_ins=0,
+            turn_timeout_seconds=5.0,
+            idle_turn_end_seconds=None,
+            frame_pacing_seconds=0.0,
+        )
+        assert report.ok is True, report.to_dict()
+        # Local 8 kHz 20 ms frames are 320 bytes; wire 16 kHz frames must be 640 bytes.
+        assert report.uplink_frames_sent == 2 * 43
+        assert report.uplink_local_pcm_bytes_sent == 2 * 43 * 320
+        assert report.uplink_wire_pcm_bytes_sent == 2 * 43 * 640
+        assert set(state.append_lengths) == {640}
+        # Wire 24 kHz downlink (960-byte frames) resampled to local 16 kHz (640-byte frames).
+        assert report.downlink_frames_received == 24
+        assert report.downlink_wire_pcm_bytes_received == 24 * 960
+        assert report.playback_resample_input_bytes == 24 * 960
+        assert report.playback_resample_output_bytes == 24 * 640
+        protocol = report.to_dict()["protocol"]
+        assert protocol["uplink"] == {
+            "wire_format": "pcm_s16le",
+            "wire_sample_rate_hz": 16000,
+            "local_sample_rate_hz": 8000,
+            "channels": 1,
+            "resampled_to_wire": True,
+        }
+        assert protocol["downlink"] == {
+            "wire_format": "pcm_s16le",
+            "wire_sample_rate_hz": 24000,
+            "local_sample_rate_hz": 16000,
+            "channels": 1,
+            "resampled_from_wire": True,
+        }
+        assert report.checks["uplink_wire_16k_ok"] is True
+        assert report.checks["downlink_wire_24k_ok"] is True
+        assert report.checks["playback_resample_ok"] is True
+
+
+async def test_probe_rejects_downlink_wire_rate_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "plainLiveSecretKey98765"
+    mock_config = MockQwenServerConfig(
+        expected_api_key=secret,
+        output_chunk_samples=320,
+        chunk_delay_seconds=0.0,
+    )
+    async with running_mock_qwen_server(mock_config) as (url, _state):
+        monkeypatch.setenv("DASHSCOPE_API_KEY", secret)
+        monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "ws-loopback")
+        monkeypatch.setenv("QWEN_AUDIO_WSS_URL", url)
+        config = QwenLiveProbeConfig(_env_file=None)
+        report = await run_live_probe(
+            config,
+            turns=1,
+            barge_ins=0,
+            turn_timeout_seconds=5.0,
+            idle_turn_end_seconds=None,
+            frame_pacing_seconds=0.0,
+        )
+        assert report.ok is False
+        assert report.error is not None
+        assert "wire rate validation failed" in report.error
+        assert "16000 Hz" in report.error
+        assert report.turns_completed == 0
+        assert report.downlink_wire_rate_validated_frames == 0
+
+
+async def test_probe_rejects_downlink_delta_missing_timing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "plainLiveSecretKey98765"
+    mock_config = MockQwenServerConfig(
+        expected_api_key=secret,
+        emit_delta_timing=False,
+        chunk_delay_seconds=0.0,
+    )
+    async with running_mock_qwen_server(mock_config) as (url, _state):
+        monkeypatch.setenv("DASHSCOPE_API_KEY", secret)
+        monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "ws-loopback")
+        monkeypatch.setenv("QWEN_AUDIO_WSS_URL", url)
+        config = QwenLiveProbeConfig(_env_file=None)
+        report = await run_live_probe(
+            config,
+            turns=1,
+            barge_ins=0,
+            turn_timeout_seconds=5.0,
+            idle_turn_end_seconds=None,
+            frame_pacing_seconds=0.0,
+        )
+        assert report.ok is False
+        assert report.error is not None
+        assert "missing start_ms/end_ms" in report.error
+        assert report.turns_completed == 0
+
+
+# ---------------------------------------------------------------------------
+# Live wiring against the loopback mock
+# ---------------------------------------------------------------------------
 
 
 async def test_run_live_probe_against_loopback_mock_redacts_key(
@@ -911,16 +1610,45 @@ async def test_run_live_probe_against_loopback_mock_redacts_key(
             barge_ins=1,
             turn_timeout_seconds=5.0,
             idle_turn_end_seconds=None,
+            frame_pacing_seconds=0.0,
         )
         assert report.ok is True, report.to_dict()
         assert report.mode == "live"
         assert report.turns_completed == 2
+        assert report.turns_failed == 0
         assert report.barge_ins_completed == 1
+        assert report.effective_session_model == QWEN_AUDIO_REALTIME_FLASH_MODEL
         assert state.connections == 1
-        assert state.session_updates[0]["model"] == "qwen-audio-3.1-live"
+        assert state.session_updates[0]["model"] == QWEN_AUDIO_REALTIME_FLASH_MODEL
         serialized = report.to_json()
         assert secret not in serialized
         assert json.loads(serialized)["ok"] is True
+
+
+async def test_live_probe_rejects_service_route_as_session_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "plainLiveSecretKey98765"
+    mock_config = MockQwenServerConfig(expected_api_key=secret, chunk_delay_seconds=0.001)
+    async with running_mock_qwen_server(mock_config) as (url, _state):
+        monkeypatch.setenv("DASHSCOPE_API_KEY", secret)
+        monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "ws-loopback")
+        monkeypatch.setenv("QWEN_AUDIO_WSS_URL", url)
+        monkeypatch.setenv("QWEN_AUDIO_SESSION_MODEL", QWEN_AUDIO_SERVICE_MODEL)
+        config = QwenLiveProbeConfig(_env_file=None)
+        report = await run_live_probe(
+            config,
+            turns=1,
+            barge_ins=0,
+            turn_timeout_seconds=5.0,
+            idle_turn_end_seconds=None,
+            frame_pacing_seconds=0.0,
+        )
+        assert report.ok is False
+        assert report.error is not None
+        assert "invalid_session_configuration" in report.error
+        assert report.turns_completed == 0
+        assert secret not in report.to_json()
 
 
 async def test_live_probe_auth_failure_report_is_redacted(
@@ -948,6 +1676,64 @@ async def test_live_probe_auth_failure_report_is_redacted(
         assert state.connections == 1
 
 
+async def test_live_probe_uses_pcm_input_file_and_paces_frames(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    secret = "plainLiveSecretKey98765"
+    pcm_file = tmp_path / "utterance.pcm"
+    pcm_file.write_bytes(_sine_pcm16(16000, 200.0, 440.0))  # 10 x 20 ms frames
+    mock_config = MockQwenServerConfig(expected_api_key=secret, chunk_delay_seconds=0.001)
+    async with running_mock_qwen_server(mock_config) as (url, state):
+        monkeypatch.setenv("DASHSCOPE_API_KEY", secret)
+        monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "ws-loopback")
+        monkeypatch.setenv("QWEN_AUDIO_WSS_URL", url)
+        config = QwenLiveProbeConfig(_env_file=None)
+        report = await run_live_probe(
+            config,
+            turns=1,
+            barge_ins=0,
+            turn_timeout_seconds=5.0,
+            idle_turn_end_seconds=None,
+            frame_pacing_seconds=0.0,
+            input_pcm_path=pcm_file,
+        )
+        assert report.ok is True, report.to_dict()
+        assert report.uplink_frames_sent == 10 + 35
+        assert set(state.append_lengths) == {640}
+        assert len(state.append_lengths) == 45
+
+
+async def test_live_session_pacing_delays_between_frames() -> None:
+    class _RecordingWebSocket:
+        def __init__(self) -> None:
+            self.sent_at: list[float] = []
+
+        async def send(self, _message: str) -> None:
+            self.sent_at.append(time.perf_counter())
+
+    websocket = _RecordingWebSocket()
+    session = _ProbeSession(
+        cast(Any, websocket),
+        _make_config(),
+        mode="live",
+        idle_turn_end_seconds=None,
+        turn_timeout_seconds=5.0,
+        vad_silence_duration_ms=0,
+        frame_pacing_seconds=0.01,
+        input_frames=[_sine_pcm16(16000, 20.0, 440.0)],
+    )
+    started = time.perf_counter()
+    await session._send_uplink_utterance(0)
+    elapsed = time.perf_counter() - started
+    # 1 speech frame + 10 silence frames (200 ms margin) = 11 frames -> 10 pacing gaps.
+    assert session.stats.uplink_frames_sent == 11
+    assert len(websocket.sent_at) == 11
+    assert websocket.sent_at[-1] - websocket.sent_at[0] >= 0.08
+    assert elapsed >= 0.08
+    assert pytest.approx(0.02) == LIVE_FRAME_PACING_SECONDS
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -960,10 +1746,12 @@ def test_cli_mock_prints_valid_json_report(capsys: pytest.CaptureFixture[str]) -
     payload = json.loads(captured.out)
     assert payload["mode"] == "mock"
     assert payload["ok"] is True
-    assert payload["turns"] == {"requested": 3, "completed": 3}
+    assert payload["turns"] == {"requested": 3, "completed": 3, "failed": 0}
     assert payload["barge_ins"]["requested"] == 1
     assert payload["barge_ins"]["completed"] == 1
     assert payload["protocol"]["v2_audio_header_bytes"] == 11
+    assert payload["protocol"]["session_model"] == QWEN_AUDIO_REALTIME_FLASH_MODEL
+    assert payload["protocol"]["service_model"] == QWEN_AUDIO_SERVICE_MODEL
     assert MOCK_API_KEY not in captured.out
     assert MOCK_API_KEY not in captured.err
 
@@ -972,3 +1760,32 @@ def test_cli_rejects_invalid_turn_counts() -> None:
     with pytest.raises(SystemExit) as excinfo:
         main(["--mock", "--turns", "2", "--barge-ins", "3"])
     assert excinfo.value.code == 2
+
+
+def test_cli_rejects_input_pcm_with_mock() -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main(["--mock", "--input-pcm", "utterance.pcm"])
+    assert excinfo.value.code == 2
+
+
+def test_cli_live_rejects_invalid_input_pcm_without_traceback(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setitem(
+        QwenLiveProbeConfig.model_config, "env_file", tmp_path / "absent.env"
+    )
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "plainLiveKeyForCliTest")
+    monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "ws-loopback")
+    odd = tmp_path / "odd.pcm"
+    odd.write_bytes(b"\x00\x01\x02")
+    exit_code = main(["--live", "--input-pcm", str(odd)])
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    payload = json.loads(captured.out)
+    assert payload["mode"] == "live"
+    assert payload["ok"] is False
+    assert "even byte length" in payload["error"]
+    assert "plainLiveKeyForCliTest" not in captured.out
+    assert "Traceback" not in captured.err

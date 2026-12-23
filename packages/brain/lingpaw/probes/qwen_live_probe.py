@@ -12,8 +12,18 @@ Official Alibaba Cloud Model Studio ``qwen-audio-3.1-live`` wire facts encoded h
 * Teardown: ``session.close`` -> ``session.closed``.
 
 The official client-event list does not document ``response.cancel``; barge-in is driven by
-the local ``/v2/audio`` ``FLUSH_PLAYBACK`` frame (instant queue drain) plus a
-``response.cancel`` JSON event, whose ``error`` reply is tolerated in ``--live`` mode.
+the local ``/v2/audio`` ``FLUSH_PLAYBACK`` frame first (synchronous buffer drain measured from
+the trigger point) and only then by a ``response.cancel`` compatibility event whose ``error``
+reply is tolerated in ``--live`` mode only when the error code is an explicit unsupported-event
+code associated with that cancel request.
+
+Wire audio is fixed at 16 kHz uplink / 24 kHz downlink; ``uplink_sample_rate_hz`` and
+``downlink_sample_rate_hz`` are local client rates that are resampled at the boundary when
+they differ from the wire contract. ``--live`` pads each synthetic utterance with trailing
+silence longer than the configured VAD silence duration and paces 20 ms frames in real time;
+pass ``--input-pcm`` to send a real mono PCM16 recording instead. ``session.model`` defaults
+to an official frontend model (``qwen-audio-3.1-realtime-flash``) distinct from the service
+route ``?model=qwen-audio-3.1-live``.
 
 CLI::
 
@@ -21,8 +31,8 @@ CLI::
     python -m lingpaw.probes.qwen_live_probe --live   # real workspace-scoped WSS probe
 
 Exit codes: 0 = report.ok, 1 = probe failure, 2 = missing credentials or invalid config.
-The JSON report never contains ``DASHSCOPE_API_KEY``; errors are scrubbed with
-``lingpaw.logging_redaction.redact_text``.
+The serialized report recursively scrubs configured secret values (including server-echoed
+session ids) via ``lingpaw.logging_redaction.redact_text``.
 """
 
 from __future__ import annotations
@@ -42,7 +52,8 @@ from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum
-from typing import Any, Final, Generic, TypeVar
+from pathlib import Path
+from typing import Any, Final, Generic, TypeVar, cast
 
 import numpy as np
 from pydantic import AliasChoices, Field, SecretStr, ValidationError, field_validator
@@ -66,16 +77,40 @@ MIN_PCM_SAMPLE_RATE_HZ: Final[int] = 8000
 MAX_PCM_SAMPLE_RATE_HZ: Final[int] = 384000
 
 QWEN_AUDIO_SERVICE_MODEL: Final[str] = "qwen-audio-3.1-live"
-DEFAULT_SESSION_MODEL: Final[str] = "qwen-audio-3.1-live"
+QWEN_AUDIO_REALTIME_FLASH_MODEL: Final[str] = "qwen-audio-3.1-realtime-flash"
+QWEN_AUDIO_REALTIME_PREVIEW_MODEL: Final[str] = "qwen-audio-4.0-realtime-preview"
+OFFICIAL_SESSION_MODELS: Final[frozenset[str]] = frozenset(
+    {QWEN_AUDIO_REALTIME_FLASH_MODEL, QWEN_AUDIO_REALTIME_PREVIEW_MODEL}
+)
+DEFAULT_SESSION_MODEL: Final[str] = QWEN_AUDIO_REALTIME_FLASH_MODEL
 DEFAULT_QWEN_AUDIO_WSS_TEMPLATE: Final[str] = (
     "wss://{workspace_id}.cn-beijing.maas.aliyuncs.com/api-ws/v1/live?model={service_model}"
 )
-DEFAULT_UPLINK_SAMPLE_RATE_HZ: Final[int] = 16000
-DEFAULT_DOWNLINK_SAMPLE_RATE_HZ: Final[int] = 24000
+WIRE_UPLINK_SAMPLE_RATE_HZ: Final[int] = 16000
+WIRE_DOWNLINK_SAMPLE_RATE_HZ: Final[int] = 24000
+DEFAULT_UPLINK_SAMPLE_RATE_HZ: Final[int] = WIRE_UPLINK_SAMPLE_RATE_HZ
+DEFAULT_DOWNLINK_SAMPLE_RATE_HZ: Final[int] = WIRE_DOWNLINK_SAMPLE_RATE_HZ
+DOWNLINK_WIRE_RATE_TOLERANCE: Final[float] = 0.10
+FRAME_DURATION_MS: Final[float] = 20.0
+DEFAULT_VAD_SILENCE_DURATION_MS: Final[int] = 500
+VAD_SILENCE_MARGIN_MS: Final[int] = 200
+LIVE_FRAME_PACING_SECONDS: Final[float] = FRAME_DURATION_MS / 1000.0
 PLAYBACK_SAMPLE_RATE_HZ: Final[int] = 48000
 DEFAULT_QUEUE_MAX_FRAMES: Final[int] = 64
 BARGE_IN_FLUSH_BUDGET_MS: Final[float] = 5.0
 BARGE_IN_AFTER_DELTAS: Final[int] = 3
+MAX_STRAY_FRAMES_AFTER_BARGE_IN: Final[int] = 2
+TOLERATED_CANCEL_ERROR_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "unsupported_event",
+        "unsupported_event_type",
+        "unknown_event",
+        "unknown_event_type",
+        "invalid_event_type",
+        "unrecognized_event",
+        "unrecognized_event_type",
+    }
+)
 MOCK_API_KEY: Final[str] = "mock-dashscope-api-key-not-a-secret"
 
 T = TypeVar("T")
@@ -219,6 +254,11 @@ def encode_flush_playback_frame(seq: int) -> bytes:
     return encode_audio_frame(AudioFrameType.FLUSH_PLAYBACK, seq, 0, 0, b"")
 
 
+def next_frame_seq(seq: int) -> int:
+    """Return the next ``/v2/audio`` sequence number, wrapping modulo ``2**32``."""
+    return (seq + 1) & MAX_UINT32
+
+
 # ---------------------------------------------------------------------------
 # PCM16 mono resampler
 # ---------------------------------------------------------------------------
@@ -272,7 +312,9 @@ class BoundedAudioQueue(Generic[T]):
     """Bounded FIFO for downlink audio frames.
 
     On overflow the oldest stale frame is dropped (``dropped_frames`` counts it).
-    ``flush()`` drains the queue synchronously in O(1) for barge-in (< 5 ms budget).
+    ``flush()`` drains the queue synchronously without yielding to the event loop
+    (``deque.clear()`` is O(n) in the bounded size, microseconds at the default 64 frames)
+    so barge-in can clear buffered playback before any network await.
     """
 
     def __init__(self, max_frames: int = DEFAULT_QUEUE_MAX_FRAMES) -> None:
@@ -366,7 +408,13 @@ class QwenLiveProbeConfig(BaseSettings):
 
     Env vars: ``DASHSCOPE_API_KEY`` (``SecretStr``), ``DASHSCOPE_WORKSPACE_ID``, optional
     ``QWEN_AUDIO_WSS_URL`` (template supporting ``{workspace_id}``, ``{model}``,
-    ``{service_model}``, ``{session_model}``), optional ``QWEN_AUDIO_SESSION_MODEL``.
+    ``{service_model}``, ``{session_model}``), optional ``QWEN_AUDIO_SESSION_MODEL``
+    (official frontend models: ``qwen-audio-3.1-realtime-flash`` or
+    ``qwen-audio-4.0-realtime-preview``).
+
+    ``uplink_sample_rate_hz`` / ``downlink_sample_rate_hz`` are local client rates. The wire
+    contract is fixed at 16 kHz uplink and 24 kHz downlink; the probe resamples at the
+    boundary when a local rate differs from the wire rate.
     """
 
     model_config = SettingsConfigDict(
@@ -521,13 +569,19 @@ def build_session_update(
     turn_detection_type: str = "server_vad",
     vad_threshold: float = 0.5,
     vad_prefix_padding_ms: int = 300,
-    vad_silence_duration_ms: int = 500,
+    vad_silence_duration_ms: int = DEFAULT_VAD_SILENCE_DURATION_MS,
     vad_create_response: bool = True,
     vad_interrupt_response: bool = True,
     tools: Sequence[Mapping[str, Any]] | None = None,
     delegation_type: str = "client",
 ) -> dict[str, Any]:
-    """Build the official ``session.update`` event (PCM16 in 16 kHz / out 24 kHz)."""
+    """Build the official ``session.update`` event (PCM16 in 16 kHz / out 24 kHz).
+
+    ``config.session_model`` must be an official frontend model
+    (``qwen-audio-3.1-realtime-flash`` with ``server_vad``, or
+    ``qwen-audio-4.0-realtime-preview`` with ``duplex``), never the service route
+    ``qwen-audio-3.1-live``.
+    """
     turn_detection: dict[str, Any] = {
         "type": turn_detection_type,
         "input_audio_format": "pcm",
@@ -633,6 +687,7 @@ class ServerEvent:
     end_ms: float | None = None
     error_code: str | None = None
     error_message: str | None = None
+    error_event_id: str | None = None
     response_status: str | None = None
     close_reason: str | None = None
     raw: Mapping[str, Any] = field(default_factory=dict)
@@ -779,6 +834,7 @@ def parse_server_event(raw_json: str | bytes | bytearray | memoryview) -> Server
             event_id=event_id,
             error_code=_require_str_field(error_dict, "code", event_type),
             error_message=_require_str_field(error_dict, "message", event_type),
+            error_event_id=_optional_str_field(error_dict, "event_id", event_type),
             raw=raw,
         )
 
@@ -853,28 +909,48 @@ def summarize_latencies_ms(samples: Sequence[float]) -> LatencyStats:
     )
 
 
+def _scrub_report_value(value: Any, secrets: Sequence[str]) -> Any:
+    """Recursively scrub configured secret literals and key patterns from report strings."""
+    if isinstance(value, str):
+        return redact_text(value, secrets)
+    if isinstance(value, dict):
+        return {str(key): _scrub_report_value(item, secrets) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_scrub_report_value(item, secrets) for item in value]
+    return value
+
+
 @dataclass(slots=True)
 class ProbeReport:
-    """Secret-free JSON-serializable outcome of one probe run."""
+    """JSON-serializable outcome of one probe run; ``to_dict``/``to_json`` scrub secrets."""
 
     mode: str
     ok: bool
     wss_url: str
-    session_model: str
-    uplink_sample_rate_hz: int
-    downlink_sample_rate_hz: int
+    service_model: str
+    requested_session_model: str
+    effective_session_model: str | None
+    session_id: str | None
+    uplink_local_sample_rate_hz: int
+    uplink_wire_sample_rate_hz: int
+    downlink_local_sample_rate_hz: int
+    downlink_wire_sample_rate_hz: int
     turns_requested: int
     turns_completed: int
+    turns_failed: int
     barge_ins_requested: int
     barge_ins_completed: int
     uplink_frames_sent: int
-    uplink_pcm_bytes_sent: int
+    uplink_local_pcm_bytes_sent: int
+    uplink_wire_pcm_bytes_sent: int
     downlink_frames_received: int
-    downlink_pcm_bytes_received: int
-    resampled_input_bytes: int
-    resampled_output_bytes: int
+    downlink_wire_pcm_bytes_received: int
+    downlink_wire_rate_validated_frames: int
+    playback_resample_input_bytes: int
+    playback_resample_output_bytes: int
     late_frames_after_barge_in: int
-    transcript_deltas: int
+    input_transcript_deltas: int
+    output_transcript_deltas: int
     error_events: int
     tolerated_cancel_errors: int
     speech_started_events: int
@@ -883,36 +959,55 @@ class ProbeReport:
     queue_dropped_frames: int
     queue_flushed_frames: int
     first_audio_latency_ms: LatencyStats
-    barge_in_latency_ms: LatencyStats
-    queue_flush_latency_ms: LatencyStats
+    barge_in_flush_latency_ms: LatencyStats
+    barge_in_cancel_send_latency_ms: LatencyStats
+    barge_in_total_latency_ms: LatencyStats
     checks: dict[str, bool]
+    turn_failures: list[str] = field(default_factory=list)
     error: str | None = None
     notes: list[str] = field(default_factory=list)
+    redaction_secrets: tuple[str, ...] = field(default_factory=tuple, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "mode": self.mode,
             "ok": self.ok,
             "protocol": {
                 "handshake": "session.update -> session.updated",
                 "wss_url": self.wss_url,
-                "session_model": self.session_model,
+                "service_model": self.service_model,
+                "session_model": self.effective_session_model or self.requested_session_model,
+                "requested_session_model": self.requested_session_model,
+                "effective_session_model": self.effective_session_model,
+                "session_id": self.session_id,
                 "uplink": {
-                    "format": "pcm_s16le",
-                    "sample_rate_hz": self.uplink_sample_rate_hz,
+                    "wire_format": "pcm_s16le",
+                    "wire_sample_rate_hz": self.uplink_wire_sample_rate_hz,
+                    "local_sample_rate_hz": self.uplink_local_sample_rate_hz,
                     "channels": 1,
+                    "resampled_to_wire": (
+                        self.uplink_local_sample_rate_hz != self.uplink_wire_sample_rate_hz
+                    ),
                 },
                 "downlink": {
-                    "format": "pcm_s16le",
-                    "sample_rate_hz": self.downlink_sample_rate_hz,
+                    "wire_format": "pcm_s16le",
+                    "wire_sample_rate_hz": self.downlink_wire_sample_rate_hz,
+                    "local_sample_rate_hz": self.downlink_local_sample_rate_hz,
                     "channels": 1,
+                    "resampled_from_wire": (
+                        self.downlink_local_sample_rate_hz != self.downlink_wire_sample_rate_hz
+                    ),
                 },
                 "v2_audio_header_bytes": AUDIO_FRAME_HEADER_SIZE,
-                "barge_in": "local /v2/audio FLUSH_PLAYBACK frame + response.cancel JSON event",
+                "barge_in": (
+                    "local /v2/audio FLUSH_PLAYBACK frame first, then response.cancel "
+                    "compatibility event"
+                ),
             },
             "turns": {
                 "requested": self.turns_requested,
                 "completed": self.turns_completed,
+                "failed": self.turns_failed,
             },
             "barge_ins": {
                 "requested": self.barge_ins_requested,
@@ -921,18 +1016,21 @@ class ProbeReport:
             },
             "uplink": {
                 "frames_sent": self.uplink_frames_sent,
-                "pcm_bytes_sent": self.uplink_pcm_bytes_sent,
+                "local_pcm_bytes_sent": self.uplink_local_pcm_bytes_sent,
+                "wire_pcm_bytes_sent": self.uplink_wire_pcm_bytes_sent,
             },
             "downlink": {
                 "frames_received": self.downlink_frames_received,
-                "pcm_bytes_received": self.downlink_pcm_bytes_received,
-                "resampled_24k_to_48k_input_bytes": self.resampled_input_bytes,
-                "resampled_24k_to_48k_output_bytes": self.resampled_output_bytes,
+                "wire_pcm_bytes_received": self.downlink_wire_pcm_bytes_received,
+                "wire_rate_validated_frames": self.downlink_wire_rate_validated_frames,
+                "playback_resample_input_bytes": self.playback_resample_input_bytes,
+                "playback_resample_output_bytes": self.playback_resample_output_bytes,
             },
             "latency_ms": {
                 "first_audio": self.first_audio_latency_ms.to_dict(),
-                "barge_in_total": self.barge_in_latency_ms.to_dict(),
-                "queue_flush": self.queue_flush_latency_ms.to_dict(),
+                "barge_in_flush": self.barge_in_flush_latency_ms.to_dict(),
+                "barge_in_cancel_send": self.barge_in_cancel_send_latency_ms.to_dict(),
+                "barge_in_total": self.barge_in_total_latency_ms.to_dict(),
             },
             "queue": {
                 "max_frames": self.queue_max_frames,
@@ -940,16 +1038,19 @@ class ProbeReport:
                 "flushed_frames": self.queue_flushed_frames,
             },
             "events": {
-                "transcript_deltas": self.transcript_deltas,
+                "input_transcript_deltas": self.input_transcript_deltas,
+                "output_transcript_deltas": self.output_transcript_deltas,
                 "speech_started": self.speech_started_events,
                 "speech_stopped": self.speech_stopped_events,
                 "errors": self.error_events,
                 "tolerated_cancel_errors": self.tolerated_cancel_errors,
             },
+            "failures": list(self.turn_failures),
             "checks": dict(self.checks),
             "error": self.error,
             "notes": list(self.notes),
         }
+        return cast(dict[str, Any], _scrub_report_value(payload, self.redaction_secrets))
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=2)
@@ -958,6 +1059,20 @@ class ProbeReport:
 # ---------------------------------------------------------------------------
 # Synthetic PCM16 helpers
 # ---------------------------------------------------------------------------
+
+
+def _synthetic_tone_pcm16(
+    sample_count: int,
+    sample_rate_hz: int,
+    freq_hz: float,
+    *,
+    amplitude: float = 0.4,
+    phase_offset_rad: float = 0.0,
+) -> bytes:
+    count = max(1, sample_count)
+    timeline = np.arange(count, dtype=np.float64) / float(sample_rate_hz)
+    wave = np.sin(2.0 * np.pi * freq_hz * timeline + phase_offset_rad) * (amplitude * 32767.0)
+    return np.clip(np.rint(wave), -32768.0, 32767.0).astype("<i2").tobytes()
 
 
 def _synthetic_pcm16(
@@ -969,23 +1084,75 @@ def _synthetic_pcm16(
     phase_offset_rad: float = 0.0,
 ) -> bytes:
     sample_count = max(1, int(round(sample_rate_hz * duration_ms / 1000.0)))
-    timeline = np.arange(sample_count, dtype=np.float64) / float(sample_rate_hz)
-    wave = np.sin(2.0 * np.pi * freq_hz * timeline + phase_offset_rad) * (amplitude * 32767.0)
-    return np.clip(np.rint(wave), -32768.0, 32767.0).astype("<i2").tobytes()
+    return _synthetic_tone_pcm16(
+        sample_count,
+        sample_rate_hz,
+        freq_hz,
+        amplitude=amplitude,
+        phase_offset_rad=phase_offset_rad,
+    )
 
 
 def _synthetic_speech_frames(sample_rate_hz: int, turn_index: int) -> list[bytes]:
-    """8 x 20 ms non-silent PCM16 frames (160 ms) with a per-turn tone."""
+    """8 x 20 ms non-silent PCM16 frames (160 ms) with a per-turn tone (mock codec probe)."""
     freq_hz = 320.0 + 40.0 * (turn_index % 8)
     return [
-        _synthetic_pcm16(sample_rate_hz, 20.0, freq_hz, phase_offset_rad=0.37 * frame_index)
+        _synthetic_pcm16(
+            sample_rate_hz,
+            FRAME_DURATION_MS,
+            freq_hz,
+            phase_offset_rad=0.37 * frame_index,
+        )
         for frame_index in range(8)
     ]
 
 
-def _silence_frame_pcm16(sample_rate_hz: int, duration_ms: float = 20.0) -> bytes:
+def _silence_frame_pcm16(sample_rate_hz: int, duration_ms: float = FRAME_DURATION_MS) -> bytes:
     sample_count = max(1, int(round(sample_rate_hz * duration_ms / 1000.0)))
     return b"\x00\x00" * sample_count
+
+
+def _silence_frames_pcm16(sample_rate_hz: int, total_ms: float) -> list[bytes]:
+    """Return 20 ms silence frames whose summed duration is at least ``total_ms``."""
+    if total_ms <= 0:
+        return []
+    frame_count = max(1, math.ceil(total_ms / FRAME_DURATION_MS))
+    return [_silence_frame_pcm16(sample_rate_hz) for _ in range(frame_count)]
+
+
+def trailing_silence_ms(vad_silence_duration_ms: int) -> int:
+    """Trailing silence strictly exceeds the configured VAD silence duration."""
+    return max(0, int(vad_silence_duration_ms)) + VAD_SILENCE_MARGIN_MS
+
+
+def _load_pcm16_frames(
+    path: Path,
+    sample_rate_hz: int,
+    frame_ms: float = FRAME_DURATION_MS,
+) -> list[bytes]:
+    """Load a raw mono PCM16LE recording and split it into fixed-duration frames."""
+    data = path.read_bytes()
+    if not data:
+        raise ValueError(f"input PCM file is empty: {path}")
+    if len(data) % 2 != 0:
+        raise ValueError(f"input PCM16 file must have even byte length: {path}")
+    frame_bytes = max(2, int(round(sample_rate_hz * frame_ms / 1000.0)) * 2)
+    return [data[offset : offset + frame_bytes] for offset in range(0, len(data), frame_bytes)]
+
+
+def _implied_wire_sample_rate(
+    pcm16: bytes,
+    start_ms: float | None,
+    end_ms: float | None,
+) -> float | None:
+    """Infer the sample rate of a downlink delta from its session-timeline timestamps."""
+    if start_ms is None or end_ms is None:
+        return None
+    duration_ms = end_ms - start_ms
+    if duration_ms <= 0:
+        return None
+    sample_count = len(pcm16) // 2
+    return sample_count / (duration_ms / 1000.0)
 
 
 # ---------------------------------------------------------------------------
@@ -996,35 +1163,53 @@ def _silence_frame_pcm16(sample_rate_hz: int, duration_ms: float = 20.0) -> byte
 @dataclass(slots=True)
 class MockQwenServerConfig:
     expected_api_key: str | None = None
+    allowed_session_models: frozenset[str] = OFFICIAL_SESSION_MODELS
     output_chunk_count: int = 12
     output_chunk_ms: float = 20.0
+    output_chunk_samples: int | None = None
     chunk_delay_seconds: float = 0.002
     response_tone_hz: float = 660.0
     response_amplitude: float = 0.3
+    emit_delta_timing: bool = True
+    failed_turn_indices: frozenset[int] = frozenset()
+    empty_audio_turn_indices: frozenset[int] = frozenset()
+    cancel_error_code: str | None = None
+    cancel_error_event_id: str | None = None
+    honor_cancel: bool = True
+    stray_chunks_after_cancel: int = 0
+    echo_auth_in_session_id: bool = False
 
 
 class MockQwenAudioLiveServer:
-    """Loopback mock of the official Qwen-Audio-Live WebSocket protocol (no network)."""
+    """Loopback mock of the official Qwen-Audio-Live WebSocket protocol (no network).
+
+    Enforces the official frontend ``session.model`` allow-list, VAD ``silence_duration_ms``
+    from the handshake (accumulating silence before ``speech_stopped``), and records append
+    lengths so tests can assert the 16 kHz wire framing.
+    """
 
     def __init__(self, config: MockQwenServerConfig | None = None) -> None:
         self.config = config or MockQwenServerConfig()
         self.connections = 0
         self.session_updates: list[dict[str, Any]] = []
         self.appends_received = 0
+        self.append_lengths: list[int] = []
         self.turns_served = 0
         self.cancels_received = 0
         self.errors_sent = 0
         self.session_closes_received = 0
         self._tone_cache: dict[int, bytes] = {}
 
-    @staticmethod
-    def _validate_session_update(session_obj: object) -> str | None:
+    def _validate_session_update(self, session_obj: object) -> str | None:
         if not isinstance(session_obj, dict):
             return "session.update requires a 'session' object"
         session: dict[str, Any] = session_obj
         model = session.get("model")
         if not isinstance(model, str) or not model:
             return "session.model must be a non-empty string"
+        if model not in self.config.allowed_session_models:
+            allowed = ", ".join(sorted(self.config.allowed_session_models))
+            return f"session.model {model!r} is not an official frontend model ({allowed})"
         turn_detection = session.get("turn_detection")
         if not isinstance(turn_detection, dict):
             return "session.turn_detection must be an object"
@@ -1034,6 +1219,13 @@ class MockQwenAudioLiveServer:
             or turn_dict.get("output_audio_format") != "pcm"
         ):
             return "turn_detection must declare pcm input_audio_format and output_audio_format"
+        if turn_dict.get("type") == "duplex" and model != QWEN_AUDIO_REALTIME_PREVIEW_MODEL:
+            return f"duplex turn_detection requires {QWEN_AUDIO_REALTIME_PREVIEW_MODEL}"
+        silence_ms = turn_dict.get("silence_duration_ms", DEFAULT_VAD_SILENCE_DURATION_MS)
+        if isinstance(silence_ms, bool) or not isinstance(silence_ms, (int, float)):
+            return "turn_detection.silence_duration_ms must be a number"
+        if silence_ms <= 0:
+            return "turn_detection.silence_duration_ms must be positive"
         delegation = session.get("delegation")
         if not isinstance(delegation, dict) or delegation.get("type") not in (
             "client",
@@ -1042,14 +1234,22 @@ class MockQwenAudioLiveServer:
             return "session.delegation.type must be 'client' or 'responses'"
         return None
 
+    def _chunk_samples(self) -> int:
+        if self.config.output_chunk_samples is not None:
+            return max(1, self.config.output_chunk_samples)
+        return max(
+            1,
+            int(round(WIRE_DOWNLINK_SAMPLE_RATE_HZ * self.config.output_chunk_ms / 1000.0)),
+        )
+
     def _tone_bytes(self, turn_index: int) -> bytes:
         cached = self._tone_cache.get(turn_index)
         if cached is not None:
             return cached
         chunk_count = max(1, self.config.output_chunk_count)
-        tone = _synthetic_pcm16(
-            DEFAULT_DOWNLINK_SAMPLE_RATE_HZ,
-            chunk_count * self.config.output_chunk_ms,
+        tone = _synthetic_tone_pcm16(
+            chunk_count * self._chunk_samples(),
+            WIRE_DOWNLINK_SAMPLE_RATE_HZ,
             self.config.response_tone_hz,
             amplitude=self.config.response_amplitude,
             phase_offset_rad=0.11 * turn_index,
@@ -1063,17 +1263,24 @@ class MockQwenAudioLiveServer:
         request = websocket.request
         if request is None:
             return
+        auth_header = request.headers.get("Authorization")
         if self.config.expected_api_key is not None:
             expected_header = f"Bearer {self.config.expected_api_key}"
-            if request.headers.get("Authorization") != expected_header:
+            if auth_header != expected_header:
                 await websocket.close(code=4401, reason="invalid api key")
                 return
 
         send_lock = asyncio.Lock()
-        session_id = f"sess_mock_{connection_index}"
+        session_id = (
+            auth_header
+            if self.config.echo_auth_in_session_id and auth_header
+            else f"sess_mock_{connection_index}"
+        )
         session_config: dict[str, Any] = {}
         session_ready = False
         in_speech = False
+        vad_silence_ms = float(DEFAULT_VAD_SILENCE_DURATION_MS)
+        silence_ms_accumulated = 0.0
         turn_counter = 0
         active_cancel: asyncio.Event | None = None
         active_task: asyncio.Task[None] | None = None
@@ -1145,6 +1352,13 @@ class MockQwenAudioLiveServer:
                         )
                         continue
                     session_config = dict(session_obj)
+                    turn_detection = session_config.get("turn_detection", {})
+                    if isinstance(turn_detection, dict):
+                        configured_silence = turn_detection.get(
+                            "silence_duration_ms", DEFAULT_VAD_SILENCE_DURATION_MS
+                        )
+                        if isinstance(configured_silence, (int, float)):
+                            vad_silence_ms = float(configured_silence)
                     self.session_updates.append(session_config)
                     session_ready = True
                     await send(
@@ -1195,59 +1409,89 @@ class MockQwenAudioLiveServer:
                         )
                         continue
                     self.appends_received += 1
+                    self.append_lengths.append(len(pcm))
+                    frame_ms = (len(pcm) / 2) / float(WIRE_UPLINK_SAMPLE_RATE_HZ) * 1000.0
                     has_speech = any(byte != 0 for byte in pcm)
-                    if has_speech and not in_speech:
-                        in_speech = True
-                        await send(
-                            {
-                                "type": "input_audio_buffer.speech_started",
-                                "event_id": f"evt_speech_started_{self.appends_received}",
-                                "audio_start_ms": 0,
-                            }
-                        )
-                    elif not has_speech and in_speech:
-                        in_speech = False
-                        turn_counter += 1
-                        self.turns_served += 1
-                        await send(
-                            {
-                                "type": "input_audio_buffer.speech_stopped",
-                                "event_id": f"evt_speech_stopped_{self.appends_received}",
-                                "audio_end_ms": turn_counter * 200,
-                            }
-                        )
-                        await send(
-                            {
-                                "type": "session.input_transcript.delta",
-                                "event_id": f"evt_in_transcript_{turn_counter}",
-                                "delta": f"mock input transcript for turn {turn_counter}",
-                                "start_ms": 0,
-                                "end_ms": 200,
-                            }
-                        )
-                        if (
-                            active_task is not None
-                            and not active_task.done()
-                            and active_cancel is not None
-                        ):
-                            active_cancel.set()
-                        cancel_event = asyncio.Event()
-                        active_cancel = cancel_event
-                        active_task = asyncio.create_task(
-                            self._stream_response(send, session_id, turn_counter, cancel_event)
-                        )
+                    if has_speech:
+                        silence_ms_accumulated = 0.0
+                        if not in_speech:
+                            in_speech = True
+                            await send(
+                                {
+                                    "type": "input_audio_buffer.speech_started",
+                                    "event_id": f"evt_speech_started_{self.appends_received}",
+                                    "audio_start_ms": 0,
+                                }
+                            )
+                    elif in_speech:
+                        silence_ms_accumulated += frame_ms
+                        if silence_ms_accumulated >= vad_silence_ms:
+                            in_speech = False
+                            turn_counter += 1
+                            self.turns_served += 1
+                            await send(
+                                {
+                                    "type": "input_audio_buffer.speech_stopped",
+                                    "event_id": f"evt_speech_stopped_{self.appends_received}",
+                                    "audio_end_ms": int(round(silence_ms_accumulated)),
+                                }
+                            )
+                            await send(
+                                {
+                                    "type": "session.input_transcript.delta",
+                                    "event_id": f"evt_in_transcript_{turn_counter}",
+                                    "delta": f"mock input transcript for turn {turn_counter}",
+                                    "start_ms": 0,
+                                    "end_ms": int(round(silence_ms_accumulated)),
+                                }
+                            )
+                            if (
+                                active_task is not None
+                                and not active_task.done()
+                                and active_cancel is not None
+                            ):
+                                active_cancel.set()
+                            cancel_event = asyncio.Event()
+                            active_cancel = cancel_event
+                            active_task = asyncio.create_task(
+                                self._stream_response(
+                                    send, session_id, turn_counter, cancel_event
+                                )
+                            )
                 elif event_type == "response.cancel":
                     self.cancels_received += 1
-                    if active_cancel is not None:
-                        active_cancel.set()
-                    if active_task is None or active_task.done():
+                    if self.config.cancel_error_code is not None:
+                        self.errors_sent += 1
+                        cancel_error_event_id = (
+                            self.config.cancel_error_event_id
+                            if self.config.cancel_error_event_id is not None
+                            else event_id
+                        )
+                        cancel_error: dict[str, Any] = {
+                            "type": "invalid_request_error",
+                            "code": self.config.cancel_error_code,
+                            "message": "response.cancel is not supported by this mock",
+                        }
+                        if cancel_error_event_id is not None:
+                            cancel_error["event_id"] = cancel_error_event_id
                         await send(
                             {
-                                "type": "response.done",
-                                "event_id": f"evt_response_done_cancel_{self.cancels_received}",
-                                "response": {"id": "resp_none", "status": "cancelled"},
+                                "type": "error",
+                                "event_id": f"evt_cancel_error_{self.cancels_received}",
+                                "error": cancel_error,
                             }
                         )
+                    if self.config.honor_cancel:
+                        if active_cancel is not None:
+                            active_cancel.set()
+                        if active_task is None or active_task.done():
+                            await send(
+                                {
+                                    "type": "response.done",
+                                    "event_id": f"evt_response_done_cancel_{self.cancels_received}",
+                                    "response": {"id": "resp_none", "status": "cancelled"},
+                                }
+                            )
                 elif event_type == "session.close":
                     self.session_closes_received += 1
                     if active_cancel is not None:
@@ -1283,6 +1527,23 @@ class MockQwenAudioLiveServer:
                 with contextlib.suppress(asyncio.CancelledError):
                     await active_task
 
+    def _delta_payload(
+        self,
+        event_id: str,
+        chunk: bytes,
+        chunk_index: int,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "type": "session.output_audio.delta",
+            "event_id": event_id,
+            "delta": base64.b64encode(chunk).decode("ascii"),
+        }
+        if self.config.emit_delta_timing:
+            chunk_ms = self.config.output_chunk_ms
+            payload["start_ms"] = chunk_index * chunk_ms
+            payload["end_ms"] = (chunk_index + 1) * chunk_ms
+        return payload
+
     async def _stream_response(
         self,
         send: Callable[[dict[str, Any]], Awaitable[None]],
@@ -1290,11 +1551,17 @@ class MockQwenAudioLiveServer:
         turn_index: int,
         cancel_event: asyncio.Event,
     ) -> None:
-        tone = self._tone_bytes(turn_index)
-        chunk_ms = self.config.output_chunk_ms
-        chunk_samples = int(round(DEFAULT_DOWNLINK_SAMPLE_RATE_HZ * chunk_ms / 1000))
-        chunk_bytes = max(2, chunk_samples * 2)
+        chunk_bytes = self._chunk_samples() * 2
         chunk_count = max(1, self.config.output_chunk_count)
+        if turn_index in self.config.failed_turn_indices:
+            await send(
+                {
+                    "type": "response.done",
+                    "event_id": f"evt_response_done_{turn_index}",
+                    "response": {"id": f"resp_{session_id}_{turn_index}", "status": "failed"},
+                }
+            )
+            return
         await send(
             {
                 "type": "session.output_transcript.delta",
@@ -1304,22 +1571,41 @@ class MockQwenAudioLiveServer:
                 "end_ms": 0,
             }
         )
+        if turn_index in self.config.empty_audio_turn_indices:
+            await send(
+                {
+                    "type": "response.done",
+                    "event_id": f"evt_response_done_{turn_index}",
+                    "response": {"id": f"resp_{session_id}_{turn_index}", "status": "completed"},
+                }
+            )
+            return
+        tone = self._tone_bytes(turn_index)
         for chunk_index in range(chunk_count):
             if cancel_event.is_set():
                 break
             start = chunk_index * chunk_bytes
             chunk = tone[start : start + chunk_bytes]
             await send(
-                {
-                    "type": "session.output_audio.delta",
-                    "event_id": f"evt_out_audio_{turn_index}_{chunk_index}",
-                    "delta": base64.b64encode(chunk).decode("ascii"),
-                    "start_ms": chunk_index * self.config.output_chunk_ms,
-                    "end_ms": (chunk_index + 1) * self.config.output_chunk_ms,
-                }
+                self._delta_payload(
+                    f"evt_out_audio_{turn_index}_{chunk_index}",
+                    chunk,
+                    chunk_index,
+                )
             )
             if self.config.chunk_delay_seconds > 0:
                 await asyncio.sleep(self.config.chunk_delay_seconds)
+        if cancel_event.is_set():
+            for stray_index in range(self.config.stray_chunks_after_cancel):
+                start = stray_index * chunk_bytes
+                chunk = tone[start : start + chunk_bytes] or tone[:chunk_bytes]
+                await send(
+                    self._delta_payload(
+                        f"evt_stray_{turn_index}_{stray_index}",
+                        chunk,
+                        chunk_count + stray_index,
+                    )
+                )
         status = "cancelled" if cancel_event.is_set() else "completed"
         await send(
             {
@@ -1351,25 +1637,59 @@ async def running_mock_qwen_server(
 @dataclass(slots=True)
 class _SessionStats:
     turns_completed: int = 0
+    turns_failed: int = 0
     barge_ins_completed: int = 0
     uplink_frames_sent: int = 0
-    uplink_pcm_bytes_sent: int = 0
+    uplink_local_pcm_bytes_sent: int = 0
+    uplink_wire_pcm_bytes_sent: int = 0
+    uplink_wire_expected_bytes: int = 0
+    uplink_wire_rate_mismatches: int = 0
     downlink_frames_received: int = 0
-    downlink_pcm_bytes_received: int = 0
-    resampled_input_bytes: int = 0
-    resampled_output_bytes: int = 0
-    resampled_expected_bytes: int = 0
-    resample_length_mismatches: int = 0
+    downlink_wire_pcm_bytes: int = 0
+    downlink_wire_frames_validated: int = 0
+    downlink_wire_rate_mismatches: int = 0
+    playback_input_bytes: int = 0
+    playback_output_bytes: int = 0
+    playback_expected_bytes: int = 0
+    playback_length_mismatches: int = 0
     late_frames_after_barge_in: int = 0
-    transcript_deltas: int = 0
+    input_transcript_deltas: int = 0
+    output_transcript_deltas: int = 0
     error_events: int = 0
     tolerated_cancel_errors: int = 0
+    fatal_error_events: int = 0
     speech_started_events: int = 0
     speech_stopped_events: int = 0
     flushed_frames_total: int = 0
     first_audio_latency_samples: list[float] = field(default_factory=list)
-    barge_in_latency_samples: list[float] = field(default_factory=list)
-    queue_flush_latency_samples: list[float] = field(default_factory=list)
+    barge_in_flush_latency_samples: list[float] = field(default_factory=list)
+    barge_in_cancel_send_latency_samples: list[float] = field(default_factory=list)
+    barge_in_total_latency_samples: list[float] = field(default_factory=list)
+    turn_failures: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class _TurnOutcome:
+    turn_index: int
+    barge_in: bool
+    ok: bool = False
+    failure_reason: str | None = None
+    got_audio: bool = False
+    audio_frames: int = 0
+    audio_bytes: int = 0
+    output_transcript_deltas: int = 0
+    response_status: str | None = None
+    barge_in_triggered: bool = False
+    barge_in_flushed_frames: int = 0
+    stray_frames_after_barge_in: int = 0
+    tolerated_cancel_error: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _HandshakeInfo:
+    created_session_id: str | None
+    updated_session_id: str | None
+    effective_session_model: str | None
 
 
 async def _send_json(websocket: ClientConnection, payload: Mapping[str, Any]) -> None:
@@ -1384,17 +1704,17 @@ async def _playback_consumer(
     src_rate_hz: int,
     dst_rate_hz: int,
 ) -> None:
-    """Drain the bounded queue and resample 24 kHz downlink audio to 48 kHz playback."""
+    """Drain the bounded queue and resample wire 24 kHz downlink audio to the local rate."""
     while True:
         await drain_gate.wait()
         pcm = await queue.get()
         resampled = resample_pcm16_mono(pcm, src_rate_hz, dst_rate_hz)
         expected_bytes = target_sample_count(len(pcm) // 2, src_rate_hz, dst_rate_hz) * 2
-        stats.resampled_input_bytes += len(pcm)
-        stats.resampled_output_bytes += len(resampled)
-        stats.resampled_expected_bytes += expected_bytes
+        stats.playback_input_bytes += len(pcm)
+        stats.playback_output_bytes += len(resampled)
+        stats.playback_expected_bytes += expected_bytes
         if len(resampled) != expected_bytes:
-            stats.resample_length_mismatches += 1
+            stats.playback_length_mismatches += 1
 
 
 async def _recv_event(
@@ -1443,20 +1763,28 @@ async def _perform_handshake(
     websocket: ClientConnection,
     config: QwenLiveProbeConfig,
     *,
+    vad_silence_duration_ms: int,
     timeout_seconds: float,
-) -> tuple[str | None, str | None]:
+) -> _HandshakeInfo:
     try:
         async with asyncio.timeout(timeout_seconds):
             created_event = await _await_event_kind(websocket, ServerEventKind.SESSION_CREATED)
-            await _send_json(websocket, build_session_update(config))
+            await _send_json(
+                websocket,
+                build_session_update(config, vad_silence_duration_ms=vad_silence_duration_ms),
+            )
             updated_event = await _await_event_kind(websocket, ServerEventKind.SESSION_UPDATED)
     except TimeoutError:
         raise QwenProtocolError(f"handshake timed out after {timeout_seconds:.2f}s") from None
-    return created_event.session_id, updated_event.session_id
+    return _HandshakeInfo(
+        created_session_id=created_event.session_id,
+        updated_session_id=updated_event.session_id,
+        effective_session_model=updated_event.session_model,
+    )
 
 
 class _ProbeSession:
-    """Drives turns, barge-ins, /v2/audio roundtrips, and 24 kHz -> 48 kHz resampling."""
+    """Drives turns, barge-ins, /v2/audio roundtrips, wire validation, and playback resampling."""
 
     def __init__(
         self,
@@ -1466,12 +1794,18 @@ class _ProbeSession:
         mode: str,
         idle_turn_end_seconds: float | None,
         turn_timeout_seconds: float,
+        vad_silence_duration_ms: int = DEFAULT_VAD_SILENCE_DURATION_MS,
+        frame_pacing_seconds: float = 0.0,
+        input_frames: Sequence[bytes] | None = None,
     ) -> None:
         self.websocket = websocket
         self.config = config
         self.mode = mode
         self.idle_turn_end_seconds = idle_turn_end_seconds
         self.turn_timeout_seconds = turn_timeout_seconds
+        self.vad_silence_duration_ms = vad_silence_duration_ms
+        self.frame_pacing_seconds = frame_pacing_seconds
+        self.input_frames = list(input_frames) if input_frames else None
         self.queue: BoundedAudioQueue[bytes] = BoundedAudioQueue(
             max_frames=DEFAULT_QUEUE_MAX_FRAMES
         )
@@ -1479,11 +1813,13 @@ class _ProbeSession:
         self.drain_gate.set()
         self.stats = _SessionStats()
         self._seq = 0
+        self._generation = 0
+        self._active_cancel_event_id: str | None = None
         self._consumer_task: asyncio.Task[None] | None = None
 
     def _next_seq(self) -> int:
         seq = self._seq
-        self._seq += 1
+        self._seq = next_frame_seq(seq)
         return seq
 
     def start_consumer(self) -> None:
@@ -1492,13 +1828,16 @@ class _ProbeSession:
                 self.queue,
                 self.drain_gate,
                 self.stats,
-                src_rate_hz=self.config.downlink_sample_rate_hz,
-                dst_rate_hz=PLAYBACK_SAMPLE_RATE_HZ,
+                src_rate_hz=WIRE_DOWNLINK_SAMPLE_RATE_HZ,
+                dst_rate_hz=self.config.downlink_sample_rate_hz,
             )
         )
 
     async def stop_consumer(self) -> None:
         self.drain_gate.set()
+        # Let the consumer drain frames already queued (it runs without yielding while the
+        # queue is non-empty) before cancelling it.
+        await asyncio.sleep(0)
         task = self._consumer_task
         self._consumer_task = None
         if task is not None and not task.done():
@@ -1506,45 +1845,72 @@ class _ProbeSession:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
-    async def run_turn(self, turn_index: int, *, barge_in: bool) -> None:
+    async def run_turn(self, turn_index: int, *, barge_in: bool) -> _TurnOutcome:
+        outcome = _TurnOutcome(turn_index=turn_index, barge_in=barge_in)
+        self._active_cancel_event_id = None
         if barge_in:
             self.drain_gate.clear()
         try:
             async with asyncio.timeout(self.turn_timeout_seconds):
                 last_uplink_at = await self._send_uplink_utterance(turn_index)
-                await self._receive_turn(
-                    turn_index,
-                    barge_in=barge_in,
-                    last_uplink_at=last_uplink_at,
-                )
-            self.stats.turns_completed += 1
+                await self._receive_turn(outcome, last_uplink_at=last_uplink_at)
+            self._finalize_turn_outcome(outcome)
+            if outcome.ok:
+                self.stats.turns_completed += 1
+                if barge_in:
+                    self.stats.barge_ins_completed += 1
         finally:
             self.drain_gate.set()
+        return outcome
+
+    def _utterance_frames(self, turn_index: int) -> list[bytes]:
+        if self.input_frames is not None:
+            return list(self.input_frames)
+        return _synthetic_speech_frames(self.config.uplink_sample_rate_hz, turn_index)
 
     async def _send_uplink_utterance(self, turn_index: int) -> float:
         stats = self.stats
-        uplink_rate = self.config.uplink_sample_rate_hz
-        frames = _synthetic_speech_frames(uplink_rate, turn_index)
-        frames.append(_silence_frame_pcm16(uplink_rate))
+        local_rate = self.config.uplink_sample_rate_hz
+        frames = self._utterance_frames(turn_index)
+        frames.extend(
+            _silence_frames_pcm16(local_rate, trailing_silence_ms(self.vad_silence_duration_ms))
+        )
         last_sent_at = time.perf_counter()
-        for pcm in frames:
+        for index, local_pcm in enumerate(frames):
             seq = self._next_seq()
-            encoded = encode_uplink_pcm_frame(seq, pcm, sample_rate_hz=uplink_rate)
+            encoded = encode_uplink_pcm_frame(seq, local_pcm, sample_rate_hz=local_rate)
             decoded = decode_audio_frame(encoded)
-            if decoded.frame_type is not AudioFrameType.UPLINK_PCM or decoded.payload != pcm:
+            if (
+                decoded.frame_type is not AudioFrameType.UPLINK_PCM
+                or decoded.payload != local_pcm
+                or decoded.sample_rate_hz != local_rate
+            ):
                 raise AudioFrameError("/v2/audio UPLINK_PCM roundtrip mismatch")
-            await _send_json(self.websocket, build_input_audio_append(decoded.payload))
+            wire_pcm = (
+                local_pcm
+                if local_rate == WIRE_UPLINK_SAMPLE_RATE_HZ
+                else resample_pcm16_mono(local_pcm, local_rate, WIRE_UPLINK_SAMPLE_RATE_HZ)
+            )
+            expected_wire_bytes = (
+                target_sample_count(len(local_pcm) // 2, local_rate, WIRE_UPLINK_SAMPLE_RATE_HZ) * 2
+            )
+            stats.uplink_wire_expected_bytes += expected_wire_bytes
+            if len(wire_pcm) != expected_wire_bytes:
+                stats.uplink_wire_rate_mismatches += 1
+                raise AudioFrameError(
+                    f"uplink wire resample mismatch: {len(wire_pcm)} != {expected_wire_bytes}"
+                )
+            await _send_json(self.websocket, build_input_audio_append(wire_pcm))
             stats.uplink_frames_sent += 1
-            stats.uplink_pcm_bytes_sent += len(pcm)
+            stats.uplink_local_pcm_bytes_sent += len(local_pcm)
+            stats.uplink_wire_pcm_bytes_sent += len(wire_pcm)
             last_sent_at = time.perf_counter()
+            if self.frame_pacing_seconds > 0 and index < len(frames) - 1:
+                await asyncio.sleep(self.frame_pacing_seconds)
         return last_sent_at
 
-    async def _receive_turn(
-        self, turn_index: int, *, barge_in: bool, last_uplink_at: float
-    ) -> None:
+    async def _receive_turn(self, outcome: _TurnOutcome, *, last_uplink_at: float) -> None:
         stats = self.stats
-        got_audio = False
-        barge_in_done = False
         deltas_received = 0
         last_activity = time.perf_counter()
         while True:
@@ -1552,7 +1918,7 @@ class _ProbeSession:
                 self.websocket,
                 timeout_seconds=self.turn_timeout_seconds,
                 idle_seconds=self.idle_turn_end_seconds,
-                got_audio=got_audio,
+                got_audio=outcome.got_audio,
                 last_activity=last_activity,
             )
             if event is None:
@@ -1563,31 +1929,38 @@ class _ProbeSession:
                     raise QwenProtocolError(
                         "session.output_audio.delta parsed without audio payload"
                     )
-                if barge_in_done:
+                if outcome.barge_in_triggered:
+                    outcome.stray_frames_after_barge_in += 1
                     stats.late_frames_after_barge_in += 1
                     continue
-                if not got_audio:
-                    got_audio = True
+                if not outcome.got_audio:
+                    outcome.got_audio = True
                     stats.first_audio_latency_samples.append((now - last_uplink_at) * 1000.0)
-                self._enqueue_downlink(event.audio_pcm16)
+                pcm_bytes = self._accept_downlink(event)
+                outcome.audio_frames += 1
+                outcome.audio_bytes += pcm_bytes
                 last_activity = now
                 deltas_received += 1
-                if barge_in and deltas_received >= BARGE_IN_AFTER_DELTAS:
-                    barge_in_done = True
-                    await self._trigger_barge_in()
+                if outcome.barge_in and deltas_received >= BARGE_IN_AFTER_DELTAS:
+                    outcome.barge_in_triggered = True
+                    outcome.barge_in_flushed_frames = await self._trigger_barge_in()
             elif event.kind is ServerEventKind.RESPONSE_DONE:
+                outcome.response_status = event.response_status
                 break
             elif event.kind is ServerEventKind.ERROR:
                 stats.error_events += 1
-                if barge_in_done and self.mode == "live":
+                if self._is_tolerated_cancel_error(event):
                     stats.tolerated_cancel_errors += 1
+                    outcome.tolerated_cancel_error = True
                     continue
+                stats.fatal_error_events += 1
                 raise QwenProtocolError(f"server error {event.error_code}: {event.error_message}")
-            elif event.kind in (
-                ServerEventKind.INPUT_TRANSCRIPT_DELTA,
-                ServerEventKind.OUTPUT_TRANSCRIPT_DELTA,
-            ):
-                stats.transcript_deltas += 1
+            elif event.kind is ServerEventKind.INPUT_TRANSCRIPT_DELTA:
+                stats.input_transcript_deltas += 1
+                last_activity = now
+            elif event.kind is ServerEventKind.OUTPUT_TRANSCRIPT_DELTA:
+                stats.output_transcript_deltas += 1
+                outcome.output_transcript_deltas += 1
                 last_activity = now
             elif event.kind is ServerEventKind.SPEECH_STARTED:
                 stats.speech_started_events += 1
@@ -1595,28 +1968,68 @@ class _ProbeSession:
                 stats.speech_stopped_events += 1
             elif event.kind is ServerEventKind.SESSION_CLOSED:
                 raise QwenProtocolError(
-                    f"session closed unexpectedly during turn {turn_index}: {event.close_reason}"
+                    f"session closed unexpectedly during turn {outcome.turn_index}: "
+                    f"{event.close_reason}"
                 )
 
-    def _enqueue_downlink(self, pcm24k: bytes) -> None:
+    def _is_tolerated_cancel_error(self, event: ServerEvent) -> bool:
+        if self.mode != "live":
+            return False
+        if event.error_code not in TOLERATED_CANCEL_ERROR_CODES:
+            return False
+        cancel_id = self._active_cancel_event_id
+        if cancel_id is None:
+            return False
+        return event.error_event_id is None or event.error_event_id == cancel_id
+
+    def _accept_downlink(self, event: ServerEvent) -> int:
         stats = self.stats
+        if event.audio_pcm16 is None:
+            raise QwenProtocolError("session.output_audio.delta parsed without audio payload")
+        pcm = event.audio_pcm16
+        if not pcm or len(pcm) % 2 != 0:
+            raise QwenProtocolError(
+                "session.output_audio.delta payload must be non-empty even-length PCM16"
+            )
+        implied_rate = _implied_wire_sample_rate(pcm, event.start_ms, event.end_ms)
+        if implied_rate is None:
+            raise QwenProtocolError(
+                "session.output_audio.delta is missing start_ms/end_ms; cannot validate "
+                f"the {WIRE_DOWNLINK_SAMPLE_RATE_HZ} Hz wire sample rate"
+            )
+        low = WIRE_DOWNLINK_SAMPLE_RATE_HZ * (1.0 - DOWNLINK_WIRE_RATE_TOLERANCE)
+        high = WIRE_DOWNLINK_SAMPLE_RATE_HZ * (1.0 + DOWNLINK_WIRE_RATE_TOLERANCE)
+        if not low <= implied_rate <= high:
+            stats.downlink_wire_rate_mismatches += 1
+            raise QwenProtocolError(
+                "session.output_audio.delta wire rate validation failed: implied "
+                f"{implied_rate:.0f} Hz, expected {WIRE_DOWNLINK_SAMPLE_RATE_HZ} Hz"
+            )
+        stats.downlink_wire_frames_validated += 1
         seq = self._next_seq()
         encoded = encode_downlink_pcm_frame(
-            seq, pcm24k, sample_rate_hz=self.config.downlink_sample_rate_hz
+            seq, pcm, sample_rate_hz=WIRE_DOWNLINK_SAMPLE_RATE_HZ
         )
         decoded = decode_audio_frame(encoded)
-        if decoded.frame_type is not AudioFrameType.DOWNLINK_PCM or decoded.payload != pcm24k:
+        if (
+            decoded.frame_type is not AudioFrameType.DOWNLINK_PCM
+            or decoded.payload != pcm
+            or decoded.sample_rate_hz != WIRE_DOWNLINK_SAMPLE_RATE_HZ
+            or decoded.channels != 1
+        ):
             raise AudioFrameError("/v2/audio DOWNLINK_PCM roundtrip mismatch")
-        if decoded.sample_rate_hz != self.config.downlink_sample_rate_hz or decoded.channels != 1:
-            raise AudioFrameError("/v2/audio DOWNLINK_PCM header mismatch")
         self.queue.put_nowait(decoded.payload)
         stats.downlink_frames_received += 1
-        stats.downlink_pcm_bytes_received += len(decoded.payload)
+        stats.downlink_wire_pcm_bytes += len(decoded.payload)
+        return len(decoded.payload)
 
-    async def _trigger_barge_in(self) -> None:
+    async def _trigger_barge_in(self) -> int:
         stats = self.stats
-        t0 = time.perf_counter()
-        await _send_json(self.websocket, build_response_cancel())
+        t_trigger = time.perf_counter()
+        # 1) Invalidate the old playback generation and drain buffered audio synchronously,
+        #    before any network await can delay the local flush.
+        self._generation += 1
+        flushed = self.queue.flush()
         flush_seq = self._next_seq()
         flush_encoded = encode_flush_playback_frame(flush_seq)
         flush_decoded = decode_audio_frame(flush_encoded)
@@ -1625,15 +2038,69 @@ class _ProbeSession:
             or flush_decoded.payload != b""
         ):
             raise AudioFrameError("/v2/audio FLUSH_PLAYBACK roundtrip mismatch")
-        t_flush_start = time.perf_counter()
-        flushed = self.queue.flush()
-        t_flush_end = time.perf_counter()
-        t1 = time.perf_counter()
-        stats.queue_flush_latency_samples.append((t_flush_end - t_flush_start) * 1000.0)
-        stats.barge_in_latency_samples.append((t1 - t0) * 1000.0)
+        t_flushed = time.perf_counter()
+        stats.barge_in_flush_latency_samples.append((t_flushed - t_trigger) * 1000.0)
         stats.flushed_frames_total += flushed
-        stats.barge_ins_completed += 1
         self.drain_gate.set()
+        # 2) Only afterwards send the best-effort server-side cancel compatibility event.
+        cancel_event = build_response_cancel()
+        raw_cancel_id = cancel_event.get("event_id")
+        self._active_cancel_event_id = raw_cancel_id if isinstance(raw_cancel_id, str) else None
+        t_send_start = time.perf_counter()
+        await _send_json(self.websocket, cancel_event)
+        t_sent = time.perf_counter()
+        stats.barge_in_cancel_send_latency_samples.append((t_sent - t_send_start) * 1000.0)
+        stats.barge_in_total_latency_samples.append((t_sent - t_trigger) * 1000.0)
+        return flushed
+
+    def _finalize_turn_outcome(self, outcome: _TurnOutcome) -> None:
+        if outcome.barge_in:
+            if not outcome.barge_in_triggered:
+                outcome.ok = False
+                outcome.failure_reason = "barge-in not triggered before response ended"
+            elif outcome.response_status not in ("cancelled", None):
+                outcome.ok = False
+                outcome.failure_reason = (
+                    f"server did not cancel response (status={outcome.response_status})"
+                )
+            elif outcome.response_status is None and not outcome.tolerated_cancel_error:
+                outcome.ok = False
+                outcome.failure_reason = "response ended without cancel confirmation"
+            elif outcome.stray_frames_after_barge_in > MAX_STRAY_FRAMES_AFTER_BARGE_IN:
+                outcome.ok = False
+                outcome.failure_reason = (
+                    f"too many stray frames after cancel: {outcome.stray_frames_after_barge_in}"
+                )
+            elif outcome.audio_frames < 1:
+                outcome.ok = False
+                outcome.failure_reason = "no downlink audio before barge-in"
+            else:
+                outcome.ok = True
+        elif outcome.response_status == "failed":
+            outcome.ok = False
+            outcome.failure_reason = "response.done status=failed"
+        elif outcome.response_status == "cancelled":
+            outcome.ok = False
+            outcome.failure_reason = "response cancelled without barge-in"
+        elif outcome.response_status not in ("completed", None):
+            outcome.ok = False
+            outcome.failure_reason = f"unexpected response status={outcome.response_status}"
+        elif self.mode == "mock" and outcome.response_status != "completed":
+            outcome.ok = False
+            outcome.failure_reason = "missing response.done status=completed"
+        elif outcome.audio_frames < 1 or outcome.audio_bytes <= 0:
+            outcome.ok = False
+            outcome.failure_reason = "no downlink audio received"
+        elif outcome.output_transcript_deltas < 1:
+            outcome.ok = False
+            outcome.failure_reason = "no output transcript delta received"
+        else:
+            outcome.ok = True
+        if not outcome.ok:
+            self.stats.turns_failed += 1
+            self.stats.turn_failures.append(
+                f"turn {outcome.turn_index + 1}: {outcome.failure_reason}"
+            )
 
 
 async def _close_session(websocket: ClientConnection) -> None:
@@ -1653,24 +2120,41 @@ async def _close_session(websocket: ClientConnection) -> None:
 def _build_checks(stats: _SessionStats, *, turns: int, barge_ins: int) -> dict[str, bool]:
     return {
         "handshake_ok": True,
-        "turns_completed": stats.turns_completed == turns,
+        "turns_completed": stats.turns_completed == turns and stats.turns_failed == 0,
         "barge_ins_completed": stats.barge_ins_completed == barge_ins,
-        "downlink_24k_decoded": (
+        "first_audio_latency_sampled_per_turn": (
+            len(stats.first_audio_latency_samples) == turns
+        ),
+        "uplink_wire_16k_ok": (
+            stats.uplink_frames_sent > 0
+            and stats.uplink_wire_pcm_bytes_sent == stats.uplink_wire_expected_bytes
+            and stats.uplink_wire_rate_mismatches == 0
+        ),
+        "downlink_wire_24k_ok": (
             stats.downlink_frames_received > 0
-            and stats.downlink_pcm_bytes_received > 0
-            and stats.downlink_pcm_bytes_received % 2 == 0
+            and stats.downlink_wire_frames_validated == stats.downlink_frames_received
+            and stats.downlink_wire_rate_mismatches == 0
+            and stats.downlink_wire_pcm_bytes > 0
+            and stats.downlink_wire_pcm_bytes % 2 == 0
         ),
-        "resample_24k_to_48k_ok": (
-            stats.resampled_input_bytes > 0
-            and stats.resampled_output_bytes == stats.resampled_expected_bytes
-            and stats.resample_length_mismatches == 0
+        "playback_resample_ok": (
+            stats.playback_input_bytes > 0
+            and stats.playback_output_bytes == stats.playback_expected_bytes
+            and stats.playback_length_mismatches == 0
         ),
-        "queue_flush_under_5ms": all(
-            value < BARGE_IN_FLUSH_BUDGET_MS for value in stats.queue_flush_latency_samples
+        "queue_flush_under_5ms": (
+            len(stats.barge_in_flush_latency_samples) == barge_ins
+            and all(
+                value < BARGE_IN_FLUSH_BUDGET_MS
+                for value in stats.barge_in_flush_latency_samples
+            )
         ),
         "barge_in_flushed_buffered_audio": barge_ins == 0 or stats.flushed_frames_total > 0,
-        "no_fatal_protocol_errors": stats.error_events == stats.tolerated_cancel_errors,
-        "transcripts_received": stats.transcript_deltas > 0,
+        "no_fatal_protocol_errors": (
+            stats.fatal_error_events == 0
+            and stats.error_events == stats.tolerated_cancel_errors
+        ),
+        "transcripts_received": stats.output_transcript_deltas >= max(0, turns - barge_ins),
     }
 
 
@@ -1679,6 +2163,7 @@ def _build_report(
     mode: str,
     config: QwenLiveProbeConfig,
     wss_url: str,
+    handshake: _HandshakeInfo | None,
     turns_requested: int,
     barge_ins_requested: int,
     stats: _SessionStats,
@@ -1687,26 +2172,39 @@ def _build_report(
     notes: list[str],
     error: str | None,
 ) -> ProbeReport:
-    secrets = config.secret_values()
+    session_id: str | None = None
+    if handshake is not None:
+        session_id = handshake.updated_session_id or handshake.created_session_id
     return ProbeReport(
         mode=mode,
         ok=error is None and all(checks.values()),
-        wss_url=redact_text(wss_url, secrets),
-        session_model=config.session_model,
-        uplink_sample_rate_hz=config.uplink_sample_rate_hz,
-        downlink_sample_rate_hz=config.downlink_sample_rate_hz,
+        wss_url=wss_url,
+        service_model=QWEN_AUDIO_SERVICE_MODEL,
+        requested_session_model=config.session_model,
+        effective_session_model=(
+            handshake.effective_session_model if handshake is not None else None
+        ),
+        session_id=session_id,
+        uplink_local_sample_rate_hz=config.uplink_sample_rate_hz,
+        uplink_wire_sample_rate_hz=WIRE_UPLINK_SAMPLE_RATE_HZ,
+        downlink_local_sample_rate_hz=config.downlink_sample_rate_hz,
+        downlink_wire_sample_rate_hz=WIRE_DOWNLINK_SAMPLE_RATE_HZ,
         turns_requested=turns_requested,
         turns_completed=stats.turns_completed,
+        turns_failed=stats.turns_failed,
         barge_ins_requested=barge_ins_requested,
         barge_ins_completed=stats.barge_ins_completed,
         uplink_frames_sent=stats.uplink_frames_sent,
-        uplink_pcm_bytes_sent=stats.uplink_pcm_bytes_sent,
+        uplink_local_pcm_bytes_sent=stats.uplink_local_pcm_bytes_sent,
+        uplink_wire_pcm_bytes_sent=stats.uplink_wire_pcm_bytes_sent,
         downlink_frames_received=stats.downlink_frames_received,
-        downlink_pcm_bytes_received=stats.downlink_pcm_bytes_received,
-        resampled_input_bytes=stats.resampled_input_bytes,
-        resampled_output_bytes=stats.resampled_output_bytes,
+        downlink_wire_pcm_bytes_received=stats.downlink_wire_pcm_bytes,
+        downlink_wire_rate_validated_frames=stats.downlink_wire_frames_validated,
+        playback_resample_input_bytes=stats.playback_input_bytes,
+        playback_resample_output_bytes=stats.playback_output_bytes,
         late_frames_after_barge_in=stats.late_frames_after_barge_in,
-        transcript_deltas=stats.transcript_deltas,
+        input_transcript_deltas=stats.input_transcript_deltas,
+        output_transcript_deltas=stats.output_transcript_deltas,
         error_events=stats.error_events,
         tolerated_cancel_errors=stats.tolerated_cancel_errors,
         speech_started_events=stats.speech_started_events,
@@ -1717,11 +2215,16 @@ def _build_report(
             queue.flushed_frames if queue is not None else stats.flushed_frames_total
         ),
         first_audio_latency_ms=summarize_latencies_ms(stats.first_audio_latency_samples),
-        barge_in_latency_ms=summarize_latencies_ms(stats.barge_in_latency_samples),
-        queue_flush_latency_ms=summarize_latencies_ms(stats.queue_flush_latency_samples),
+        barge_in_flush_latency_ms=summarize_latencies_ms(stats.barge_in_flush_latency_samples),
+        barge_in_cancel_send_latency_ms=summarize_latencies_ms(
+            stats.barge_in_cancel_send_latency_samples
+        ),
+        barge_in_total_latency_ms=summarize_latencies_ms(stats.barge_in_total_latency_samples),
         checks=checks,
+        turn_failures=list(stats.turn_failures),
         error=error,
-        notes=notes,
+        notes=list(notes),
+        redaction_secrets=config.secret_values(),
     )
 
 
@@ -1735,6 +2238,9 @@ async def _run_probe_session(
     headers: Mapping[str, str],
     turn_timeout_seconds: float,
     idle_turn_end_seconds: float | None,
+    vad_silence_duration_ms: int = DEFAULT_VAD_SILENCE_DURATION_MS,
+    frame_pacing_seconds: float = 0.0,
+    input_frames: Sequence[bytes] | None = None,
 ) -> ProbeReport:
     if turns < 1:
         raise ValueError("turns must be >= 1")
@@ -1742,6 +2248,7 @@ async def _run_probe_session(
     notes: list[str] = []
     stats = _SessionStats()
     queue: BoundedAudioQueue[bytes] | None = None
+    handshake: _HandshakeInfo | None = None
     barge_ins = len(barge_in_turns)
     try:
         async with connect(
@@ -1751,8 +2258,11 @@ async def _run_probe_session(
             open_timeout=min(turn_timeout_seconds, 15.0),
             max_size=16 * 1024 * 1024,
         ) as websocket:
-            created_session_id, updated_session_id = await _perform_handshake(
-                websocket, config, timeout_seconds=turn_timeout_seconds
+            handshake = await _perform_handshake(
+                websocket,
+                config,
+                vad_silence_duration_ms=vad_silence_duration_ms,
+                timeout_seconds=turn_timeout_seconds,
             )
             session = _ProbeSession(
                 websocket,
@@ -1760,6 +2270,9 @@ async def _run_probe_session(
                 mode=mode,
                 idle_turn_end_seconds=idle_turn_end_seconds,
                 turn_timeout_seconds=turn_timeout_seconds,
+                vad_silence_duration_ms=vad_silence_duration_ms,
+                frame_pacing_seconds=frame_pacing_seconds,
+                input_frames=input_frames,
             )
             stats = session.stats
             queue = session.queue
@@ -1772,17 +2285,27 @@ async def _run_probe_session(
             await _close_session(websocket)
         checks = _build_checks(stats, turns=turns, barge_ins=barge_ins)
         notes.append(
-            f"handshake session.created id={created_session_id}; "
-            f"session.updated id={updated_session_id}"
+            f"handshake session.created id={handshake.created_session_id}; "
+            f"session.updated id={handshake.updated_session_id}; "
+            f"effective session.model={handshake.effective_session_model}"
         )
         notes.append(
             "first_audio latency = last uplink append -> first 24kHz output_audio.delta; "
-            "queue_flush latency = synchronous BoundedAudioQueue.flush() during barge-in"
+            "barge_in_flush latency = trigger -> local playback buffer cleared "
+            "(synchronous, before cancel send); barge_in_cancel_send = network cancel send"
+        )
+        notes.append(
+            f"wire contract: uplink {WIRE_UPLINK_SAMPLE_RATE_HZ} Hz / downlink "
+            f"{WIRE_DOWNLINK_SAMPLE_RATE_HZ} Hz PCM16 mono; local rates: uplink "
+            f"{config.uplink_sample_rate_hz} Hz / downlink {config.downlink_sample_rate_hz} Hz; "
+            f"trailing silence {trailing_silence_ms(vad_silence_duration_ms)} ms "
+            f"(VAD silence {vad_silence_duration_ms} ms)"
         )
         return _build_report(
             mode=mode,
             config=config,
             wss_url=wss_url,
+            handshake=handshake,
             turns_requested=turns,
             barge_ins_requested=barge_ins,
             stats=stats,
@@ -1798,6 +2321,7 @@ async def _run_probe_session(
             mode=mode,
             config=config,
             wss_url=wss_url,
+            handshake=handshake,
             turns_requested=turns,
             barge_ins_requested=barge_ins,
             stats=stats,
@@ -1835,6 +2359,7 @@ async def run_mock_probe(
     barge_ins: int = 3,
     mock_config: MockQwenServerConfig | None = None,
     turn_timeout_seconds: float = 10.0,
+    vad_silence_duration_ms: int = DEFAULT_VAD_SILENCE_DURATION_MS,
 ) -> ProbeReport:
     """Run the full probe against an in-process loopback mock Qwen-Audio-Live server."""
     barge_in_turns = choose_barge_in_turns(turns, barge_ins)
@@ -1848,7 +2373,7 @@ async def run_mock_probe(
             wss_url=url,
             session_model=DEFAULT_SESSION_MODEL,
             uplink_sample_rate_hz=DEFAULT_UPLINK_SAMPLE_RATE_HZ,
-            downlink_sample_rate_hz=DEFAULT_DOWNLINK_SAMPLE_RATE_HZ,
+            downlink_sample_rate_hz=PLAYBACK_SAMPLE_RATE_HZ,
         )
         report = await _run_probe_session(
             mode="mock",
@@ -1859,6 +2384,8 @@ async def run_mock_probe(
             headers=build_auth_headers(config),
             turn_timeout_seconds=turn_timeout_seconds,
             idle_turn_end_seconds=None,
+            vad_silence_duration_ms=vad_silence_duration_ms,
+            frame_pacing_seconds=0.0,
         )
         report.notes.append(
             f"mock server: connections={server_state.connections}, "
@@ -1877,12 +2404,20 @@ async def run_live_probe(
     barge_ins: int = 3,
     turn_timeout_seconds: float = 30.0,
     idle_turn_end_seconds: float | None = 1.0,
+    vad_silence_duration_ms: int = DEFAULT_VAD_SILENCE_DURATION_MS,
+    frame_pacing_seconds: float = LIVE_FRAME_PACING_SECONDS,
+    input_pcm_path: Path | None = None,
 ) -> ProbeReport:
     """Run the probe against the real workspace-scoped Qwen-Audio-Live WSS endpoint."""
     resolved = config if config is not None else QwenLiveProbeConfig()
     resolved.require_live_credentials()
     wss_url = resolved.resolved_wss_url()
     barge_in_turns = choose_barge_in_turns(turns, barge_ins)
+    input_frames = (
+        _load_pcm16_frames(input_pcm_path, resolved.uplink_sample_rate_hz)
+        if input_pcm_path is not None
+        else None
+    )
     return await _run_probe_session(
         mode="live",
         config=resolved,
@@ -1892,6 +2427,9 @@ async def run_live_probe(
         headers=build_auth_headers(resolved),
         turn_timeout_seconds=turn_timeout_seconds,
         idle_turn_end_seconds=idle_turn_end_seconds,
+        vad_silence_duration_ms=vad_silence_duration_ms,
+        frame_pacing_seconds=frame_pacing_seconds,
+        input_frames=input_frames,
     )
 
 
@@ -1932,6 +2470,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="per-turn timeout override in seconds",
     )
+    parser.add_argument(
+        "--input-pcm",
+        type=Path,
+        default=None,
+        help="live only: raw mono PCM16LE recording at the configured uplink rate",
+    )
     return parser
 
 
@@ -1949,6 +2493,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--turns must be >= 1 and 0 <= --barge-ins <= --turns")
 
     if args.mock:
+        if args.input_pcm is not None:
+            parser.error("--input-pcm is only supported with --live")
         timeout_mock = float(args.timeout_seconds) if args.timeout_seconds is not None else 10.0
         report = asyncio.run(
             run_mock_probe(turns=turns, barge_ins=barge_ins, turn_timeout_seconds=timeout_mock)
@@ -1974,12 +2520,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 turns=turns,
                 barge_ins=barge_ins,
                 turn_timeout_seconds=timeout_live,
+                input_pcm_path=args.input_pcm,
             )
         )
     except MissingCredentialsError as exc:
         _print_error_report("live", redact_text(str(exc), config.secret_values()))
         return 2
-    except QwenLiveProbeError as exc:
+    except (QwenLiveProbeError, ValueError) as exc:
         _print_error_report("live", redact_text(str(exc), config.secret_values()))
         return 1
     print(report.to_json())
