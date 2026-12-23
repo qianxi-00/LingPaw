@@ -1,0 +1,505 @@
+"""Offline safety and execution gates for the restricted tool interpreter."""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+import threading
+import time
+from collections.abc import Iterator
+from concurrent.futures import Future
+from contextlib import contextmanager
+from typing import Any
+
+import pytest
+
+from lingpaw.core.ptc import (
+    FatalPolicyError,
+    PTCQuotaConfig,
+    PTCStaticValidator,
+    RestrictedPTCRunner,
+    StopAbortedError,
+    ToolDescriptor,
+    ToolResult,
+    sanitize_tool_return,
+)
+from lingpaw.safety.stop_signal import StopSignal
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import os",
+        "from sys import path",
+        "def work(): pass",
+        "class Thing: pass",
+        "try:\n    run()\nexcept: pass",
+        "while True: break",
+        "with obj: pass",
+        "raise error",
+        "del value",
+        "global name",
+        "lambda: 1",
+        "[num for num in items]",
+        "{num for num in items}",
+        "{num: num for num in items}",
+        "(num for num in items)",
+        "await action()",
+        "yield 1",
+        "val = 2 ** 3",
+        "val = 1 << 2",
+        "val **= 2",
+        "val <<= 2",
+        "_private = 1",
+        "ctx._hidden()",
+        "ctx.read(_key=1)",
+        "ctx.read(**opts)",
+        "ctx.read(*args)",
+        "ctx.read(name=1, name=2)",
+        "value = ctx",
+        "value = ctx.read",
+        "ctx.read().attr",
+        "other.read()",
+        "ctx.inner.read()",
+        "ctx.read()()",
+        "open('path')",
+        "getattr(ctx, 'read')",
+        "ctx = 1",
+        "len = 1",
+        "alias = max",
+        "obj[0] = 5",
+        "one = two = 1",
+        "one, (two, num) = val",
+        "break",
+        "continue",
+        "for idx in []:\n    break\nelse:\n    ctx.done('no')",
+        "f'{data[0]}'",
+        "f'{data.attr}'",
+        "f'{ctx.read()}'",
+        "f'{num + 1}'",
+        "f'{num:{width}}'",
+        "f'{num:{obj.width}}'",
+        "f'{num:999999999}'",
+        "f'{num!r}'",
+        "1e999",
+        "1j",
+        "{**opts}",
+        "val = (",
+        "ctx.read()\x00",
+        "if True: pass",
+    ],
+)
+def test_preflight_rejects_unsafe_syntax_even_in_dead_code(source: str) -> None:
+    with pytest.raises(FatalPolicyError):
+        PTCStaticValidator().validate(source)
+
+
+def test_utf8_byte_limit_precedes_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    validator = PTCStaticValidator()
+    validator.validate("#" * 8192)
+    monkeypatch.setattr(ast, "parse", lambda *_args, **_kwargs: pytest.fail("oversized text"))
+    with pytest.raises(FatalPolicyError, match="source_too_large"):
+        validator.validate("#" + "字" * 2731)
+
+
+@pytest.mark.parametrize(
+    ("source", "code"),
+    [
+        ("1\n" * 150, "node_limit"),
+        ("-" * 7 + "1", "depth_limit"),
+        (repr("a" * 4097), "literal_limit"),
+        (repr(b"a" * 4097), "literal_limit"),
+        ("1000000001", "integer_limit"),
+    ],
+)
+def test_default_static_limits(source: str, code: str) -> None:
+    with pytest.raises(FatalPolicyError, match=code):
+        PTCStaticValidator().validate(source)
+
+
+def test_container_literal_and_inclusive_thresholds() -> None:
+    validator = PTCStaticValidator(PTCQuotaConfig(max_literal_len=2))
+    validator.validate("items = [1, 2]\npair = ('ab', 1)\nopts = {'ab': 1, 'cd': 2}")
+    for text in ("[1,2,3]", "(1,2,3)", "{'a': 1, 'b': 2, 'c': 3}"):
+        with pytest.raises(FatalPolicyError):
+            validator.validate(text)
+    PTCStaticValidator().validate("-" * 6 + "1\n" + repr("a" * 4096))
+
+
+def test_entire_script_checked_before_first_dispatch() -> None:
+    called: list[str] = []
+    runner = RestrictedPTCRunner({"probe": ToolDescriptor("probe", called.append, "read_only")})
+    result = runner.run("ctx.probe('first')\nif False: ctx.unknown()")
+    assert result.aborted_reason == "unknown_tool"
+    assert not called and result.fuel_used == 0
+
+
+@pytest.mark.parametrize(
+    ("source", "reason"),
+    [
+        ("part='a'\nfor idx in range(16):\n    part += part", "string_limit"),
+        ("part=[1]\nfor idx in range(16):\n    part += part", "sequence_limit"),
+        ("'a' + 'b' * 4096", "string_limit"),
+        ("(1,) * 1000000000", "sequence_limit"),
+        ("1000000000 * 's'", "string_limit"),
+        ("-1000000000 - 1", "integer_limit"),
+        ("value = 50000\nvalue *= value", "integer_limit"),
+        ("round(10, -1000000000)", "precision_limit"),
+        ("1e300 * 1e300", "nonfinite_float"),
+        ("'%999999999s' % 'a'", "invalid_sequence_operation"),
+        ("count = 17\nfor idx in range(count): break", "loop_limit"),
+        ("for idx in [1] * 17: break", "loop_limit"),
+        ("for idx in 'ab': break", "loop_limit"),
+        ("for idx in range(1,3): break", "invalid_range"),
+        ("val = [0] * 4096\nlarge = [val] * 4096", "value_complexity"),
+        ("1 / 0", "invalid_operation"),
+        ("ctx.sleep_ms(49)", "sleep_bounds"),
+        ("ctx.sleep_ms(2501)", "sleep_bounds"),
+        ("ctx.sleep_ms(True)", "sleep_bounds"),
+        ("text='a'*4096\nctx.done(f'{text}!')", "string_limit"),
+    ],
+)
+def test_runtime_bounds_terminate_before_next_statement(source: str, reason: str) -> None:
+    report = RestrictedPTCRunner().run(source + "\nctx.done('unreachable')")
+    assert not report.ok and report.aborted_reason == reason
+    assert not report.done_summary and json.loads(report.compact_receipt)["code"] == reason
+
+
+def test_valid_control_flow_and_all_pure_builtins() -> None:
+    report = RestrictedPTCRunner().run("""
+values = [2, 4, 6, 8]
+total = 0
+for index, value in enumerate(values):
+    if index == 0: continue
+    if index > 2: break
+    total += value
+small, big = min(values), max(values)
+size = len(range(16))
+number = round(abs(-3.125), 2)
+flags = {"one": any([False, True]), "all": all([True, True])}
+if flags["one"] and flags["all"] and small < big < total:
+    ctx.done(f"{total}:{size}:{number:.2f}:{1}")
+ctx.done("not reached")
+""")
+    assert report.ok and report.done_summary == "10:16:3.12:1"
+    assert report.tool_trace == ("done",)
+
+
+def test_statement_and_tool_fuel_are_distinct_and_reset_per_run() -> None:
+    runner = RestrictedPTCRunner(quota=PTCQuotaConfig(max_statement_steps=3))
+    for _ in range(2):
+        report = runner.run("total = 1\nctx.done('ok')")
+        assert report.ok and report.fuel_used == 3 and report.statements_executed == 2
+    report = runner.run("total = 1\ntotal += 1\nctx.done('over')")
+    assert report.aborted_reason == "fuel_exhausted" and report.statements_executed == 3
+    assert not report.tool_trace
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        object(),
+        ValueError(),
+        lambda: None,
+        {1: 0},
+        10**9 + 1,
+        -(10**9 + 1),
+        float("nan"),
+        float("inf"),
+        "a" * 4097,
+        [0] * 257,
+        tuple(range(257)),
+        {str(num): num for num in range(129)},
+        {"nested": (1, [object()])},
+        {"x" * 4097: True},
+        ToolResult(ok=True),
+    ],
+)
+def test_sanitizer_rejects_unsafe_values(value: object) -> None:
+    with pytest.raises(FatalPolicyError):
+        sanitize_tool_return(value)
+
+
+def test_sanitizer_enforces_exact_types_depth_and_defensive_copies() -> None:
+    class Impostor(list[Any]):
+        pass
+
+    cycle: list[Any] = []
+    cycle.append(cycle)
+    for value in (cycle, Impostor()):
+        with pytest.raises(FatalPolicyError):
+            sanitize_tool_return(value)
+    payload = {"safe": ([None, True, 10**9, -1.25, "文" * 4096],)}
+    copied = sanitize_tool_return(payload)
+    assert copied == payload and copied["safe"][0] is not payload["safe"][0]
+
+
+def test_business_failure_can_recover_but_bad_host_objects_cannot() -> None:
+    missing = ToolResult(ok=False, code="missing", candidates=("next",))
+    runner = RestrictedPTCRunner(
+        {
+            "lookup": ToolDescriptor("lookup", lambda: missing, "read_only"),
+            "bad": ToolDescriptor("bad", lambda: ToolResult(ok=True, data=object()), "read_only"),
+        }
+    )
+    report = runner.run("""
+result = ctx.lookup()
+if not result["ok"]:
+    ctx.done(result["candidates"][0])
+ctx.bad()
+""")
+    assert report.ok and report.read_calls == 1 and report.done_summary == "next"
+    report = runner.run("ctx.bad()\nctx.done('unsafe')")
+    assert not report.ok and report.aborted_reason == "unsanitized_value"
+    assert not report.done_summary
+
+
+def test_shadow_mode_never_invokes_real_hooks_or_handlers_and_enforces_quotas() -> None:
+    def forbidden(*_args: Any) -> Any:
+        pytest.fail("shadow call reached a host hook")
+
+    runner = RestrictedPTCRunner(
+        {
+            "pointer_click": ToolDescriptor(
+                "pointer_click", forbidden, "idempotent_nav", forbidden
+            ),
+            "read": ToolDescriptor("read", forbidden, "read_only"),
+        },
+        shadow_mode=True,
+        pre_dispatch_guard=forbidden,
+        confirm_callback=forbidden,
+        physical_lease_factory=forbidden,
+    )
+    report = runner.run("ctx.pointer_click(1)\nctx.read()\nctx.sleep_ms(2500)\nctx.done('ok')")
+    assert report.shadow_mode and report.ok and report.elapsed_ms < 1000
+    assert report.tool_trace == ("pointer_click", "read", "sleep_ms", "done")
+    assert report.write_calls == report.read_calls == 1
+    reads = runner.run("ctx.read()\n" * 25)
+    writes = runner.run("ctx.pointer_click()\n" * 13)
+    assert reads.aborted_reason == "read_quota" and reads.read_calls == 24
+    assert writes.aborted_reason == "write_quota" and writes.write_calls == 12
+
+
+def test_guard_confirmation_and_lease_are_fail_closed_and_in_order() -> None:
+    events: list[str] = []
+
+    @contextmanager
+    def lease() -> Iterator[None]:
+        events.append("acquire")
+        try:
+            yield
+        finally:
+            events.append("release")
+
+    def authorize(reason: str) -> bool:
+        events.append(reason)
+        return True
+
+    tools = {
+        "pointer_click": ToolDescriptor(
+            "pointer_click",
+            events.append,
+            "side_effect_mutating",
+            lambda target: "confirm:" + target,
+        )
+    }
+    script = "ctx.pointer_click('target')"
+    options: dict[str, Any] = {}
+    for missing, update in [
+        ("confirmation_denied", {"confirm_callback": lambda reason: False}),
+        ("confirmation_denied", {"confirm_callback": authorize}),
+        ("guard_required", {"pre_dispatch_guard": lambda *_args: False}),
+        ("dispatch_denied", {"pre_dispatch_guard": lambda *_args: authorize("guard")}),
+        ("lease_required", {"physical_lease_factory": lease}),
+    ]:
+        assert RestrictedPTCRunner(tools, **options).run(script).aborted_reason == missing
+        assert "target" not in events
+        options.update(update)
+    events.clear()
+    assert RestrictedPTCRunner(tools, **options).run(script).ok
+    assert events == ["confirm:target", "guard", "acquire", "target", "release"]
+
+
+def test_mutating_tool_needs_confirmation_even_without_matcher() -> None:
+    runner = RestrictedPTCRunner(
+        {
+            "save": ToolDescriptor(
+                "save", lambda: pytest.fail("unconfirmed"), "side_effect_mutating"
+            )
+        },
+        pre_dispatch_guard=lambda *_args: True,
+    )
+    assert runner.run("ctx.save()").aborted_reason == "confirmation_denied"
+
+
+def test_stop_followed_by_reset_never_reauthorizes_in_flight_dispatch() -> None:
+    stop = StopSignal()
+
+    def guard(*_args: Any) -> bool:
+        stop.trigger_stop("handoff")
+        stop.reset_for_new_session()
+        return True
+
+    runner = RestrictedPTCRunner(
+        {"write": ToolDescriptor("write", lambda: pytest.fail("stale write"), "idempotent_nav")},
+        stop_signal=stop,
+        pre_dispatch_guard=guard,
+    )
+    with pytest.raises(StopAbortedError, match="session_changed"):
+        runner.run("ctx.write()")
+    assert runner.last_report is not None and runner.last_report.aborted_reason == "stopped"
+
+
+@pytest.mark.parametrize("blocking_tool", [False, True])
+async def test_preempts_worker_in_under_20ms(
+    monkeypatch: pytest.MonkeyPatch, blocking_tool: bool
+) -> None:
+    signal = StopSignal()
+    entered = threading.Event()
+    pending: Future[None] = Future()
+    real_wait = signal.event.wait
+
+    def wait(timeout: float | None = None) -> bool:
+        assert threading.current_thread().name == "lingpaw-ptc-worker"
+        entered.set()
+        return real_wait(timeout)
+
+    monkeypatch.setattr(signal.event, "wait", wait)
+    runner = RestrictedPTCRunner(
+        {"read": ToolDescriptor("read", lambda: pending, "read_only")}, stop_signal=signal
+    )
+    script = "ctx.read()" if blocking_tool else "ctx.sleep_ms(2500)"
+    running = asyncio.create_task(runner.run_async(script + "\nctx.done('late')"))
+    assert await asyncio.to_thread(entered.wait, 2.0)
+    started = time.perf_counter()
+    signal.trigger_stop("takeover")
+    with pytest.raises(StopAbortedError, match="stop_requested") as stopped:
+        await running
+    assert time.perf_counter() - started < 0.020
+    assert stopped.value.report is runner.last_report and runner.last_report is not None
+    assert not runner.last_report.ok and runner.last_report.aborted_reason == "stopped"
+    assert not blocking_tool or pending.cancelled()
+    assert not issubclass(StopAbortedError, Exception)
+
+
+def test_deadline_and_receipts() -> None:
+    report = RestrictedPTCRunner(quota=PTCQuotaConfig(max_wall_time_s=0.03)).run(
+        "ctx.sleep_ms(2500)"
+    )
+    assert report.aborted_reason == "deadline_exceeded" and report.elapsed_ms < 1000
+    summary = RestrictedPTCRunner().run("ctx.done('界' * 4096)")
+    assert len(summary.done_summary) == 4096 and len(summary.compact_receipt.encode()) <= 80
+    assert json.loads(summary.compact_receipt)["ok"]
+
+
+async def test_stop_releases_physical_lease_and_cancels_pending_action() -> None:
+    entered = threading.Event()
+    released = threading.Event()
+    pending: Future[None] = Future()
+    stop = StopSignal()
+
+    @contextmanager
+    def lease() -> Iterator[None]:
+        try:
+            yield
+        finally:
+            released.set()
+
+    def submit() -> Future[None]:
+        entered.set()
+        return pending
+
+    runner = RestrictedPTCRunner(
+        {"pointer_click": ToolDescriptor("pointer_click", submit, "idempotent_nav")},
+        stop_signal=stop,
+        pre_dispatch_guard=lambda *_args: True,
+        physical_lease_factory=lease,
+    )
+    running = asyncio.create_task(runner.run_async("ctx.pointer_click()"))
+    assert await asyncio.to_thread(entered.wait, 2.0)
+    stop.trigger_stop("takeover")
+    with pytest.raises(StopAbortedError):
+        await running
+    assert released.is_set() and pending.cancelled()
+
+
+async def test_stop_does_not_wait_for_diagnostic_counter_lock() -> None:
+    entered = threading.Event()
+    locked = threading.Event()
+    release = threading.Event()
+    stop = StopSignal()
+    pending: Future[None] = Future()
+
+    def read() -> Future[None]:
+        entered.set()
+        return pending
+
+    def contend() -> None:
+        with stop._counter_lock:
+            stop.event.set()
+            locked.set()
+            release.wait(timeout=0.5)
+
+    runner = RestrictedPTCRunner(
+        {"read": ToolDescriptor("read", read, "read_only")},
+        stop_signal=stop,
+    )
+    running = asyncio.create_task(runner.run_async("ctx.read()"))
+    assert await asyncio.to_thread(entered.wait, 2.0)
+    locker = threading.Thread(target=contend)
+    started = time.perf_counter()
+    locker.start()
+    assert await asyncio.to_thread(locked.wait, 1.0)
+    try:
+        with pytest.raises(StopAbortedError):
+            await running
+        assert time.perf_counter() - started < 0.020
+    finally:
+        release.set()
+        locker.join(timeout=1.0)
+
+
+def test_confirmation_deadline_and_initial_stop_prevent_dispatch() -> None:
+    pending: Future[bool] = Future()
+    stop = StopSignal()
+    runner = RestrictedPTCRunner(
+        {
+            "write": ToolDescriptor(
+                "write", lambda: pytest.fail("must not dispatch"), "side_effect_mutating"
+            )
+        },
+        stop_signal=stop,
+        confirm_callback=lambda reason: pending,
+        quota=PTCQuotaConfig(max_wall_time_s=0.03),
+    )
+    result = runner.run("ctx.write()")
+    assert result.aborted_reason == "deadline_exceeded" and pending.cancelled()
+    stop.trigger_stop("already_stopped")
+    with pytest.raises(StopAbortedError):
+        runner.run("ctx.write()")
+
+
+def test_clock_is_checked_after_dispatch_and_on_each_expression() -> None:
+    now = 1.0
+
+    def read() -> None:
+        nonlocal now
+        now = 100.0
+
+    runner = RestrictedPTCRunner(
+        {"read": ToolDescriptor("read", read, "read_only")},
+        clock=lambda: now,
+    )
+    report = runner.run("ctx.read()\nctx.done('too late')")
+    assert report.aborted_reason == "deadline_exceeded" and not report.done_summary
+
+
+def test_tool_exceptions_are_policy_failures_without_leaking_host_details() -> None:
+    def fail() -> None:
+        raise ValueError("private host data")
+
+    runner = RestrictedPTCRunner({"read": ToolDescriptor("read", fail, "read_only")})
+    report = runner.run("ctx.read()")
+    assert report.aborted_reason == "tool_error"
+    assert "private" not in report.compact_receipt
