@@ -9,6 +9,7 @@ import json
 import logging
 import struct
 import time
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -1240,6 +1241,43 @@ async def test_mock_probe_failed_barge_in_turn_is_not_counted() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("probe_cancel_support", "omit_event_id"), [(False, False), (True, False), (True, True)]
+)
+async def test_rejected_cancel_without_done_never_confirms_barge_in(
+    probe_cancel_support: bool, omit_event_id: bool
+) -> None:
+    mock_config = MockQwenServerConfig(
+        cancel_error_code="unsupported_event",
+        omit_cancel_error_event_id=omit_event_id,
+        honor_cancel=False,
+        emit_response_done=False,
+        output_chunk_count=3,
+    )
+    async with running_mock_qwen_server(mock_config) as (url, state):
+        report = await run_live_probe(
+            _make_config(wss_url=url),
+            turns=2,
+            barge_ins=1,
+            turn_timeout_seconds=3.0,
+            idle_turn_end_seconds=0.1,
+            frame_pacing_seconds=0.0,
+            probe_cancel_support=probe_cancel_support,
+        )
+        assert state.cancels_received == 1
+    assert report.ok is False
+    assert report.turns_completed == 1
+    assert report.turns_failed == 1
+    assert report.barge_ins_completed == 0
+    assert report.checks["barge_ins_completed"] is False
+    if probe_cancel_support and not omit_event_id:
+        assert report.tolerated_cancel_errors == 1
+        assert report.turn_failures == ["turn 2: response ended without cancel confirmation"]
+    else:
+        assert report.tolerated_cancel_errors == 0
+        assert report.error is not None and "unsupported_event" in report.error
+
+
 async def test_live_probe_tolerates_associated_unsupported_cancel_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1262,6 +1300,7 @@ async def test_live_probe_tolerates_associated_unsupported_cancel_error(
             turn_timeout_seconds=5.0,
             idle_turn_end_seconds=None,
             frame_pacing_seconds=0.0,
+            probe_cancel_support=True,
         )
         assert report.ok is True, report.to_dict()
         assert report.barge_ins_completed == 1
@@ -1294,6 +1333,7 @@ async def test_live_probe_fails_on_unrelated_error_after_cancel(
             turn_timeout_seconds=5.0,
             idle_turn_end_seconds=None,
             frame_pacing_seconds=0.0,
+            probe_cancel_support=True,
         )
         assert report.ok is False
         assert report.error is not None
@@ -1327,6 +1367,7 @@ async def test_live_probe_fails_on_mismatched_cancel_error_event_id(
             turn_timeout_seconds=5.0,
             idle_turn_end_seconds=None,
             frame_pacing_seconds=0.0,
+            probe_cancel_support=True,
         )
         assert report.ok is False
         assert report.error is not None
@@ -1438,6 +1479,35 @@ def test_queue_flush_budget_uses_trigger_to_clear_latency() -> None:
 # ---------------------------------------------------------------------------
 # F6: report-wide secret scrubbing
 # ---------------------------------------------------------------------------
+
+
+async def test_report_redacts_session_and_error_echoes_before_serialization() -> None:
+    secret = uuid.uuid4().hex
+    mock_config = MockQwenServerConfig(
+        expected_api_key=secret,
+        echo_auth_in_session_id=True,
+        cancel_error_code="invalid_request_error",
+        cancel_error_message=f"server echoed {secret}",
+        honor_cancel=False,
+    )
+    async with running_mock_qwen_server(mock_config) as (url, _state):
+        report = await run_live_probe(
+            _make_config(api_key=SecretStr(secret), wss_url=url),
+            turns=1,
+            barge_ins=1,
+            frame_pacing_seconds=0.0,
+        )
+    assert report.ok is False
+    assert report.error is not None and f"server echoed {REDACTED}" in report.error
+    assert report.session_id is not None and REDACTED in report.session_id
+    assert secret not in report.session_id
+    assert secret not in repr(report)
+    assert secret not in str(report)
+    assert REDACTED in str(report.notes)
+    assert secret not in str(report.notes)
+    assert REDACTED in str(report.turn_failures)
+    assert secret not in str(report.turn_failures)
+    assert secret not in report.to_json()
 
 
 async def test_report_scrubs_server_echoed_secrets_across_all_fields(
@@ -1702,6 +1772,22 @@ async def test_live_probe_uses_pcm_input_file_and_paces_frames(
         assert report.uplink_frames_sent == 10 + 35
         assert set(state.append_lengths) == {640}
         assert len(state.append_lengths) == 45
+
+
+async def test_default_pacing_interrupts_during_uplink_and_measures_speech_end() -> None:
+    mock_config = MockQwenServerConfig(chunk_delay_seconds=0.01)
+    async with running_mock_qwen_server(mock_config) as (url, state):
+        report = await run_live_probe(
+            _make_config(wss_url=url), turns=1, barge_ins=1, turn_timeout_seconds=5.0
+        )
+        assert state.cancels_received == 1
+        assert 0 < state.appends_at_cancel < state.appends_received == 43
+        expected_ms = (state.first_audio_sent_at - state.last_speech_frame_at) * 1000.0
+    assert report.ok is True, report.to_dict()
+    assert report.barge_ins_completed == 1
+    assert report.first_audio_latency_ms.samples == 1
+    assert expected_ms >= 450.0
+    assert report.first_audio_latency_ms.min_ms == pytest.approx(expected_ms, abs=50.0)
 
 
 async def test_live_session_pacing_delays_between_frames() -> None:
