@@ -93,6 +93,7 @@ function wireOverlay(overlay, screen, client) {
     refresh();
   };
   const onStateUpdate = state => {
+    if (overlay.isDestroyed()) return;
     if (state.is_stopped || !["L2", "L3"].includes(state.embodiment_level)) reset();
     else observe();
   };

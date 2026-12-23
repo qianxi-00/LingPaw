@@ -642,3 +642,326 @@ async def test_v3_emergency_stop_across_control_and_audio_cancels_task_revokes_g
                     await asyncio.wait_for(adapter.next_playback_frame(), timeout=1.0)
                 )
                 assert adapter_flush.frame_type is AudioFrameType.FLUSH_PLAYBACK
+
+
+@pytest.mark.asyncio
+async def test_v3_ptc_pointer_click_on_sensitive_or_password_control_requires_ui_confirmation(
+) -> None:
+    """Blocker #1 regression: pointer_click hitting a password/sensitive control in latest_meta
+    must pause at ConfirmGate, fail closed without confirm/on deny/on voice, and run only after
+    ui_click approval."""
+    bundle = build_v3_runtime(takeover_mode="manual")
+    geom = WindowGeometry(
+        hwnd=0x2010,
+        title="Calculator",
+        class_name="ApplicationFrameWindow",
+        client_rect=(100, 100, 500, 500),
+        window_rect=(92, 68, 508, 508),
+        per_monitor_v2=True,
+    )
+    controls = (
+        UiaControl(
+            aid="pwd_input",
+            name="Secret Field",
+            role="Edit",
+            norm_xy=(500, 500),
+            norm_box=(400, 400, 600, 600),
+            patterns=("Value",),
+            is_password=True,
+        ),
+    )
+    backend = _FakeCaptureBackend(geom)
+    capturer = DesktopWindowCapturer(backend)
+    uia = _FakeUiaClient(controls, backend)
+    driver = _RecordingPhysicalDriver(bundle.core_runtime)
+    executor = DualTierEffectExecutor(
+        driver=driver,
+        lease_manager=bundle.core_runtime.physical_leases,
+        stop_signal=bundle.core_runtime.stop_signal,
+        default_settle_ms=0,
+        async_button_settle_ms=0,
+        wait_fn=lambda _s: False,
+    )
+    desktop = WindowsDesktopCartridge(
+        safety_guard=DesktopSafetyGuard(
+            bundle.core_runtime.grant_manager,
+            bundle.core_runtime.confirm_gate,
+        ),
+        capturer=capturer,
+        uia_client=uia,
+        executor=executor,
+        stop_signal=bundle.core_runtime.stop_signal,
+        target_hwnd=geom.hwnd,
+    )
+    bundle.register_cartridge(desktop)
+    bundle.switch_cartridge("windows_desktop")
+
+    app = create_v3_app(
+        TEST_OWNER_TOKEN,
+        v3_bundle=bundle,
+        manage_runtime_lifecycle=True,
+    )
+
+    async with (
+        _run_uvicorn(app) as port,
+        websockets.connect(f"ws://127.0.0.1:{port}/v2/control") as ws,
+    ):
+        await ws.send(json.dumps(v2.build_hello(TEST_OWNER_TOKEN, seq=0)))
+        _ = await ws.recv()
+        _ = await ws.recv()
+
+        await ws.send(
+            json.dumps(
+                v2.build_grant_task_scope(
+                    seq=1,
+                    policy="window_allowlist",
+                    label="pwd_click_test",
+                    allowed_windows=("Calculator",),
+                )
+            )
+        )
+        _ = await ws.recv()
+
+        _jpeg, latest_meta, _events = await desktop.capture_and_extract()
+        click_script = 'res = ctx.pointer_click(500, 500)\nctx.done("clicked")\n'
+
+        # 1) Without confirm_callback -> fails closed with 0 OS clicks
+        no_confirm_runner = bundle.build_ptc_runner(
+            cartridge_id="windows_desktop",
+            latest_meta=latest_meta,
+        )
+        denied_report = await no_confirm_runner.run_async(click_script)
+        assert denied_report.ok is False
+        assert denied_report.aborted_reason == "confirmation_denied"
+        assert driver.clicks == []
+
+        # 2) With ConfirmGate over /v2/control: voice rejected, ui_click deny -> 0 OS clicks
+        loop = asyncio.get_running_loop()
+        pushed_tasks: list[asyncio.Task[int]] = []
+
+        def _broadcast_confirm(req: Any) -> None:
+            pushed_tasks.append(loop.create_task(app.broadcast_confirm_request(req)))
+
+        runner = bundle.build_ptc_runner(
+            cartridge_id="windows_desktop",
+            latest_meta=latest_meta,
+            on_confirm_request=_broadcast_confirm,
+            confirm_timeout_s=5.0,
+            loop=loop,
+        )
+
+        ptc_deny_task = asyncio.create_task(runner.run_async(click_script))
+        confirm_msg = v2.validate_message(
+            json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0)),
+            channel="/v2/control",
+        )
+        assert confirm_msg["type"] == "confirm_request"
+        cid_deny = confirm_msg["payload"]["confirm_id"]
+        assert driver.clicks == []
+
+        # Voice confirmation rejected while still paused
+        await ws.send(
+            json.dumps(
+                {
+                    "version": "2.0",
+                    "type": "confirm_decision",
+                    "seq": 2,
+                    "ts_ms": 1700000000200,
+                    "payload": {
+                        "confirm_id": cid_deny,
+                        "approved": True,
+                        "source": "voice",
+                    },
+                }
+            )
+        )
+        err = v2.validate_message(
+            json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0)),
+            channel="/v2/control",
+        )
+        assert err["payload"]["code"] == "invalid_confirm_source"
+        assert driver.clicks == []
+
+        # Explicit UI denial -> 0 OS clicks executed
+        await ws.send(
+            json.dumps(
+                v2.build_confirm_decision(
+                    seq=3,
+                    confirm_id=cid_deny,
+                    approved=False,
+                    source="ui_click",
+                )
+            )
+        )
+        _ = await asyncio.wait_for(ws.recv(), timeout=2.0)
+        deny_res = await asyncio.wait_for(ptc_deny_task, timeout=2.0)
+        assert deny_res.ok is False
+        assert deny_res.aborted_reason == "confirmation_denied"
+        assert driver.clicks == []
+
+        # 3) Explicit ui_click approval -> executes click under strict PhysicalInputLease
+        ptc_ok_task = asyncio.create_task(runner.run_async(click_script))
+        confirm_msg2 = v2.validate_message(
+            json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0)),
+            channel="/v2/control",
+        )
+        assert confirm_msg2["type"] == "confirm_request"
+        await ws.send(
+            json.dumps(
+                v2.build_confirm_decision(
+                    seq=4,
+                    confirm_id=confirm_msg2["payload"]["confirm_id"],
+                    approved=True,
+                    source="ui_click",
+                )
+            )
+        )
+        _ = await asyncio.wait_for(ws.recv(), timeout=2.0)
+        ok_res = await asyncio.wait_for(ptc_ok_task, timeout=2.0)
+        await asyncio.gather(*pushed_tasks)
+        assert ok_res.ok is True
+        assert ok_res.done_summary == "clicked"
+        assert driver.clicks == [(300, 300, "strict")]
+
+
+@pytest.mark.asyncio
+async def test_v3_physical_lease_fails_closed_without_valid_grant_or_window_title() -> None:
+    """Blocker #2 regression: missing/revoked grant or empty/unallowlisted window title fails
+    closed with PermissionError and 0 physical clicks executed."""
+    bundle = build_v3_runtime(takeover_mode="manual")
+    geom = WindowGeometry(
+        hwnd=0x2011,
+        title="Calculator",
+        class_name="ApplicationFrameWindow",
+        client_rect=(100, 100, 500, 500),
+        window_rect=(92, 68, 508, 508),
+        per_monitor_v2=True,
+    )
+    backend = _FakeCaptureBackend(geom)
+    capturer = DesktopWindowCapturer(backend)
+    driver = _RecordingPhysicalDriver(bundle.core_runtime)
+    executor = DualTierEffectExecutor(
+        driver=driver,
+        lease_manager=bundle.core_runtime.physical_leases,
+        stop_signal=bundle.core_runtime.stop_signal,
+        default_settle_ms=0,
+        async_button_settle_ms=0,
+        wait_fn=lambda _s: False,
+    )
+    desktop = WindowsDesktopCartridge(
+        safety_guard=DesktopSafetyGuard(
+            bundle.core_runtime.grant_manager,
+            bundle.core_runtime.confirm_gate,
+        ),
+        capturer=capturer,
+        executor=executor,
+        stop_signal=bundle.core_runtime.stop_signal,
+        target_hwnd=geom.hwnd,
+    )
+    bundle.register_cartridge(desktop)
+    bundle.switch_cartridge("windows_desktop")
+
+    await bundle.start()
+    try:
+        # 1. No active grant -> PermissionError + 0 physical clicks
+        with pytest.raises(PermissionError, match="active grant"):
+            bundle.acquire_physical_lease(
+                cartridge=desktop,
+                latest_meta={"window_title": "Calculator"},
+            )
+
+        runner = bundle.build_ptc_runner(
+            cartridge_id="windows_desktop",
+            latest_meta={"window_title": "Calculator"},
+        )
+        no_grant_report = await runner.run_async('ctx.pointer_click(100, 100)\nctx.done("ok")\n')
+        assert no_grant_report.ok is False
+        assert driver.clicks == []
+
+        # 2. Active grant with empty or unallowlisted window_title -> PermissionError
+        bundle.core_runtime.authorize(
+            "window_allowlist",
+            "calc_only",
+            allowed_windows=("Calculator",),
+        )
+        with pytest.raises(PermissionError, match="window_title"):
+            bundle.acquire_physical_lease(cartridge=desktop, latest_meta={})
+        with pytest.raises(PermissionError, match="No active grant"):
+            bundle.acquire_physical_lease(
+                cartridge=desktop,
+                latest_meta={"window_title": "Notepad"},
+            )
+
+        # 3. Revoked grant -> PermissionError + 0 physical clicks
+        bundle.core_runtime.grant_manager.revoke("operator_revoked")
+        with pytest.raises(PermissionError, match="active grant"):
+            bundle.acquire_physical_lease(
+                cartridge=desktop,
+                latest_meta={"window_title": "Calculator"},
+            )
+        revoked_report = await runner.run_async('ctx.pointer_click(100, 100)\nctx.done("ok")\n')
+        assert revoked_report.ok is False
+        assert driver.clicks == []
+    finally:
+        await bundle.stop()
+
+
+@pytest.mark.asyncio
+async def test_v3_non_ws_stop_signal_interrupts_voice_adapter_and_flushes_audio() -> None:
+    """Lifecycle polish #4: non-WS StopSignal (e.g. hardware Esc thread) interrupts voice adapter
+    playback and emits 0x03 FLUSH_PLAYBACK on /v2/audio."""
+    import threading
+
+    bundle = build_v3_runtime(takeover_mode="manual")
+    adapter = QwenAudioLiveAdapter(
+        QwenLiveConfig(
+            api_key=SecretStr("sk-test-qwen-secret-3"),
+            workspace_id="ws-demo-03",
+        )
+    )
+    bundle.voice_adapter = adapter
+
+    app = create_v3_app(
+        TEST_OWNER_TOKEN,
+        v3_bundle=bundle,
+        manage_runtime_lifecycle=True,
+    )
+
+    async with _run_uvicorn(app) as port:
+        ctl_url = f"ws://127.0.0.1:{port}/v2/control"
+        aud_url = f"ws://127.0.0.1:{port}/v2/audio"
+        async with websockets.connect(ctl_url) as ctl_ws:
+            await ctl_ws.send(json.dumps(v2.build_hello(TEST_OWNER_TOKEN, seq=0)))
+            ack = v2.validate_message(json.loads(await ctl_ws.recv()), channel="/v2/control")
+            _ = await ctl_ws.recv()
+            audio_token: str = ack["payload"]["audio_session_token"]
+
+            async with websockets.connect(aud_url) as aud_ws:
+                await aud_ws.send(
+                    json.dumps(
+                        v2.build_audio_hello(
+                            TEST_OWNER_TOKEN, seq=0, audio_session_token=audio_token
+                        )
+                    )
+                )
+                deadline = time.monotonic() + 1.0
+                while app.audio_hub.active_session_count == 0 and time.monotonic() < deadline:
+                    await asyncio.sleep(0.005)
+                assert app.audio_hub.active_session_count == 1
+
+                # Trigger non-WS hardware StopSignal from a separate OS thread
+                t = threading.Thread(
+                    target=bundle.core_runtime.trigger_emergency_stop,
+                    args=("hardware_escape",),
+                )
+                t.start()
+                t.join(timeout=1.0)
+
+                raw_flush = await asyncio.wait_for(aud_ws.recv(), timeout=1.0)
+                assert isinstance(raw_flush, bytes)
+                assert v2.unpack_audio_header(raw_flush).frame_type == v2.FLUSH_PLAYBACK
+
+                adapter_flush = decode_audio_frame(
+                    await asyncio.wait_for(adapter.next_playback_frame(), timeout=1.0)
+                )
+                assert adapter_flush.frame_type is AudioFrameType.FLUSH_PLAYBACK

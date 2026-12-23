@@ -897,11 +897,28 @@ def create_brain_app(
         initial_embodiment_level=initial_embodiment_level,
     )
     audio_hub.set_error_callback(v2_hub.send_error_to_session)
+    event_loop_ref: list[asyncio.AbstractEventLoop | None] = [None]
+
+    def _schedule_voice_interrupt() -> None:
+        if v3_bundle is None or v3_bundle.voice_adapter is None:
+            return
+        adapter = v3_bundle.voice_adapter
+        loop = event_loop_ref[0]
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not None and (loop is None or running is loop):
+            adapter.interrupt_playback()
+        elif loop is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(adapter.interrupt_playback)
 
     def _invalidate_audio_on_stop(_reason: str, _session: int) -> None:
         audio_hub.invalidate_all_tokens()
         if not v2_hub.suppress_callback_flush:
             audio_hub.schedule_flush_playback()
+            _schedule_voice_interrupt()
 
     def _register_stop_callbacks() -> None:
         runtime.stop_signal.register_callback(_invalidate_audio_on_stop)
@@ -923,7 +940,9 @@ def create_brain_app(
 
     @contextlib.asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        audio_hub.bind_event_loop(asyncio.get_running_loop())
+        running_loop = asyncio.get_running_loop()
+        event_loop_ref[0] = running_loop
+        audio_hub.bind_event_loop(running_loop)
         _register_stop_callbacks()
         runtime_started = False
         core_started = False
@@ -936,14 +955,23 @@ def create_brain_app(
                     core_started = True
             yield
         finally:
-            if manage_runtime_lifecycle:
-                if v3_bundle is not None and v3_bundle.orchestrator is not None:
-                    await v3_bundle.orchestrator.close()
-                if core_started and effective_core_runtime is not None:
-                    await effective_core_runtime.stop()
-                if runtime_started:
-                    await runtime.stop()
-            _unregister_stop_callbacks()
+            try:
+                if manage_runtime_lifecycle:
+                    try:
+                        if v3_bundle is not None:
+                            if v3_bundle.orchestrator is not None:
+                                await v3_bundle.orchestrator.close()
+                            elif v3_bundle.voice_adapter is not None:
+                                await v3_bundle.voice_adapter.close()
+                    finally:
+                        try:
+                            if core_started and effective_core_runtime is not None:
+                                await effective_core_runtime.stop()
+                        finally:
+                            if runtime_started:
+                                await runtime.stop()
+            finally:
+                _unregister_stop_callbacks()
 
     app = BrainApp(title="LingPaw Brain", version="2.0", lifespan=_lifespan)
 
@@ -1145,7 +1173,9 @@ def create_brain_app(
 
     @app.websocket("/v2/control")
     async def control_v2_ws(websocket: WebSocket) -> None:
-        audio_hub.bind_event_loop(asyncio.get_running_loop())
+        running_loop = asyncio.get_running_loop()
+        event_loop_ref[0] = running_loop
+        audio_hub.bind_event_loop(running_loop)
 
         if not _is_loopback_client(websocket):
             await websocket.accept()

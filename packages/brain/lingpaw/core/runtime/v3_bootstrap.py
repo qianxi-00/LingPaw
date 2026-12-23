@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import AbstractContextManager
@@ -48,21 +49,52 @@ async def _maybe_await(result: Awaitable[None] | None) -> None:
         await result
 
 
-def adapt_cartridge_toolbox(cartridge: EnvironmentCartridge) -> dict[str, ToolDescriptor]:
-    """Adapt cartridge tool descriptors to RestrictedPTCRunner / HostToolProxy contracts."""
+def adapt_cartridge_toolbox(
+    cartridge: EnvironmentCartridge,
+    *,
+    meta_resolver: Callable[[], Mapping[str, Any]] | None = None,
+    on_hard_stop: Callable[[str], None] | None = None,
+    before_match: Callable[[], None] | None = None,
+) -> dict[str, ToolDescriptor]:
+    """Adapt cartridge tool descriptors to RestrictedPTCRunner / HostToolProxy contracts.
+
+    When `meta_resolver` is supplied, every tool's `high_risk_matcher` evaluates
+    `cartridge.pre_dispatch_guard(..., latest_meta)` so metadata-sensitive actions
+    (e.g. password fields or sensitive labels hit by `pointer_click` / `uia_invoke`)
+    always pause at `ConfirmGate` before execution.
+    """
     adapted: dict[str, ToolDescriptor] = {}
     for name, descriptor in cartridge.get_ptc_toolbox().items():
         matcher: Callable[..., str | None] | None = None
-        if descriptor.high_risk_matcher is not None:
-            raw_matcher = descriptor.high_risk_matcher
+        raw_matcher = descriptor.high_risk_matcher
+        if raw_matcher is not None or meta_resolver is not None:
 
             def _wrapped_matcher(
                 *args: Any,
-                _raw: Callable[[tuple[Any, ...], Mapping[str, Any]], bool] = raw_matcher,
+                _raw: Callable[[tuple[Any, ...], Mapping[str, Any]], bool] | None = raw_matcher,
                 _tool_name: str = name,
                 **kwargs: Any,
             ) -> str | None:
-                return f"high_risk:{_tool_name}" if _raw(args, kwargs) else None
+                if before_match is not None:
+                    before_match()
+                if meta_resolver is not None:
+                    verdict = cartridge.pre_dispatch_guard(
+                        _tool_name, args, kwargs, meta_resolver()
+                    )
+                    if verdict.hard_stop:
+                        if on_hard_stop is not None:
+                            on_hard_stop(
+                                verdict.abort_reason
+                                or f"{cartridge.manifest.cartridge_id}_hard_stop"
+                            )
+                        return None
+                    if not verdict.allow:
+                        return None
+                    if verdict.requires_confirmation:
+                        return verdict.confirm_prompt or f"high_risk:{_tool_name}"
+                if _raw is not None and _raw(args, kwargs):
+                    return f"high_risk:{_tool_name}"
+                return None
 
             matcher = _wrapped_matcher
 
@@ -156,6 +188,32 @@ class V3RuntimeBundle:
             await self.audio_hub.flush_playback()
         return session
 
+    def acquire_physical_lease(
+        self,
+        *,
+        cartridge: EnvironmentCartridge,
+        latest_meta: Mapping[str, Any],
+    ) -> AbstractContextManager[Any]:
+        """Acquire a fail-closed physical input lease strictly validated against active grant."""
+        grant = self.core_runtime.grant_manager.current_grant()
+        if grant is None:
+            raise PermissionError("active grant required for physical input")
+        if (
+            cartridge.manifest.grant_policy == "window_allowlist"
+            or grant.policy == "window_allowlist"
+        ):
+            window_title = str(
+                latest_meta.get("window_title") or latest_meta.get("title") or ""
+            ).strip()
+            if not window_title:
+                raise PermissionError(
+                    "window_title required for window_allowlist physical input"
+                )
+            return self.core_runtime.physical_input(grant.grant_id, window_title)
+        if not self.core_runtime.grant_manager.validate(grant.grant_id):
+            raise PermissionError("grant is no longer active for physical input")
+        return self.core_runtime.physical_leases.acquire()
+
     def build_ptc_runner(
         self,
         *,
@@ -174,6 +232,11 @@ class V3RuntimeBundle:
         if cartridge is None:
             raise RuntimeError("No active cartridge selected for PTC execution")
 
+        call_state = threading.local()
+
+        def _reset_confirm_state() -> None:
+            call_state.confirm_future = None
+
         def _resolve_meta() -> Mapping[str, Any]:
             if callable(latest_meta):
                 return latest_meta()
@@ -181,15 +244,30 @@ class V3RuntimeBundle:
                 return latest_meta
             return {}
 
+        def _on_hard_stop(reason: str) -> None:
+            self.core_runtime.trigger_emergency_stop(reason)
+
         def _pre_dispatch_guard(
             tool: ToolDescriptor, args: tuple[Any, ...], kwargs: dict[str, Any]
         ) -> bool:
+            confirm_future: Future[bool] | None = getattr(call_state, "confirm_future", None)
+            call_state.confirm_future = None
+            was_confirmed = bool(
+                confirm_future is not None
+                and confirm_future.done()
+                and not confirm_future.cancelled()
+                and confirm_future.exception() is None
+                and confirm_future.result() is True
+            )
             verdict = cartridge.pre_dispatch_guard(tool.name, args, kwargs, _resolve_meta())
             if verdict.hard_stop:
-                self.core_runtime.trigger_emergency_stop(
+                _on_hard_stop(
                     verdict.abort_reason or f"{cartridge.manifest.cartridge_id}_hard_stop"
                 )
-            return verdict.allow
+                return False
+            if not verdict.allow:
+                return False
+            return not verdict.requires_confirmation or was_confirmed
 
         confirm_callback: Callable[[str], bool | Future[bool]] | None = None
         if on_confirm_request is not None:
@@ -212,20 +290,25 @@ class V3RuntimeBundle:
                     )
                     return status == "approved"
 
-                return asyncio.run_coroutine_threadsafe(_await_decision(), target_loop)
+                fut = asyncio.run_coroutine_threadsafe(_await_decision(), target_loop)
+                call_state.confirm_future = fut
+                return fut
 
             confirm_callback = _confirm
 
         def _physical_lease_factory() -> AbstractContextManager[Any]:
-            meta = _resolve_meta()
-            grant = self.core_runtime.grant_manager.current_grant()
-            window_title = str(meta.get("window_title") or meta.get("title") or "")
-            if grant is not None and grant.policy == "window_allowlist" and window_title:
-                return self.core_runtime.physical_input(grant.grant_id, window_title)
-            return self.core_runtime.physical_leases.acquire()
+            return self.acquire_physical_lease(
+                cartridge=cartridge,
+                latest_meta=_resolve_meta(),
+            )
 
         return RestrictedPTCRunner(
-            adapt_cartridge_toolbox(cartridge),
+            adapt_cartridge_toolbox(
+                cartridge,
+                meta_resolver=_resolve_meta,
+                on_hard_stop=_on_hard_stop,
+                before_match=_reset_confirm_state,
+            ),
             stop_signal=self.core_runtime.stop_signal,
             quota=quota,
             pre_dispatch_guard=_pre_dispatch_guard,
@@ -238,11 +321,13 @@ class V3RuntimeBundle:
         await self.core_runtime.start()
 
     async def stop(self) -> None:
-        if self.orchestrator is not None:
-            await self.orchestrator.close()
-        elif self.voice_adapter is not None:
-            await self.voice_adapter.close()
-        await self.core_runtime.stop()
+        try:
+            if self.orchestrator is not None:
+                await self.orchestrator.close()
+            elif self.voice_adapter is not None:
+                await self.voice_adapter.close()
+        finally:
+            await self.core_runtime.stop()
 
 
 def build_v3_runtime(

@@ -17,6 +17,7 @@ const OWNER_TOKEN = crypto.randomBytes(32).toString("hex");
 
 function resolveBrainPython() {
   const candidates = [];
+  if (process.env.LINGPAW_BRAIN_PYTHON) candidates.push(process.env.LINGPAW_BRAIN_PYTHON);
   if (process.env.LINGPAW_PYTHON) candidates.push(process.env.LINGPAW_PYTHON);
   if (process.env.UV_PROJECT_ENVIRONMENT) {
     candidates.push(path.join(process.env.UV_PROJECT_ENVIRONMENT, "Scripts", "python.exe"));
@@ -25,8 +26,19 @@ function resolveBrainPython() {
   candidates.push(
     path.join(BRAIN_DIR, ".venv", "Scripts", "python.exe"),
     path.join(BRAIN_DIR, ".venv", "bin", "python"),
-    "F:\\ProGram\\LingPaw\\packages\\brain\\.venv\\Scripts\\python.exe",
   );
+  const gitCommon = spawnSync("git", ["rev-parse", "--git-common-dir"], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    timeout: 3000,
+  });
+  if (gitCommon.status === 0 && gitCommon.stdout.trim()) {
+    const commonRepoRoot = path.dirname(path.resolve(REPO_ROOT, gitCommon.stdout.trim()));
+    candidates.push(
+      path.join(commonRepoRoot, "packages", "brain", ".venv", "Scripts", "python.exe"),
+      path.join(commonRepoRoot, "packages", "brain", ".venv", "bin", "python"),
+    );
+  }
   for (const candidate of candidates) {
     if (candidate && fs.existsSync(candidate)) {
       const probe = spawnSync(
@@ -124,6 +136,17 @@ async def run():
         ws="websockets-sansio",
     )
     server = uvicorn.Server(config)
+    loop = asyncio.get_running_loop()
+
+    def _watch_stdin_eof():
+        try:
+            sys.stdin.read()
+        except Exception:
+            pass
+        loop.call_soon_threadsafe(setattr, server, "should_exit", True)
+
+    import threading
+    threading.Thread(target=_watch_stdin_eof, daemon=True).start()
     serve_task = asyncio.create_task(server.serve())
     while not server.started:
         if serve_task.done():
@@ -140,6 +163,23 @@ async function killProcessTree(child) {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
   const exited = new Promise(resolve => child.once("exit", resolve));
   try {
+    child.stdin?.end();
+  } catch {
+    // ignore closed pipe
+  }
+  if (process.platform === "win32" && child.pid) {
+    // Kill entire process tree FIRST while any uv trampoline parent PID is still alive.
+    spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+      stdio: "ignore",
+      timeout: 5000,
+    });
+    const killed = await Promise.race([
+      exited.then(() => true),
+      new Promise(resolve => setTimeout(() => resolve(false), 1200)),
+    ]);
+    if (killed) return;
+  }
+  try {
     child.kill();
   } catch {
     // ignore if already gone
@@ -148,8 +188,12 @@ async function killProcessTree(child) {
     exited.then(() => true),
     new Promise(resolve => setTimeout(() => resolve(false), 1200)),
   ]);
-  if (!raced && process.platform === "win32" && child.pid) {
-    spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+  if (!raced && process.platform !== "win32") {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // ignore if already gone
+    }
     await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 1000))]);
   }
 }
@@ -167,32 +211,40 @@ async function startBrainServer(py, ownerToken) {
         PYTHONPATH: existingPyPath,
         PYTHONUNBUFFERED: "1",
       },
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
     },
   );
   let stderr = "";
   child.stderr.on("data", chunk => { stderr += chunk.toString(); });
 
-  const port = await new Promise((resolve, reject) => {
-    let stdout = "";
-    const timer = setTimeout(() => {
-      reject(new Error(`Timed out waiting for Python Brain server. stderr=${stderr}`));
-    }, 10000);
-    child.stdout.on("data", chunk => {
-      stdout += chunk.toString();
-      const match = stdout.match(/^READY (\d+)\r?$/m);
-      if (match) {
+  try {
+    const port = await new Promise((resolve, reject) => {
+      let stdout = "";
+      const timer = setTimeout(() => {
+        reject(new Error(`Timed out waiting for Python Brain server. stderr=${stderr}`));
+      }, 10000);
+      child.stdout.on("data", chunk => {
+        stdout += chunk.toString();
+        const match = stdout.match(/^READY (\d+)\r?$/m);
+        if (match) {
+          clearTimeout(timer);
+          resolve(Number(match[1]));
+        }
+      });
+      child.once("error", err => {
         clearTimeout(timer);
-        resolve(Number(match[1]));
-      }
+        reject(err);
+      });
+      child.once("exit", (code, signal) => {
+        clearTimeout(timer);
+        reject(new Error(`Python Brain exited prematurely (code=${code}, signal=${signal}). stderr=${stderr}`));
+      });
     });
-    child.once("exit", (code, signal) => {
-      clearTimeout(timer);
-      reject(new Error(`Python Brain exited prematurely (code=${code}, signal=${signal}). stderr=${stderr}`));
-    });
-  });
-
-  return { child, port };
+    return { child, port };
+  } catch (err) {
+    await killProcessTree(child);
+    throw err;
+  }
 }
 
 function waitForEvent(emitter, event, predicate = () => true, timeoutMs = 4000) {
@@ -349,9 +401,10 @@ test("P2 hardening: wireOverlay guards destroyed windows & detaches listeners on
   screen.emit("display-added");
   assert.equal(boundsCalls, 1);
 
-  // Guard while destroyed before closed event fires
+  // Guard while destroyed before closed event fires (including state_update -> L2)
   destroyed = true;
   assert.doesNotThrow(() => screen.emit("display-metrics-changed"));
+  assert.doesNotThrow(() => client.emit("state_update", { is_stopped: false, embodiment_level: "L2" }));
   assert.doesNotThrow(() => client.emit("overlay_clear", { overlay_id: null }));
   assert.equal(boundsCalls, 1);
 
