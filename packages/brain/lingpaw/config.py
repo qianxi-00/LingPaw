@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -52,6 +52,17 @@ class LingPawSettings(BaseSettings):
     brain_port: int = Field(default=8765, ge=1, le=65535)
     lingpaw_owner_token: SecretStr | None = None
 
+    # Voice / Qwen-Audio-Live (v3)
+    dashscope_api_key: SecretStr | None = None
+    dashscope_workspace_id: str | None = None
+    qwen_audio_wss_url: str | None = None
+    qwen_audio_model: str = "qwen-audio-3.1-realtime-flash"
+    voice_enabled: bool = False
+
+    # ACP & Desktop Runtime Defaults (v3)
+    acp_default_agent: str = "codex"
+    desktop_default_takeover_mode: Literal["manual", "strict"] = "manual"
+
     @field_validator(
         "mumu_ipc_dll_path",
         "mumu_adb_path",
@@ -59,6 +70,9 @@ class LingPawSettings(BaseSettings):
         "vision_fallback_api_key",
         "paddle_ocr_api_token",
         "lingpaw_owner_token",
+        "dashscope_api_key",
+        "dashscope_workspace_id",
+        "qwen_audio_wss_url",
         mode="before",
     )
     @classmethod
@@ -79,6 +93,7 @@ class LingPawSettings(BaseSettings):
             self.vision_fallback_api_key,
             self.paddle_ocr_api_token,
             self.lingpaw_owner_token,
+            self.dashscope_api_key,
         )
         raw = {
             secret.get_secret_value()
@@ -86,6 +101,10 @@ class LingPawSettings(BaseSettings):
             if secret is not None and secret.get_secret_value().strip()
         }
         return sorted(raw, key=len, reverse=True)
+
+    def all_secrets(self) -> list[str]:
+        """Return all configured raw secret strings sorted longest-first for redaction."""
+        return self.secret_values()
 
     def resolved_captures_dir(self) -> Path:
         """Resolve captures directory relative to repository root when not absolute."""
