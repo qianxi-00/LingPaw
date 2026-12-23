@@ -20,6 +20,7 @@ from lingpaw.probes.ptc_shadow_eval import (
     BENCHMARK_TASKS,
     MAX_AST_DEPTH,
     MAX_AST_NODES,
+    MAX_EXPR_DEPTH,
     MAX_LITERAL_LEN,
     MAX_READ_CALLS,
     MAX_SOURCE_BYTES,
@@ -58,12 +59,27 @@ FORBIDDEN_SOURCES: dict[str, str] = {
     "open_call": "open('/etc/passwd')",
     "dunder_class_bases": "x = 1\nx.__class__.__bases__",
     "dunder_class_attr": "x = 1\ny = x.__class__",
+    "dunder_class_call": "x = 1\ny = x.__class__()",
     "fstring_dunder_class": 'x = 1\nf"{x.__class__}"',
-    "fstring_subscript": "d = {'a': 1}\nf\"{d['a']}\"",
-    "fstring_call": 'f"{len([1])}"',
+    "fstring_forbidden_method": 'd = {"a": 1}\nf"{d.pop(\'a\')}"',
     "fstring_nested_spec": 'x = 1\ny = 2\nf"{x:{y}}"',
     "fstring_wide_padding": 'x = 1\nf"{x:>100000}"',
+    "fstring_width_bomb": 'f"{\'a\':999999}"',
+    "fstring_format_spec_float": 'x = 1.2\nf"{x:.2f}"',
     "fstring_precision_overflow": 'x = 1.0\nf"{x:.222f}"',
+    "fstring_conversion_repr": 'x = 1\nf"{x!r}"',
+    "fstring_conversion_str": 'x = 1\nf"{x!s}"',
+    "fstring_conversion_ascii": 'x = 1\nf"{x!a}"',
+    "dict_pop": "d = {'a': 1}\nd.pop('a')",
+    "dict_setdefault": "d = {'a': 1}\nd.setdefault('b', 2)",
+    "dict_update": "d = {'a': 1}\nd.update({'b': 2})",
+    "str_format": "s = '{0}'\ns.format('x')",
+    "list_append": "xs = [1]\nxs.append(2)",
+    "method_ref_without_call": "s = 'a'\nf = s.lower",
+    "dict_get_kwargs": "d = {'a': 1}\nd.get(key='a')",
+    "str_strip_kwargs": "s = ' a '\ns.strip(chars=' ')",
+    "str_builtin_as_value": "f = str",
+    "assign_str_builtin": "str = 1",
     "try_except": "try:\n    x = 1\nexcept Exception:\n    x = 2",
     "while_true": "while True:\n    pass",
     "pow_chain": "x = 10 ** 10 ** 10",
@@ -131,8 +147,10 @@ def test_static_validator_reports_specific_codes() -> None:
     cases = {
         "import os": "forbidden_node",
         "x = 1\nx.__class__.__bases__": "forbidden_attribute",
-        'x = 1\nf"{x.__class__}"': "fstring_unsafe",
-        "d = {'a': 1}\nf\"{d['a']}\"": "fstring_unsafe",
+        'x = 1\nf"{x.__class__}"': "forbidden_attribute",
+        'f"{\'a\':999999}"': "fstring_unsafe",
+        'x = 1\nf"{x!r}"': "fstring_unsafe",
+        "d = {'a': 1}\nd.pop('a')": "forbidden_call",
         "x = 10 ** 10 ** 10": "forbidden_operator",
         "x = 1 << 1000": "forbidden_operator",
         "x = 'a' * 10000": "literal_too_large",
@@ -186,14 +204,18 @@ def test_ast_node_limit() -> None:
 
 
 def test_ast_depth_limit() -> None:
-    at_limit = "x = " + " + ".join(["1"] * 7)
-    assert validate_ptc_source(at_limit).max_depth == MAX_AST_DEPTH
+    # Expression AST depth up to MAX_EXPR_DEPTH (16) is allowed; 17 is rejected.
+    at_expr_limit = "x = " + " + ".join(["1"] * 16)
+    program = validate_ptc_source(at_expr_limit)
+    assert program.max_depth == 1
+    assert program.max_expr_depth == MAX_EXPR_DEPTH
 
-    over_limit = "x = " + " + ".join(["1"] * 8)
+    over_expr_limit = "x = " + " + ".join(["1"] * 17)
     with pytest.raises(PtcValidationError) as exc_info:
-        validate_ptc_source(over_limit)
+        validate_ptc_source(over_expr_limit)
     assert exc_info.value.code == "ast_too_deep"
 
+    # Statement nesting depth up to MAX_AST_DEPTH (8) is allowed; 9 is rejected.
     def nested_ifs(levels: int) -> str:
         lines: list[str] = []
         for depth in range(levels):
@@ -201,9 +223,9 @@ def test_ast_depth_limit() -> None:
         lines.append("    " * levels + "ctx.done()")
         return "\n".join(lines)
 
-    assert validate_ptc_source(nested_ifs(4)).max_depth == MAX_AST_DEPTH
+    assert validate_ptc_source(nested_ifs(7)).max_depth == MAX_AST_DEPTH
     with pytest.raises(PtcValidationError) as exc_info2:
-        validate_ptc_source(nested_ifs(5))
+        validate_ptc_source(nested_ifs(8))
     assert exc_info2.value.code == "ast_too_deep"
 
 
@@ -382,6 +404,14 @@ def test_interpreter_rejects_host_object_returns(
         ("xs = [1]\nx = xs[5]", "script_runtime_error", "runtime_error"),
         ("xs = [1, 2]\na, b, c = xs", "script_runtime_error", "runtime_error"),
         ("x = round(1e20)", "int_limit_exceeded", "fatal_policy"),
+        ("x = str([1, 2, 3])", "invalid_str_arg", "fatal_policy"),
+        ("x = str({'a': 1})", "invalid_str_arg", "fatal_policy"),
+        ("x = str((1, 2))", "invalid_str_arg", "fatal_policy"),
+        ("s = 'ß' * 3000\nx = s.upper()", "string_limit_exceeded", "fatal_policy"),
+        ("d = {'a': 1}\nx = d.get([1])", "script_runtime_error", "runtime_error"),
+        ("s = 'abc'\nx = s.startswith(1)", "script_runtime_error", "runtime_error"),
+        ("s = 'abc'\nx = s.strip(1)", "script_runtime_error", "runtime_error"),
+        ("s = 'abc'\nx = s.lower(1)", "script_runtime_error", "runtime_error"),
     ],
 )
 def test_runtime_guards(source: str, expected_code: str, expected_status: str) -> None:
@@ -433,17 +463,47 @@ ctx.done(f"{label} {n}", "ok")
     assert run.fuel_used == run.statement_steps + run.tool_calls
 
 
-def test_fstring_format_spec_and_conversions() -> None:
+def test_calibrated_ergonomics_fstrings_methods_str_and_expr_depth() -> None:
     source = """\
-x = 1.234
-a = f"{x:.2f}"
-b = f"{x!r}"
-c = f"{2.0:.1f}"
-ctx.done(a, "ok")
+r = {"code": "OK_200", "items": [{"name": "  Settings_Tab  "}]}
+items = r.get("items", [])
+item = items[0]
+if item.get("name", "").lower().strip() == "settings_tab":
+    upper = item.get("name", "").strip().upper()
+    trimmed = "///path///".strip("/")
+    starts = upper.startswith("SETTINGS")
+    ends = upper.endswith("TAB")
+    missing = r.get("absent", "fallback")
+    none_default = r.get("absent")
+    prim_str = f"{str(7)}:{str(False)}:{str(None)}:{str(2.5)}:{str('hi')}"
+    summary = (
+        f"{r['code']}|{len(items)}|{item.get('name', '').lower().strip()}|"
+        f"{trimmed}|{starts}|{ends}|{missing}|{none_default}|{prim_str}"
+    )
+    ctx.done(summary, "ok")
 """
+    program = validate_ptc_source(source)
+    assert program.max_depth <= MAX_AST_DEPTH
+    assert program.max_expr_depth <= MAX_EXPR_DEPTH
     run = run_ptc_script(source)
     assert run.status == "ok"
-    assert run.done_payload == {"status": "ok", "summary": "1.23"}
+    assert run.done_payload == {
+        "status": "ok",
+        "summary": "OK_200|1|settings_tab|path|True|True|fallback|None|7:False:None:2.5:hi",
+    }
+
+    # Verify depth 9..16 expressions succeed inside nested statements
+    nested_deep = (
+        "if True:\n    if True:\n        total = "
+        + " + ".join(["1"] * 12)
+        + '\n        ctx.done(f"sum={total}", "ok")\n'
+    )
+    prog_deep = validate_ptc_source(nested_deep)
+    assert prog_deep.max_depth == 3
+    assert 9 <= prog_deep.max_expr_depth <= MAX_EXPR_DEPTH
+    deep_run = run_ptc_script(nested_deep)
+    assert deep_run.status == "ok"
+    assert deep_run.done_payload == {"status": "ok", "summary": "sum=12"}
 
 
 def test_tool_result_recovery_loop_and_exact_fuel() -> None:
@@ -1112,3 +1172,10 @@ def test_module_source_uses_no_dynamic_execution_primitives() -> None:
             assert all(alias.name != "builtins" for alias in node.names)
         if isinstance(node, ast.ImportFrom):
             assert node.module != "builtins"
+
+    # Value-method dispatch must NEVER call getattr/setattr/delattr.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "_call_value_method":
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name):
+                    assert inner.func.id not in {"getattr", "setattr", "delattr"}

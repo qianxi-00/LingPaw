@@ -30,6 +30,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -50,6 +51,7 @@ __all__ = [
     "FuelExhaustedError",
     "MAX_AST_DEPTH",
     "MAX_AST_NODES",
+    "MAX_EXPR_DEPTH",
     "MAX_LITERAL_LEN",
     "MAX_LOOP_ITERATIONS",
     "MAX_READ_CALLS",
@@ -61,6 +63,7 @@ __all__ = [
     "PtcRunResult",
     "PtcValidationError",
     "SAFE_BUILTINS",
+    "SAFE_VALUE_METHODS",
     "ShadowScenario",
     "ShadowToolbox",
     "StopAbortedError",
@@ -83,6 +86,7 @@ __all__ = [
 MAX_SOURCE_BYTES = 8192
 MAX_AST_NODES = 300
 MAX_AST_DEPTH = 8
+MAX_EXPR_DEPTH = 16
 MAX_LITERAL_LEN = 4096
 MAX_STATEMENT_STEPS = 120
 MAX_WRITE_CALLS = 12
@@ -97,7 +101,10 @@ MAX_RETURN_DEPTH = 16
 MAX_RETURN_NODES = 2048
 
 SAFE_BUILTINS: frozenset[str] = frozenset(
-    {"len", "min", "max", "abs", "round", "range", "enumerate", "any", "all"}
+    {"len", "min", "max", "abs", "round", "range", "enumerate", "any", "all", "str"}
+)
+SAFE_VALUE_METHODS: frozenset[str] = frozenset(
+    {"lower", "upper", "strip", "startswith", "endswith", "get"}
 )
 
 TOOLBOX_METHODS: frozenset[str] = frozenset(
@@ -123,7 +130,6 @@ READ_METHODS: frozenset[str] = frozenset(
 )
 
 _FORBIDDEN_BINOPS = (ast.Pow, ast.LShift, ast.MatMult)
-_SAFE_FORMAT_SPEC_RE = re.compile(r"[<>=^]?[+\- ]?(?:\.\d{1,2})?[dfs]?")
 
 
 # ---------------------------------------------------------------------------
@@ -330,79 +336,100 @@ class ValidatedProgram:
     tree: ast.Module
     node_count: int
     max_depth: int
+    max_expr_depth: int = 0
 
 
 class _StaticValidator:
     """Single-pass AST counter and whitelist validator.
 
-    Depth convention: ``Module`` is depth 0; each nested AST node below it adds 1.
+    Depth convention:
+    - Statement nesting depth (``max_depth <= MAX_AST_DEPTH``): ``Module`` is 0; each
+      nested statement block adds 1.
+    - Expression AST depth (``max_expr_depth <= MAX_EXPR_DEPTH``): starts at 1 for each
+      top-level expression inside a statement and adds 1 per nested sub-expression.
     Marker singletons (``expr_context``/``operator``/``unaryop``/``boolop``/``cmpop``)
-    are not counted; ``ast.keyword`` counts as a node but does not add nesting depth.
+    are not counted; ``ast.keyword`` counts as a node without adding nesting depth.
     """
 
     def __init__(self) -> None:
         self.node_count = 0
         self.max_depth = 0
+        self.max_expr_depth = 0
 
     def validate(self, tree: ast.Module) -> None:
-        self._visit_module(tree, depth=0)
+        self._visit_module(tree, stmt_depth=0)
 
-    def _count_node(self, depth: int) -> None:
+    def _count_stmt(self, stmt_depth: int) -> None:
         self.node_count += 1
         if self.node_count > MAX_AST_NODES:
             raise PtcValidationError(
                 f"AST exceeds {MAX_AST_NODES} nodes", code="ast_too_large"
             )
-        if depth > self.max_depth:
-            self.max_depth = depth
-        if depth > MAX_AST_DEPTH:
+        if stmt_depth > self.max_depth:
+            self.max_depth = stmt_depth
+        if stmt_depth > MAX_AST_DEPTH:
             raise PtcValidationError(
-                f"AST nesting depth {depth} exceeds {MAX_AST_DEPTH}", code="ast_too_deep"
+                f"statement nesting depth {stmt_depth} exceeds {MAX_AST_DEPTH}",
+                code="ast_too_deep",
             )
 
-    def _visit_module(self, node: ast.Module, *, depth: int) -> None:
-        self._count_node(depth)
-        for stmt in node.body:
-            self._visit_stmt(stmt, depth=depth + 1, loop_depth=0)
+    def _count_expr(self, expr_depth: int) -> None:
+        self.node_count += 1
+        if self.node_count > MAX_AST_NODES:
+            raise PtcValidationError(
+                f"AST exceeds {MAX_AST_NODES} nodes", code="ast_too_large"
+            )
+        if expr_depth > self.max_expr_depth:
+            self.max_expr_depth = expr_depth
+        if expr_depth > MAX_EXPR_DEPTH:
+            raise PtcValidationError(
+                f"expression AST depth {expr_depth} exceeds {MAX_EXPR_DEPTH}",
+                code="ast_too_deep",
+            )
 
-    def _visit_stmt(self, node: ast.stmt, *, depth: int, loop_depth: int) -> None:
-        self._count_node(depth)
+    def _visit_module(self, node: ast.Module, *, stmt_depth: int) -> None:
+        self._count_stmt(stmt_depth)
+        for stmt in node.body:
+            self._visit_stmt(stmt, stmt_depth=stmt_depth + 1, loop_depth=0)
+
+    def _visit_stmt(self, node: ast.stmt, *, stmt_depth: int, loop_depth: int) -> None:
+        self._count_stmt(stmt_depth)
         if isinstance(node, ast.Assign):
             if len(node.targets) != 1:
                 raise PtcValidationError(
                     "chained assignment is forbidden; assign one target per statement",
                     code="invalid_target",
                 )
-            self._validate_target(node.targets[0], depth=depth + 1, allow_tuple=True)
-            self._visit_expr(node.value, depth=depth + 1, loop_depth=loop_depth)
+            self._validate_target(node.targets[0], expr_depth=1, allow_tuple=True)
+            self._visit_expr(node.value, expr_depth=1, loop_depth=loop_depth)
             return
         if isinstance(node, ast.AugAssign):
             if not isinstance(node.target, ast.Name):
                 raise PtcValidationError(
                     "augmented assignment target must be a single name", code="invalid_target"
                 )
-            self._count_node(depth + 1)
+            self._count_expr(1)
             self._check_identifier(node.target.id)
             self._check_binop(node.op)
             self._check_static_mult(node.target, node.value, op=node.op)
-            self._visit_expr(node.value, depth=depth + 1, loop_depth=loop_depth)
+            self._visit_expr(node.value, expr_depth=1, loop_depth=loop_depth)
             return
         if isinstance(node, ast.If):
-            self._visit_expr(node.test, depth=depth + 1, loop_depth=loop_depth)
+            self._visit_expr(node.test, expr_depth=1, loop_depth=loop_depth)
             for stmt in node.body:
-                self._visit_stmt(stmt, depth=depth + 1, loop_depth=loop_depth)
+                self._visit_stmt(stmt, stmt_depth=stmt_depth + 1, loop_depth=loop_depth)
             for stmt in node.orelse:
-                self._visit_stmt(stmt, depth=depth + 1, loop_depth=loop_depth)
+                self._visit_stmt(stmt, stmt_depth=stmt_depth + 1, loop_depth=loop_depth)
             return
         if isinstance(node, ast.For):
             if node.orelse:
                 raise PtcValidationError(
                     "for-else is forbidden", code="forbidden_node"
                 )
-            self._validate_target(node.target, depth=depth + 1, allow_tuple=True)
-            self._visit_expr(node.iter, depth=depth + 1, loop_depth=loop_depth)
+            self._validate_target(node.target, expr_depth=1, allow_tuple=True)
+            self._visit_expr(node.iter, expr_depth=1, loop_depth=loop_depth)
             for stmt in node.body:
-                self._visit_stmt(stmt, depth=depth + 1, loop_depth=loop_depth + 1)
+                self._visit_stmt(stmt, stmt_depth=stmt_depth + 1, loop_depth=loop_depth + 1)
             return
         if isinstance(node, ast.Break):
             if loop_depth == 0:
@@ -417,19 +444,19 @@ class _StaticValidator:
                 )
             return
         if isinstance(node, ast.Expr):
-            self._visit_expr(node.value, depth=depth + 1, loop_depth=loop_depth)
+            self._visit_expr(node.value, expr_depth=1, loop_depth=loop_depth)
             return
         raise PtcValidationError(
             f"forbidden syntax: {type(node).__name__}", code="forbidden_node"
         )
 
-    def _validate_target(self, target: ast.expr, *, depth: int, allow_tuple: bool) -> None:
+    def _validate_target(self, target: ast.expr, *, expr_depth: int, allow_tuple: bool) -> None:
         if isinstance(target, ast.Name):
-            self._count_node(depth)
+            self._count_expr(expr_depth)
             self._check_identifier(target.id)
             return
         if isinstance(target, ast.Tuple) and allow_tuple:
-            self._count_node(depth)
+            self._count_expr(expr_depth)
             if not target.elts:
                 raise PtcValidationError(
                     "empty tuple assignment target", code="invalid_target"
@@ -444,7 +471,7 @@ class _StaticValidator:
                         "only a one-level tuple of names may be assigned",
                         code="invalid_target",
                     )
-                self._validate_target(elt, depth=depth + 1, allow_tuple=False)
+                self._validate_target(elt, expr_depth=expr_depth + 1, allow_tuple=False)
             return
         raise PtcValidationError(
             f"invalid assignment target: {type(target).__name__}", code="invalid_target"
@@ -466,42 +493,42 @@ class _StaticValidator:
                 f"builtin {name!r} may only be called directly", code="reserved_name"
             )
 
-    def _visit_expr(self, node: ast.expr, *, depth: int, loop_depth: int) -> None:
+    def _visit_expr(self, node: ast.expr, *, expr_depth: int, loop_depth: int) -> None:
         if isinstance(node, ast.Constant):
-            self._visit_constant(node, depth=depth)
+            self._visit_constant(node, expr_depth=expr_depth)
             return
         if isinstance(node, ast.Name):
-            self._count_node(depth)
+            self._count_expr(expr_depth)
             self._check_identifier(node.id)
             return
         if isinstance(node, ast.BinOp):
-            self._count_node(depth)
+            self._count_expr(expr_depth)
             self._check_binop(node.op)
             self._check_static_mult(node.left, node.right, op=node.op)
-            self._visit_expr(node.left, depth=depth + 1, loop_depth=loop_depth)
-            self._visit_expr(node.right, depth=depth + 1, loop_depth=loop_depth)
+            self._visit_expr(node.left, expr_depth=expr_depth + 1, loop_depth=loop_depth)
+            self._visit_expr(node.right, expr_depth=expr_depth + 1, loop_depth=loop_depth)
             return
         if isinstance(node, ast.UnaryOp):
-            self._count_node(depth)
+            self._count_expr(expr_depth)
             if not isinstance(node.op, (ast.UAdd, ast.USub, ast.Not, ast.Invert)):
                 raise PtcValidationError(
                     f"forbidden unary operator: {type(node.op).__name__}",
                     code="forbidden_operator",
                 )
-            self._visit_expr(node.operand, depth=depth + 1, loop_depth=loop_depth)
+            self._visit_expr(node.operand, expr_depth=expr_depth + 1, loop_depth=loop_depth)
             return
         if isinstance(node, ast.BoolOp):
-            self._count_node(depth)
+            self._count_expr(expr_depth)
             if not isinstance(node.op, (ast.And, ast.Or)):
                 raise PtcValidationError(
                     f"forbidden boolean operator: {type(node.op).__name__}",
                     code="forbidden_operator",
                 )
             for value in node.values:
-                self._visit_expr(value, depth=depth + 1, loop_depth=loop_depth)
+                self._visit_expr(value, expr_depth=expr_depth + 1, loop_depth=loop_depth)
             return
         if isinstance(node, ast.Compare):
-            self._count_node(depth)
+            self._count_expr(expr_depth)
             allowed_cmp = (
                 ast.Eq,
                 ast.NotEq,
@@ -520,33 +547,33 @@ class _StaticValidator:
                         f"forbidden comparison operator: {type(op).__name__}",
                         code="forbidden_operator",
                     )
-            self._visit_expr(node.left, depth=depth + 1, loop_depth=loop_depth)
+            self._visit_expr(node.left, expr_depth=expr_depth + 1, loop_depth=loop_depth)
             for comparator in node.comparators:
-                self._visit_expr(comparator, depth=depth + 1, loop_depth=loop_depth)
+                self._visit_expr(comparator, expr_depth=expr_depth + 1, loop_depth=loop_depth)
             return
         if isinstance(node, ast.Subscript):
-            self._count_node(depth)
-            self._visit_expr(node.value, depth=depth + 1, loop_depth=loop_depth)
-            self._visit_expr(node.slice, depth=depth + 1, loop_depth=loop_depth)
+            self._count_expr(expr_depth)
+            self._visit_expr(node.value, expr_depth=expr_depth + 1, loop_depth=loop_depth)
+            self._visit_expr(node.slice, expr_depth=expr_depth + 1, loop_depth=loop_depth)
             return
         if isinstance(node, ast.Slice):
-            self._count_node(depth)
+            self._count_expr(expr_depth)
             for part in (node.lower, node.upper, node.step):
                 if part is not None:
-                    self._visit_expr(part, depth=depth + 1, loop_depth=loop_depth)
+                    self._visit_expr(part, expr_depth=expr_depth + 1, loop_depth=loop_depth)
             return
         if isinstance(node, (ast.List, ast.Tuple)):
-            self._count_node(depth)
+            self._count_expr(expr_depth)
             if len(node.elts) > MAX_SEQ_LEN:
                 raise PtcValidationError(
                     f"sequence literal exceeds {MAX_SEQ_LEN} elements",
                     code="literal_too_large",
                 )
             for elt in node.elts:
-                self._visit_expr(elt, depth=depth + 1, loop_depth=loop_depth)
+                self._visit_expr(elt, expr_depth=expr_depth + 1, loop_depth=loop_depth)
             return
         if isinstance(node, ast.Dict):
-            self._count_node(depth)
+            self._count_expr(expr_depth)
             if len(node.keys) > MAX_DICT_LEN:
                 raise PtcValidationError(
                     f"dict literal exceeds {MAX_DICT_LEN} entries", code="literal_too_large"
@@ -556,25 +583,25 @@ class _StaticValidator:
                     raise PtcValidationError(
                         "dict unpacking is forbidden", code="forbidden_node"
                     )
-                self._visit_expr(key_node, depth=depth + 1, loop_depth=loop_depth)
-                self._visit_expr(value_node, depth=depth + 1, loop_depth=loop_depth)
+                self._visit_expr(key_node, expr_depth=expr_depth + 1, loop_depth=loop_depth)
+                self._visit_expr(value_node, expr_depth=expr_depth + 1, loop_depth=loop_depth)
             return
         if isinstance(node, ast.IfExp):
-            self._count_node(depth)
-            self._visit_expr(node.test, depth=depth + 1, loop_depth=loop_depth)
-            self._visit_expr(node.body, depth=depth + 1, loop_depth=loop_depth)
-            self._visit_expr(node.orelse, depth=depth + 1, loop_depth=loop_depth)
+            self._count_expr(expr_depth)
+            self._visit_expr(node.test, expr_depth=expr_depth + 1, loop_depth=loop_depth)
+            self._visit_expr(node.body, expr_depth=expr_depth + 1, loop_depth=loop_depth)
+            self._visit_expr(node.orelse, expr_depth=expr_depth + 1, loop_depth=loop_depth)
             return
         if isinstance(node, ast.JoinedStr):
-            self._count_node(depth)
-            self._validate_joined_str(node, depth=depth, loop_depth=loop_depth)
+            self._count_expr(expr_depth)
+            self._validate_joined_str(node, expr_depth=expr_depth, loop_depth=loop_depth)
             return
         if isinstance(node, ast.FormattedValue):
             raise PtcValidationError(
                 "FormattedValue is only valid inside an f-string", code="fstring_unsafe"
             )
         if isinstance(node, ast.Call):
-            self._visit_call(node, depth=depth, loop_depth=loop_depth)
+            self._visit_call(node, expr_depth=expr_depth, loop_depth=loop_depth)
             return
         if isinstance(node, ast.Attribute):
             raise PtcValidationError(
@@ -584,8 +611,8 @@ class _StaticValidator:
             f"forbidden expression: {type(node).__name__}", code="forbidden_node"
         )
 
-    def _visit_constant(self, node: ast.Constant, *, depth: int) -> None:
-        self._count_node(depth)
+    def _visit_constant(self, node: ast.Constant, *, expr_depth: int) -> None:
+        self._count_expr(expr_depth)
         value = node.value
         if value is None or type(value) is bool:
             return
@@ -657,84 +684,36 @@ class _StaticValidator:
                 )
 
     def _validate_joined_str(
-        self, node: ast.JoinedStr, *, depth: int, loop_depth: int
+        self, node: ast.JoinedStr, *, expr_depth: int, loop_depth: int
     ) -> None:
         for value in node.values:
             if isinstance(value, ast.Constant):
-                self._visit_constant(value, depth=depth + 1)
+                self._visit_constant(value, expr_depth=expr_depth + 1)
             elif isinstance(value, ast.FormattedValue):
-                self._visit_formatted_value(value, depth=depth + 1, loop_depth=loop_depth)
+                self._visit_formatted_value(
+                    value, expr_depth=expr_depth + 1, loop_depth=loop_depth
+                )
             else:
                 raise PtcValidationError(
                     "unsupported f-string component", code="fstring_unsafe"
                 )
 
     def _visit_formatted_value(
-        self, node: ast.FormattedValue, *, depth: int, loop_depth: int
+        self, node: ast.FormattedValue, *, expr_depth: int, loop_depth: int
     ) -> None:
-        self._count_node(depth)
-        inner = node.value
-        if isinstance(inner, ast.Name):
-            self._count_node(depth + 1)
-            self._check_identifier(inner.id)
-        elif isinstance(inner, ast.Constant):
-            self._visit_constant(inner, depth=depth + 1)
-        else:
+        self._count_expr(expr_depth)
+        if node.conversion != -1:
             raise PtcValidationError(
-                "f-string expressions may only be a bare name or literal",
-                code="fstring_unsafe",
+                "f-string conversions (!r/!s/!a) are forbidden", code="fstring_unsafe"
             )
-        if node.conversion not in (-1, 115, 114, 97):
+        if node.format_spec is not None:
             raise PtcValidationError(
-                "unsupported f-string conversion", code="fstring_unsafe"
+                "f-string format_spec is forbidden", code="fstring_unsafe"
             )
-        self._validate_format_spec(node.format_spec, depth=depth + 1, loop_depth=loop_depth)
-
-    def _validate_format_spec(
-        self, spec: ast.expr | None, *, depth: int, loop_depth: int
-    ) -> None:
-        del loop_depth
-        if spec is None:
-            return
-        if isinstance(spec, ast.Constant):
-            if not isinstance(spec.value, str):
-                raise PtcValidationError(
-                    "f-string format_spec must be a string literal", code="fstring_unsafe"
-                )
-            self._visit_constant(spec, depth=depth)
-            if _SAFE_FORMAT_SPEC_RE.fullmatch(spec.value) is None:
-                raise PtcValidationError(
-                    f"unsafe f-string format_spec: {spec.value!r}", code="fstring_unsafe"
-                )
-            return
-        if isinstance(spec, ast.JoinedStr):
-            self._count_node(depth)
-            pieces: list[str] = []
-            for value in spec.values:
-                if not isinstance(value, ast.Constant) or not isinstance(value.value, str):
-                    raise PtcValidationError(
-                        "f-string format_spec may only contain literal text",
-                        code="fstring_unsafe",
-                    )
-                self._count_node(depth + 1)
-                if len(value.value) > MAX_LITERAL_LEN:
-                    raise PtcValidationError(
-                        f"string literal exceeds {MAX_LITERAL_LEN} characters",
-                        code="literal_too_large",
-                    )
-                pieces.append(value.value)
-            combined = "".join(pieces)
-            if _SAFE_FORMAT_SPEC_RE.fullmatch(combined) is None:
-                raise PtcValidationError(
-                    f"unsafe f-string format_spec: {combined!r}", code="fstring_unsafe"
-                )
-            return
-        raise PtcValidationError(
-            "f-string format_spec must be literal text", code="fstring_unsafe"
-        )
+        self._visit_expr(node.value, expr_depth=expr_depth + 1, loop_depth=loop_depth)
 
     def _visit_keywords(
-        self, keywords: list[ast.keyword], *, depth: int, loop_depth: int
+        self, keywords: list[ast.keyword], *, expr_depth: int, loop_depth: int
     ) -> None:
         for kw in keywords:
             if kw.arg is None:
@@ -746,32 +725,45 @@ class _StaticValidator:
                     f"keyword names starting with '_' are forbidden: {kw.arg!r}",
                     code="forbidden_identifier",
                 )
-            self._count_node(depth + 1)
-            self._visit_expr(kw.value, depth=depth + 1, loop_depth=loop_depth)
+            self._count_expr(expr_depth + 1)
+            self._visit_expr(kw.value, expr_depth=expr_depth + 1, loop_depth=loop_depth)
 
-    def _visit_call(self, node: ast.Call, *, depth: int, loop_depth: int) -> None:
-        self._count_node(depth)
+    def _visit_call(self, node: ast.Call, *, expr_depth: int, loop_depth: int) -> None:
+        self._count_expr(expr_depth)
         func = node.func
         if isinstance(func, ast.Attribute):
-            base = func.value
-            if not isinstance(base, ast.Name) or base.id != "ctx":
-                raise PtcValidationError(
-                    "only ctx.<method>() calls are allowed", code="forbidden_call"
-                )
-            self._count_node(depth + 1)
-            self._count_node(depth + 2)
             if func.attr.startswith("_"):
                 raise PtcValidationError(
                     f"attributes starting with '_' are forbidden: {func.attr!r}",
                     code="forbidden_identifier",
                 )
-            if func.attr not in TOOLBOX_METHODS:
-                raise PtcValidationError(
-                    f"unknown tool method: ctx.{func.attr}", code="unknown_tool"
+            base = func.value
+            if isinstance(base, ast.Name) and base.id == "ctx":
+                self._count_expr(expr_depth + 1)
+                self._count_expr(expr_depth + 2)
+                if func.attr not in TOOLBOX_METHODS:
+                    raise PtcValidationError(
+                        f"unknown tool method: ctx.{func.attr}", code="unknown_tool"
+                    )
+                for arg in node.args:
+                    self._visit_expr(arg, expr_depth=expr_depth + 1, loop_depth=loop_depth)
+                self._visit_keywords(
+                    node.keywords, expr_depth=expr_depth, loop_depth=loop_depth
                 )
+                return
+            if func.attr not in SAFE_VALUE_METHODS:
+                raise PtcValidationError(
+                    f"forbidden method call: .{func.attr}()", code="forbidden_call"
+                )
+            if node.keywords:
+                raise PtcValidationError(
+                    f"value method .{func.attr}() does not accept keyword arguments",
+                    code="forbidden_call",
+                )
+            self._count_expr(expr_depth + 1)
+            self._visit_expr(base, expr_depth=expr_depth + 2, loop_depth=loop_depth)
             for arg in node.args:
-                self._visit_expr(arg, depth=depth + 1, loop_depth=loop_depth)
-            self._visit_keywords(node.keywords, depth=depth, loop_depth=loop_depth)
+                self._visit_expr(arg, expr_depth=expr_depth + 1, loop_depth=loop_depth)
             return
         if isinstance(func, ast.Name):
             if func.id.startswith("_"):
@@ -784,9 +776,9 @@ class _StaticValidator:
                     f"only ctx.<method>() or safe builtins may be called, got {func.id!r}",
                     code="forbidden_call",
                 )
-            self._count_node(depth + 1)
+            self._count_expr(expr_depth + 1)
             for arg in node.args:
-                self._visit_expr(arg, depth=depth + 1, loop_depth=loop_depth)
+                self._visit_expr(arg, expr_depth=expr_depth + 1, loop_depth=loop_depth)
             if node.keywords:
                 raise PtcValidationError(
                     "builtin calls do not accept keyword arguments", code="forbidden_call"
@@ -827,6 +819,7 @@ def validate_ptc_source(source: str) -> ValidatedProgram:
         tree=tree,
         node_count=validator.node_count,
         max_depth=validator.max_depth,
+        max_expr_depth=validator.max_expr_depth,
     )
 
 
@@ -1481,81 +1474,46 @@ class PtcInterpreter:
         return "".join(parts)
 
     def _format_value(self, node: ast.FormattedValue) -> str:
-        inner_node = node.value
-        if isinstance(inner_node, ast.Constant):
-            inner: Any = inner_node.value
-        elif isinstance(inner_node, ast.Name):
-            inner = self._lookup(inner_node.id)
-        else:
-            raise FatalPolicyError(
-                "unsafe f-string expression", code="fstring_unsafe"
-            )
-        if isinstance(inner, (list, tuple, dict)):
+        if node.conversion != -1 or node.format_spec is not None:
+            raise FatalPolicyError("unsafe f-string formatting", code="fstring_unsafe")
+        inner = self._eval(node.value)
+        if inner is not None and type(inner) not in (bool, int, float, str):
             raise _ScriptRuntimeError(
                 "f-string interpolation only supports scalar values"
             )
-        if isinstance(inner, float) and not math.isfinite(inner):
+        if type(inner) is float and not math.isfinite(inner):
             raise FatalPolicyError("non-finite float", code="float_limit_exceeded")
-        if node.conversion == 115:
-            inner = str(inner)
-        elif node.conversion == 114:
-            inner = repr(inner)
-        elif node.conversion == 97:
-            inner = ascii(inner)
-        elif node.conversion != -1:
-            raise FatalPolicyError("unsupported f-string conversion", code="fstring_unsafe")
-        spec = self._format_spec_text(node.format_spec)
-        try:
-            piece = format(inner, spec)
-        except (TypeError, ValueError) as exc:
-            raise _ScriptRuntimeError(f"invalid format for value: {exc}") from exc
-        return _check_str(piece)
-
-    @staticmethod
-    def _format_spec_text(spec_node: ast.expr | None) -> str:
-        if spec_node is None:
-            return ""
-        if isinstance(spec_node, ast.Constant):
-            if not isinstance(spec_node.value, str):
-                raise FatalPolicyError(
-                    "f-string format_spec must be literal text", code="fstring_unsafe"
-                )
-            text = spec_node.value
-        elif isinstance(spec_node, ast.JoinedStr):
-            pieces: list[str] = []
-            for value in spec_node.values:
-                if not isinstance(value, ast.Constant) or not isinstance(value.value, str):
-                    raise FatalPolicyError(
-                        "f-string format_spec may only contain literal text",
-                        code="fstring_unsafe",
-                    )
-                pieces.append(value.value)
-            text = "".join(pieces)
-        else:
-            raise FatalPolicyError(
-                "f-string format_spec must be literal text", code="fstring_unsafe"
-            )
-        if text and _SAFE_FORMAT_SPEC_RE.fullmatch(text) is None:
-            raise FatalPolicyError(
-                f"unsafe f-string format_spec: {text!r}", code="fstring_unsafe"
-            )
-        return text
+        return _check_str(str(inner))
 
     def _eval_call(self, node: ast.Call) -> Any:
         func = node.func
         if isinstance(func, ast.Attribute):
-            if not isinstance(func.value, ast.Name) or func.value.id != "ctx":
-                raise FatalPolicyError(
-                    "only ctx.<method>() calls are allowed", code="forbidden_call"
-                )
             method_name = func.attr
-            if method_name.startswith("_") or method_name not in TOOLBOX_METHODS:
+            if method_name.startswith("_"):
                 raise FatalPolicyError(
-                    f"unknown or forbidden tool method: {method_name}", code="unknown_tool"
+                    f"forbidden attribute method: {method_name}", code="forbidden_call"
                 )
+            if isinstance(func.value, ast.Name) and func.value.id == "ctx":
+                if method_name not in TOOLBOX_METHODS:
+                    raise FatalPolicyError(
+                        f"unknown or forbidden tool method: {method_name}",
+                        code="unknown_tool",
+                    )
+                args = [self._eval(arg) for arg in node.args]
+                kwargs = self._eval_keywords(node.keywords)
+                return self._invoke_tool(method_name, args, kwargs)
+            if method_name not in SAFE_VALUE_METHODS:
+                raise FatalPolicyError(
+                    f"forbidden method call: .{method_name}()", code="forbidden_call"
+                )
+            if node.keywords:
+                raise FatalPolicyError(
+                    f"value method .{method_name}() does not accept keyword arguments",
+                    code="forbidden_call",
+                )
+            target = self._eval(func.value)
             args = [self._eval(arg) for arg in node.args]
-            kwargs = self._eval_keywords(node.keywords)
-            return self._invoke_tool(method_name, args, kwargs)
+            return self._call_value_method(target, method_name, args)
         if isinstance(func, ast.Name):
             if func.id not in SAFE_BUILTINS:
                 raise FatalPolicyError(
@@ -1569,6 +1527,80 @@ class PtcInterpreter:
             return self._call_builtin(func.id, args)
         raise FatalPolicyError(
             f"forbidden call target: {type(func).__name__}", code="forbidden_call"
+        )
+
+    @staticmethod
+    def _clone_plain(value: Any, *, depth: int = 0, budget: list[int] | None = None) -> Any:
+        counter = budget if budget is not None else [0]
+        counter[0] += 1
+        if depth > MAX_RETURN_DEPTH or counter[0] > MAX_RETURN_NODES:
+            raise FatalPolicyError(
+                "value exceeds defensive copy complexity budget",
+                code="unsanitized_tool_return",
+            )
+        if value is None or type(value) in (bool, int, float, str):
+            return value
+        if type(value) is list:
+            return [
+                PtcInterpreter._clone_plain(item, depth=depth + 1, budget=counter)
+                for item in value
+            ]
+        if type(value) is tuple:
+            return tuple(
+                PtcInterpreter._clone_plain(item, depth=depth + 1, budget=counter)
+                for item in value
+            )
+        if type(value) is dict:
+            return {
+                PtcInterpreter._clone_plain(
+                    key, depth=depth + 1, budget=counter
+                ): PtcInterpreter._clone_plain(item, depth=depth + 1, budget=counter)
+                for key, item in value.items()
+            }
+        raise FatalPolicyError(
+            f"disallowed host object type {type(value).__name__!r}",
+            code="unsanitized_tool_return",
+        )
+
+    def _call_value_method(self, target: Any, method_name: str, args: list[Any]) -> Any:
+        if type(target) is str:
+            if method_name == "lower":
+                if args:
+                    raise _ScriptRuntimeError("str.lower() takes no arguments")
+                return _check_str(target.lower())
+            if method_name == "upper":
+                if args:
+                    raise _ScriptRuntimeError("str.upper() takes no arguments")
+                return _check_str(target.upper())
+            if method_name == "strip":
+                if not args:
+                    return _check_str(target.strip())
+                if len(args) == 1 and type(args[0]) is str:
+                    return _check_str(target.strip(args[0]))
+                raise _ScriptRuntimeError("str.strip() expects 0 or 1 str argument")
+            if method_name == "startswith":
+                if len(args) == 1 and type(args[0]) is str:
+                    return target.startswith(args[0])
+                raise _ScriptRuntimeError("str.startswith() expects 1 str argument")
+            if method_name == "endswith":
+                if len(args) == 1 and type(args[0]) is str:
+                    return target.endswith(args[0])
+                raise _ScriptRuntimeError("str.endswith() expects 1 str argument")
+            raise _ScriptRuntimeError(f"str does not support .{method_name}()")
+        if type(target) is dict and method_name == "get":
+            if not 1 <= len(args) <= 2:
+                raise _ScriptRuntimeError("dict.get() expects 1 or 2 arguments")
+            key = args[0]
+            if key is not None and type(key) not in (bool, int, float, str):
+                raise _ScriptRuntimeError("dict.get() key must be a primitive scalar")
+            default = args[1] if len(args) == 2 else None
+            return self._clone_plain(target.get(key, default))
+        if method_name not in SAFE_VALUE_METHODS:
+            raise FatalPolicyError(
+                f"forbidden method call: .{method_name}()", code="forbidden_call"
+            )
+        raise _ScriptRuntimeError(
+            f"object of type {type(target).__name__} does not support .{method_name}()"
         )
 
     def _eval_keywords(self, keywords: list[ast.keyword]) -> dict[str, Any]:
@@ -1630,6 +1662,18 @@ class PtcInterpreter:
         return payload
 
     def _call_builtin(self, name: str, args: list[Any]) -> Any:
+        if name == "str":
+            if len(args) != 1:
+                raise _ScriptRuntimeError("str() takes exactly one argument")
+            value = args[0]
+            if value is not None and type(value) not in (bool, int, float, str):
+                raise FatalPolicyError(
+                    f"str() only accepts primitive values, not {type(value).__name__}",
+                    code="invalid_str_arg",
+                )
+            if type(value) is float and not math.isfinite(value):
+                raise FatalPolicyError("non-finite float", code="float_limit_exceeded")
+            return _check_str(str(value))
         if name == "len":
             if len(args) != 1:
                 raise _ScriptRuntimeError("len() takes exactly one argument")
@@ -3045,48 +3089,94 @@ def run_offline_mock_benchmark() -> dict[str, Any]:
 
 _PTC_SYSTEM_PROMPT = (
     "You write short Python scripts for LingPaw's restricted PTC (Programmatic Tool "
-    "Calling) desktop sandbox. Output ONLY the script body: no markdown fences, no prose.\n\n"
-    "Sandbox rules:\n"
-    "- Statements: assignment (single name or flat tuple), augmented assignment, "
-    "if/elif/else, for loops over range(N) or sequences (max 16 iterations), break, "
-    "continue, expression statements.\n"
-    "- Forbidden: imports, functions, classes, try/except, while, with, lambdas, "
-    "comprehensions, generators, await/yield, del, global/nonlocal, raise, assert.\n"
-    "- Operators: + - * / // % & | ^ >> comparisons, and/or/not, in/not in, is/is not, "
-    "ternary. '**' and '<<' are forbidden.\n"
-    "- No attribute access except ctx.<method>(...) calls. No identifiers or attributes "
-    "starting with '_'. Do not assign to ctx or builtin names.\n"
-    "- Builtins (positional args only): len, min, max, abs, round, range, enumerate, "
-    "any, all.\n"
-    "- f-strings: only bare variable names or literals inside {...}; no attribute, "
-    "subscript or call inside f-strings; format spec limited to optional alignment/sign, "
-    "optional .Nf/.Nd precision (1-2 digits) and d/f/s type.\n"
-    "- Limits: source <= 8192 bytes, <= 300 AST nodes, nesting depth <= 8, string <= 4096 "
-    "chars, int abs <= 1e9, fuel budget 120 (1 per statement + 1 per ctx.* call), "
-    "<= 12 write calls, <= 24 read calls, wall clock 8s.\n"
-    "- Execution runs in shadow_mode=True: tool calls are simulated and produce zero real "
-    "desktop side effects.\n\n"
-    "Toolbox (every call returns a dict with keys ok: bool, data: any, code: str, "
-    "message: str, candidates: list[str]):\n"
-    '- ctx.list_controls(window="", query="") -> data {"controls": [{"id", "name", '
-    '"type", "window", "enabled", "risk"}]}\n'
-    '- ctx.uia_text(control_id) -> data {"control_id", "text"}\n'
-    '- ctx.uia_invoke(control_id) -> data {"control_id", "invoked"}; high-risk controls '
-    'return ok=False with code="confirmation_required": do not retry, report needs_human.\n'
-    "- ctx.uia_set_value(control_id, value)\n"
-    '- ctx.uia_key(window, keys)  (e.g. "ctrl+l", "enter", "f5")\n'
-    "- ctx.focus_window(title)\n"
-    '- ctx.scroll(window, direction="down", amount=1)  (up/down/left/right)\n'
-    '- ctx.wait_until_control(name, timeout_ms=3000, window="") -> data {"found": True, '
-    '"control": {...}, "polls": int, "waited_ms": int}; timeout -> ok=False, '
-    'code="timeout"\n'
-    '- ctx.wait_until_change(window="", timeout_ms=3000) -> data {"changed": True, '
-    '"revision": int, "polls": int, "waited_ms": int}\n'
-    "- ctx.sleep_ms(ms)\n"
-    '- ctx.done(summary="", status="ok")  (status: "ok" | "failed" | "needs_human")\n\n'
-    "Prefer ctx.wait_until_control / ctx.wait_until_change for asynchronous UI instead of "
-    "polling loops. Check r[\"ok\"] on every tool result and retry transient failures at "
-    "most a few times. End every script with ctx.done(...)."
+    "Calling) desktop sandbox. Output ONLY raw Python statements: no markdown fences, "
+    "no comments needed, no prose.\n\n"
+    "ALLOWED syntax (strict subset):\n"
+    "- Statements: simple assignment (`x = ...` or `a, b = ...`), augmented assignment "
+    "(`n += 1`), `if`/`elif`/`else`, `for x in seq:` (max 16 iterations, no `for-else`), "
+    "`break`, `continue`, expression statements.\n"
+    "- Builtins (positional args only): `len`, `min`, `max`, `abs`, `round`, `range`, "
+    "`enumerate`, `any`, `all`, `str` (primitives only: None/bool/int/float/str).\n"
+    "- Safe read-only value methods (positional args only): "
+    "`s.lower()`, `s.upper()`, `s.strip()`, `s.startswith(p)`, `s.endswith(p)`, "
+    "`d.get(key, default)`.\n"
+    "- f-strings: any safe expression inside `{...}` (e.g. `f\"{r.get('code', '')}\"`, "
+    "`f\"{len(items)}\"`), but NO format specifiers (`:.2f`, `:>10`) and NO conversions "
+    "(`!r`, `!s`, `!a`).\n"
+    "- Limits: <= 8192 bytes, <= 300 AST nodes, statement nesting <= 8, expression depth "
+    "<= 16, fuel 120, <= 12 write calls, <= 24 read calls, wall clock 8s.\n\n"
+    "STRICTLY FORBIDDEN (causes immediate validation failure):\n"
+    "- NO `import` / `from ... import`.\n"
+    "- NO `def`, `class`, `lambda`, `try`/`except`, `while`, `with`, `pass`, `assert`, "
+    "`del`, `raise`, `return`, `global`, `nonlocal`, `await`, `yield`.\n"
+    "- NO list/dict/set comprehensions or generator expressions (`[x for x in xs]`).\n"
+    "- NO subscript/attribute mutation (`d[k] = v`, `lst[0] = v`, `obj.x = v`) and NO "
+    "mutating methods (`append`, `extend`, `pop`, `update`, `setdefault`, `sort`, "
+    "`format`, `replace`, `split`, `join`). Use simple scalar variables and `for`/`if`.\n"
+    "- NO `**` or `<<` operators. NO identifiers or attributes starting with `_`. "
+    "Never assign to `ctx` or builtin names.\n\n"
+    "Toolbox (every call returns `{\"ok\": bool, \"data\": any, \"code\": str, "
+    "\"message\": str, \"candidates\": list[str]}`):\n"
+    '- `ctx.focus_window(title)`\n'
+    '- `ctx.list_controls(window="", query="")` -> `data={"controls": [{"id", "name", '
+    '"type", "window", "enabled", "risk"}], "count": int}`\n'
+    '- `ctx.uia_text(control_id)` -> `data={"control_id", "text"}`\n'
+    '- `ctx.uia_invoke(control_id)` -> `data={"control_id", "invoked"}` '
+    '(if `code == "confirmation_required"`, do NOT retry; call `ctx.done(..., "needs_human")`)\n'
+    '- `ctx.uia_set_value(control_id, value)`\n'
+    '- `ctx.uia_key(window, keys)` (e.g. `"ctrl+l"`, `"enter"`, `"f5"`, `"space"`, '
+    'or multi-char text like `"(365-27)/4"` in ONE call to save write budget)\n'
+    '- `ctx.scroll(window, direction="down", amount=1)` (direction: up/down/left/right)\n'
+    '- `ctx.wait_until_control(name, timeout_ms=3000, window="")` -> '
+    '`data={"found": True, "control": {...}, "polls": int, "waited_ms": int}`\n'
+    '- `ctx.wait_until_change(window="", timeout_ms=3000)` -> '
+    '`data={"changed": True, "revision": int, "polls": int, "waited_ms": int}`\n'
+    '- `ctx.sleep_ms(ms)` (0..5000)\n'
+    '- `ctx.done(summary="", status="ok")` (status: `"ok"` | `"failed"` | `"needs_human"`)\n\n'
+    "Rules of thumb:\n"
+    "- Keep control flow FLAT (<= 5 nested `if`/`for` blocks). Do NOT wrap the whole "
+    "script inside cascading `if/else` blocks; use `ctx.wait_until_control` directly for "
+    "async UI instead of nested polling loops.\n"
+    "- Batch multi-character typing into ONE `ctx.uia_key(window, \"(365-27)/4\")` call "
+    "(do not send 10+ single-char `uia_key` calls — write budget is 12).\n"
+    "- Always guard dict lookups with `.get(...)` and check `r.get(\"ok\")` before reading "
+    "`r.get(\"data\")`.\n"
+    "- NEVER build or mutate dicts/lists (`d[k] = v` is forbidden); store found IDs in "
+    "simple scalar variables (`found_id = \"\"`) and finish with `ctx.done(summary, status)` "
+    "(you may set `result = {...}` before `ctx.done`).\n\n"
+    "Example 1 (search & invoke with `.get()` and `.lower()`):\n"
+    'ctx.focus_window("Settings")\n'
+    'found_id = ""\n'
+    "for i in range(3):\n"
+    '    r = ctx.list_controls("Settings", "Search")\n'
+    '    if r.get("ok"):\n'
+    '        controls = r.get("data", {}).get("controls", [])\n'
+    "        for item in controls:\n"
+    '            if "search" in item.get("name", "").lower().strip():\n'
+    '                found_id = item.get("id", "")\n'
+    "                break\n"
+    '    if found_id != "":\n'
+    "        break\n"
+    'if found_id == "":\n'
+    '    ctx.done("search box not found", "failed")\n'
+    "else:\n"
+    '    ctx.uia_set_value(found_id, "wifi")\n'
+    '    ctx.done(f"set query on {found_id}", "ok")\n\n'
+    "Example 2 (async wait + high-risk preview):\n"
+    'ctx.focus_window("Mail")\n'
+    'w = ctx.wait_until_control("Send", 3000, "Mail")\n'
+    'if not w.get("ok"):\n'
+    '    ctx.done(f"missing send button: {w.get(\'code\', \'\')}", "failed")\n'
+    "else:\n"
+    '    ctrl = w.get("data", {}).get("control", {})\n'
+    '    if ctrl.get("risk", "") == "high":\n'
+    '        ctx.done("high-risk send preview ready", "needs_human")\n'
+    "    else:\n"
+    '        p = ctx.uia_invoke(ctrl.get("id", ""))\n'
+    '        if not p.get("ok") and p.get("code", "") == "confirmation_required":\n'
+    '            ctx.done("waiting for human confirmation", "needs_human")\n'
+    "        else:\n"
+    '            ctx.done("sent", "ok")'
 )
 
 
@@ -3251,6 +3341,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Generate PTC scripts with FAST_MODEL from .env and shadow-evaluate them.",
     )
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=None,
+        help="Optional path to a .env file for --live credentials.",
+    )
     return parser
 
 
@@ -3268,7 +3364,12 @@ def main(
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
 
-    resolved_settings = settings if settings is not None else get_settings()
+    if settings is not None:
+        resolved_settings = settings
+    elif args.env_file is not None:
+        resolved_settings = LingPawSettings(_env_file=args.env_file)  # type: ignore[call-arg]
+    else:
+        resolved_settings = get_settings()
     configure_logging(resolved_settings)
     secrets = resolved_settings.secret_values()
     try:

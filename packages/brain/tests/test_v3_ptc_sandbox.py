@@ -77,6 +77,19 @@ from lingpaw.safety.touch_guard import IdempotentTouchGuard, MockEmulatorDriver
         "other.read()",
         "ctx.inner.read()",
         "ctx.read()()",
+        "d.pop('a')",
+        "d.setdefault('a', 1)",
+        "d.update({'a': 1})",
+        "s.format('x')",
+        "lst.append(1)",
+        "x.__class__()",
+        "fn = s.lower",
+        "fn = d.get",
+        "d.get(key='a')",
+        "s.strip(chars=' ')",
+        "str.lower('A')",
+        "str = 1",
+        "alias = str",
         "open('path')",
         "getattr(ctx, 'read')",
         "ctx = 1",
@@ -88,14 +101,17 @@ from lingpaw.safety.touch_guard import IdempotentTouchGuard, MockEmulatorDriver
         "break",
         "continue",
         "for idx in []:\n    break\nelse:\n    ctx.done('no')",
-        "f'{data[0]}'",
         "f'{data.attr}'",
-        "f'{ctx.read()}'",
-        "f'{num + 1}'",
+        "f'{x.__class__}'",
+        "f'{d.pop(\"a\")}'",
         "f'{num:{width}}'",
         "f'{num:{obj.width}}'",
         "f'{num:999999999}'",
+        "f'{\"a\":999999}'",
+        "f'{num:.2f}'",
         "f'{num!r}'",
+        "f'{num!s}'",
+        "f'{num!a}'",
         "1e999",
         "1j",
         "{**opts}",
@@ -121,7 +137,11 @@ def test_utf8_byte_limit_precedes_parsing(monkeypatch: pytest.MonkeyPatch) -> No
     ("source", "code"),
     [
         ("1\n" * 150, "node_limit"),
-        ("-" * 7 + "1", "depth_limit"),
+        ("-" * 16 + "1", "depth_limit"),
+        (
+            "".join("    " * i + "if True:\n" for i in range(8)) + "    " * 8 + "x = 1",
+            "depth_limit",
+        ),
         (repr("a" * 4097), "literal_limit"),
         (repr(b"a" * 4097), "literal_limit"),
         ("1000000001", "integer_limit"),
@@ -141,6 +161,7 @@ def test_default_static_limits(source: str, code: str) -> None:
         ("max_source_bytes", 8192),
         ("max_ast_nodes", 300),
         ("max_ast_depth", 8),
+        ("max_expr_depth", 16),
         ("max_literal_len", 4096),
         ("max_wall_time_s", 8.0),
     ],
@@ -158,7 +179,9 @@ def test_container_literal_and_inclusive_thresholds() -> None:
     for text in ("[1,2,3]", "(1,2,3)", "{'a': 1, 'b': 2, 'c': 3}"):
         with pytest.raises(FatalPolicyError):
             validator.validate(text)
-    PTCStaticValidator().validate("-" * 6 + "1\n" + repr("a" * 4096))
+    PTCStaticValidator().validate("-" * 15 + "1\n" + repr("a" * 4096))
+    nested_7 = "".join("    " * i + "if True:\n" for i in range(7)) + "    " * 7 + "x = 1"
+    PTCStaticValidator().validate(nested_7)
 
 
 def test_entire_script_checked_before_first_dispatch() -> None:
@@ -213,11 +236,99 @@ size = len(range(16))
 number = round(abs(-3.125), 2)
 flags = {"one": any([False, True]), "all": all([True, True])}
 if flags["one"] and flags["all"] and small < big < total:
-    ctx.done(f"{total}:{size}:{number:.2f}:{1}")
+    ctx.done(f"{total}:{size}:{number}:{1}")
 ctx.done("not reached")
 """)
     assert report.ok and report.done_summary == "10:16:3.12:1"
     assert report.tool_trace == ("done",)
+
+
+def test_calibrated_ergonomics_methods_str_fstring_and_expr_depth() -> None:
+    runner = RestrictedPTCRunner(
+        {
+            "read": ToolDescriptor(
+                "read",
+                lambda: ToolResult(
+                    ok=True,
+                    code="OK_200",
+                    data={"items": [{"name": "  Hello_World!  "}]},
+                ),
+                "read_only",
+            )
+        }
+    )
+    report = runner.run("""
+r = ctx.read()
+items = r.get("data", {}).get("items", [])
+item = items[0]
+if item.get("name", "").lower().strip() == "hello_world!":
+    upper = item.get("name", "").strip().upper()
+    trimmed = "---abc---".strip("-")
+    ok_prefix = upper.startswith("HELLO")
+    ok_suffix = upper.endswith("!")
+    fallback = r.get("missing", "fb")
+    none_val = r.get("missing")
+    s_vals = f"{str(42)}:{str(True)}:{str(None)}:{str(1.5)}:{str('ok')}"
+    ctx.done(
+        f"{r['code']}|{len(items)}|{item.get('name', '').lower().strip()}|"
+        f"{trimmed}|{ok_prefix}|{ok_suffix}|{fallback}|{none_val}|{s_vals}"
+    )
+""")
+    assert report.ok
+    assert report.done_summary == (
+        "OK_200|1|hello_world!|abc|True|True|fb|None|42:True:None:1.5:ok"
+    )
+
+    # Expression depths 9..16 succeed inside nested control flow
+    deep_expr = (
+        "if True:\n    if True:\n        x = "
+        + " + ".join(["1"] * 12)
+        + "\n        ctx.done(f'{x}')"
+    )
+    deep_report = RestrictedPTCRunner().run(deep_expr)
+    assert deep_report.ok and deep_report.done_summary == "12"
+
+
+@pytest.mark.parametrize(
+    ("source", "reason"),
+    [
+        ("x = str([1, 2, 3])", "invalid_str"),
+        ("x = str({'a': 1})", "invalid_str"),
+        ("x = str((1, 2))", "invalid_str"),
+        ("x = str()", "invalid_str"),
+        ("x = str(1, 2)", "invalid_str"),
+        ("s = 'ß' * 3000\nx = s.upper()", "string_limit"),
+        ("s = 'abc'\nx = s.lower(1)", "forbidden_call"),
+        ("s = 'abc'\nx = s.strip(1)", "forbidden_call"),
+        ("s = 'abc'\nx = s.startswith(1)", "forbidden_call"),
+        ("s = 'abc'\nx = s.endswith(1)", "forbidden_call"),
+        ("d = {'a': 1}\nx = d.get()", "forbidden_call"),
+        ("d = {'a': 1}\nx = d.get('a', 1, 2)", "forbidden_call"),
+        ("d = {'a': 1}\nx = d.get([1])", "forbidden_call"),
+        ("n = 42\nx = n.lower()", "forbidden_call"),
+        ("s = 'abc'\nx = s.get('a')", "forbidden_call"),
+        ("xs = [1, 2]\nx = f'{xs}'", "unsafe_fstring"),
+        ("d = {'a': 1}\nx = f'{d}'", "unsafe_fstring"),
+    ],
+)
+def test_calibrated_ergonomics_security_bounds_remain_blocked(source: str, reason: str) -> None:
+    report = RestrictedPTCRunner().run(source + "\nctx.done('unreachable')")
+    assert not report.ok and report.aborted_reason == reason
+    assert not report.done_summary
+
+
+def test_core_ptc_has_no_dynamic_exec_or_getattr_dispatch() -> None:
+    from pathlib import Path
+
+    import lingpaw.core.ptc.ast_validator as validator_mod
+    import lingpaw.core.ptc.interpreter as interp_mod
+
+    banned = {"eval", "exec", "compile", "__import__", "getattr", "setattr", "delattr"}
+    for mod in (validator_mod, interp_mod):
+        tree = ast.parse(Path(str(mod.__file__)).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                assert node.func.id not in banned
 
 
 def test_statement_and_tool_fuel_are_distinct_and_reset_per_run() -> None:
