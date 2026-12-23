@@ -6,8 +6,7 @@ import asyncio
 import math
 import threading
 import time
-from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Literal
@@ -18,6 +17,14 @@ from lingpaw.core.safety.runtime_bridge import StopSignal
 ConfirmSource = Literal["ui_click", "physical_key"]
 ConfirmStatus = Literal["approved", "denied", "cancelled", "expired", "already_consumed"]
 NormalizedBox = tuple[float, float, float, float]
+
+
+def is_normalized_box(box: Sequence[float]) -> bool:
+    """Coordinates are relative to the target ClientRect on a 0..1000 scale."""
+    if len(box) != 4 or any(type(value) not in (int, float) for value in box):
+        return False
+    left, top, right, bottom = box
+    return 0 <= left < right <= 1000 and 0 <= top < bottom <= 1000
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,10 +40,8 @@ class ConfirmRequest:
         texts = (self.cartridge_id, self.action_summary, self.risk_reason)
         if not all(text.strip() for text in texts):
             raise ValueError("A confirmation requires a cartridge, action and risk")
-        if self.roi_norm_box is not None:
-            left, top, right, bottom = self.roi_norm_box
-            if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
-                raise ValueError("Expected a normalized [left, top, right, bottom] box")
+        if self.roi_norm_box is not None and not is_normalized_box(self.roi_norm_box):
+            raise ValueError("Expected a 0..1000 normalized [left, top, right, bottom] box")
 
 
 @dataclass
@@ -56,7 +61,7 @@ class ConfirmGate:
         self._clock = clock
         self._lock = threading.Lock()
         self._pending: dict[str, _Pending] = {}
-        self._expired: deque[str] = deque(maxlen=1024)
+        self._expired: set[str] = set()
         stop_signal.register_callback(self._on_stop)
 
     def _open(
@@ -113,8 +118,10 @@ class ConfirmGate:
         """Consume under the gate lock, then notify any asyncio waiter thread-safely."""
         confirm_id = entry.request.confirm_id
         del self._pending[confirm_id]
+        if status == "cancelled" and self._clock() >= entry.request.expires_at_mono:
+            status = "expired"
         if status == "expired":
-            self._expired.append(confirm_id)
+            self._expired.add(confirm_id)
         entry.result.set_result(status)
         return status
 

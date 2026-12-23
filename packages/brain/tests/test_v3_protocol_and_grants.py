@@ -39,7 +39,7 @@ from lingpaw.safety.touch_guard import IdempotentTouchGuard, MockEmulatorDriver
 from lingpaw.server import protocol_v2 as v2
 from lingpaw.server.protocol import ProtocolValidationError
 
-BOX = (0.1, 0.2, 0.8, 0.9)
+BOX = (100, 200, 800, 900)
 PREVIEW = {
     "cartridge_id": "desktop",
     "action_summary": "Send draft",
@@ -168,6 +168,33 @@ def test_strict_scope_and_confirmation_payloads(tmp_path: Path) -> None:
         v2.build_confirm_decision(
             seq=5, confirm_id=request.confirm_id, approved=True, source="voice"
         )
+
+
+def test_roi_scale_is_shared_by_preview_overlay_and_wire_schema() -> None:
+    gate = ConfirmGate(StopSignal())
+    full = (0, 0, 1000, 1000)
+    request = gate.request(**PREVIEW, roi_norm_box=full)
+    preview = v2.build_confirm_request(seq=1, request=request)
+    overlay = v2.build_overlay_draw(seq=2, overlay_id="box", kind="box", roi_norm_box=full)
+    validator = v2.get_protocol_validator()
+    for message in (preview, overlay):
+        assert message["payload"]["roi_norm_box"] == list(full)
+        assert validator.is_valid(message)
+        for invalid in (
+            (-1, 0, 1000, 1000),
+            (0, 0, 1001, 1000),
+            (0, 0, 1000, 1001),
+            (800, 100, 800, 900),
+            (100, 900, 800, 200),
+        ):
+            with pytest.raises(ValueError):
+                gate.request(**PREVIEW, roi_norm_box=invalid)
+            payload = {**message["payload"], "roi_norm_box": list(invalid)}
+            malformed = {**message, "payload": payload}
+            if min(invalid) < 0 or max(invalid) > 1000:
+                assert not validator.is_valid(malformed)
+            with pytest.raises(ProtocolValidationError):
+                v2.validate_message(malformed)
 
 
 def test_control_and_audio_handshake_binding() -> None:
@@ -349,7 +376,7 @@ def test_overlapping_leases_hold_strict_until_last_tail_expires() -> None:
 def test_stop_preempts_lease_and_stale_release_cannot_disarm_new_lease() -> None:
     stop = StopSignal()
     transitions: list[str] = []
-    manager = PhysicalInputLeaseManager(stop, on_mode_change=transitions.append, tail_settle_s=0)
+    manager = PhysicalInputLeaseManager(stop, on_mode_change=transitions.append)
     old = manager.acquire()
     stop.trigger_stop("key")
     assert not old.active and manager.effective_mode == "manual"
@@ -359,7 +386,29 @@ def test_stop_preempts_lease_and_stale_release_cannot_disarm_new_lease() -> None
     with manager.acquire() as current:
         old.release()
         assert current.active and manager.effective_mode == "strict"
+    assert manager.effective_mode == "strict"
+    stop.trigger_stop("tail takeover")
     assert transitions == ["strict", "manual", "strict", "manual"]
+
+
+def test_lease_handle_cannot_be_entered_twice() -> None:
+    stop = StopSignal()
+    transitions: list[str] = []
+    manager = PhysicalInputLeaseManager(stop, on_mode_change=transitions.append)
+    with manager.acquire() as lease:
+        with pytest.raises(RuntimeError, match="already entered"), lease:
+            pytest.fail("Re-entering the same handle must not release the outer lease")
+        assert lease.active and transitions == ["strict"]
+    assert not lease.active and manager.effective_mode == "strict"
+    stop.trigger_stop("cleanup")
+
+
+@pytest.mark.parametrize("tail", [0, 0.01, 0.299999, float("nan"), float("inf")])
+def test_runtime_rejects_unsafe_lease_tail(tail: float) -> None:
+    with pytest.raises(ValueError, match="tail_settle_s"):
+        PhysicalInputLeaseManager(StopSignal(), on_mode_change=Mock(), tail_settle_s=tail)
+    with pytest.raises(ValueError, match="tail_settle_s"):
+        CoreSafetyRuntime(tail_settle_s=tail)
 
 
 def test_strict_base_and_interruption_during_guard_activation() -> None:
@@ -429,7 +478,20 @@ def test_confirm_exact_deadline_and_session_boundary() -> None:
     with pytest.raises(ValueError):
         gate.request(**PREVIEW, timeout_s=float("nan"))
     with pytest.raises(ValueError):
-        gate.request(**PREVIEW, roi_norm_box=(0, 0, 2, 1))
+        gate.request(**PREVIEW, roi_norm_box=(0, 0, 1001, 1))
+
+
+def test_expired_status_survives_later_timeouts_and_session_changes() -> None:
+    now = 0.0
+    stop = StopSignal()
+    gate = ConfirmGate(stop, clock=lambda: now)
+    first = gate.request(**PREVIEW)
+    for _ in range(1025):
+        now += 30.0
+        gate.request(**PREVIEW)
+    stop.trigger_stop("end")
+    stop.reset_for_new_session()
+    assert gate.decide(first.confirm_id, approved=True, source="ui_click") == "expired"
 
 
 async def test_async_confirmation_timeout_and_immediate_publish_response() -> None:
@@ -467,6 +529,74 @@ async def test_cancelled_caller_leaves_no_approvable_request() -> None:
     with pytest.raises(asyncio.CancelledError):
         await waiter
     assert gate.decide(request.confirm_id, approved=True, source="ui_click") == "already_consumed"
+
+
+async def test_stop_cleanup_serializes_with_reauthorization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = CoreSafetyRuntime()
+    await runtime.start()
+    paused = threading.Barrier(2, timeout=3)
+    resume = threading.Barrier(2, timeout=3)
+    disarm = runtime.heartbeat_watchdog.disarm
+
+    def pause_after_generation_check() -> None:
+        paused.wait()
+        resume.wait()
+        disarm()
+
+    try:
+        runtime.authorize("single_match", "old")
+        with ThreadPoolExecutor(max_workers=1) as pool, monkeypatch.context() as patches:
+            patches.setattr(runtime.heartbeat_watchdog, "disarm", pause_after_generation_check)
+            stopped = pool.submit(runtime.trigger_emergency_stop, "old_stop")
+            paused.wait()
+            try:
+                assert runtime.stop_signal.is_stopped
+                assert not runtime._lifecycle_lock.acquire(blocking=False)
+            finally:
+                resume.wait()
+            grant = runtime.authorize("window_allowlist", "new", allowed_windows=("Editor",))
+            with runtime.physical_input(grant.grant_id, "Editor") as lease:
+                assert stopped.result(timeout=3) < grant.session_counter
+                assert runtime.grant_manager.validate(grant.grant_id) and lease.active
+                assert runtime.heartbeat_watchdog.is_armed and runtime.input_guard.is_armed
+                assert runtime.strict_guard.is_armed
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.parametrize("mode", ["manual", "strict"])
+async def test_late_native_cleanup_cannot_disarm_next_lease(mode: str) -> None:
+    runtime = CoreSafetyRuntime(takeover_mode=mode)
+    await runtime.start()
+    barrier = threading.Barrier(2, timeout=3)
+
+    def pause_before_native_return(_reason: str, _session: int) -> None:
+        barrier.wait()
+        barrier.wait()
+
+    try:
+        old = runtime.authorize("window_allowlist", "old", allowed_windows=("Editor",))
+        old_lease = runtime.physical_input(old.grant_id, "Editor")
+        runtime.stop_signal.register_callback(pause_before_native_return)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            stopped = pool.submit(runtime.strict_guard.dispatch_key_down, 65, 1)
+            barrier.wait()
+            runtime.stop_signal.unregister_callback(pause_before_native_return)
+            assert not old_lease.active and not runtime.strict_guard.is_armed
+            fresh = runtime.authorize("window_allowlist", "new", allowed_windows=("Editor",))
+            with runtime.physical_input(fresh.grant_id, "Editor") as lease:
+                barrier.wait()
+                assert stopped.result(timeout=3) == "physical_key:0x41"
+                assert runtime.grant_manager.validate(fresh.grant_id) and lease.active
+                assert runtime.heartbeat_watchdog.is_armed and runtime.input_guard.is_armed
+                takeover = runtime.strict_guard.dispatch_mouse_relative(7, 0, 1)
+                assert takeover == "physical_mouse_move"
+                assert not lease.active
+    finally:
+        runtime.stop_signal.unregister_callback(pause_before_native_return)
+        await runtime.stop()
 
 
 async def test_runtime_mouse_and_key_takeover_including_tail() -> None:

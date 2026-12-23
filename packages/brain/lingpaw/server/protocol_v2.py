@@ -15,6 +15,7 @@ from jsonschema import Draft202012Validator
 
 from lingpaw.config import REPO_ROOT
 from lingpaw.core.safety import ConfirmRequest, ConfirmSource, NormalizedBox, TakeoverMode
+from lingpaw.core.safety.confirm_gate import is_normalized_box
 from lingpaw.server.protocol import ProtocolValidationError, SafetySeverity, now_ts_ms
 
 PROTOCOL_VERSION: Final = "2.0"
@@ -56,10 +57,8 @@ def validate_message(message: object, *, channel: Channel | None = None) -> Mess
     if channel is not None and channel != expected_channel:
         raise ProtocolValidationError("Unexpected message on this channel")
     box = data["payload"].get("roi_norm_box")
-    if box is not None:
-        left, top, right, bottom = box
-        if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
-            raise ProtocolValidationError("Invalid normalized box")
+    if box is not None and not is_normalized_box(box):
+        raise ProtocolValidationError("Invalid normalized box")
     return data
 
 

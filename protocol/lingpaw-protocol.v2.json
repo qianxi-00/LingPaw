@@ -83,10 +83,10 @@
     },
     "NormalizedBox": {
       "type": "array",
-      "description": "Client-relative [left, top, right, bottom] with positive width and height.",
+      "description": "ClientRect-relative [left, top, right, bottom] on a 0..1000 scale; left < right and top < bottom.",
       "minItems": 4,
       "maxItems": 4,
-      "items": {"type": "number", "minimum": 0, "maximum": 1}
+      "items": {"type": "number", "minimum": 0, "maximum": 1000}
     },
     "HelloPayload": {
       "type": "object",

@@ -26,6 +26,15 @@ TERMINAL_PHASES = frozenset(phase.value for phase in SingleMatchGrantManager.AUT
 }
 
 
+class RuntimeInputGuard(NativeInputGuard):
+    """Leave disarming to the runtime's generation-checked stop callback only."""
+
+    def _trigger_if_needed(self, reason: str | None) -> str | None:
+        if reason is not None:
+            self._stop_signal.trigger_stop(reason)
+        return reason
+
+
 class ExecutorGrantBridge(SingleMatchGrantManager):
     """Adapt the two legacy consumers without granting unscoped touch access to other tasks."""
 
@@ -50,6 +59,7 @@ __all__ = [
     "IdempotentTouchGuard",
     "NativeInputGuard",
     "PerceptionProvider",
+    "RuntimeInputGuard",
     "SingleConsumerActionExecutor",
     "StopSignal",
     "TakeoverMode",
