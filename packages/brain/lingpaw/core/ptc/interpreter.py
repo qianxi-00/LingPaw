@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import math
 import operator
 import threading
 import time
@@ -146,6 +147,18 @@ class _TreeWalk:
         return bounded_copy(_ARITHMETIC[type(operation)](left, right), self.quota)
 
     def _builtin(self, name: str, args: list[Any]) -> Any:
+        if name == "str":
+            if len(args) != 1:
+                raise FatalPolicyError("invalid_str")
+            value = args[0]
+            if value is not None and type(value) not in (bool, int, float, str):
+                raise FatalPolicyError("invalid_str")
+            if type(value) is float and not math.isfinite(value):
+                raise FatalPolicyError("nonfinite_float")
+            rendered = str(value)
+            if len(rendered) > self.quota.max_string_len:
+                raise FatalPolicyError("string_limit")
+            return rendered
         if name == "round" and len(args) == 2 and (type(args[1]) is not int or abs(args[1]) > 324):
             raise FatalPolicyError("precision_limit")
         if name == "range":
@@ -161,6 +174,41 @@ class _TreeWalk:
                 raise FatalPolicyError("sequence_limit")
             return bounded_copy(list(enumerate(*args)), self.quota)
         return bounded_copy(_PURE[name](*args), self.quota)
+
+    def _call_value_method(self, target: Any, name: str, args: list[Any]) -> Any:
+        if type(target) is str:
+            if name == "lower":
+                if args:
+                    raise FatalPolicyError("forbidden_call")
+                return bounded_copy(target.lower(), self.quota)
+            if name == "upper":
+                if args:
+                    raise FatalPolicyError("forbidden_call")
+                return bounded_copy(target.upper(), self.quota)
+            if name == "strip":
+                if not args:
+                    return bounded_copy(target.strip(), self.quota)
+                if len(args) == 1 and type(args[0]) is str:
+                    return bounded_copy(target.strip(args[0]), self.quota)
+                raise FatalPolicyError("forbidden_call")
+            if name == "startswith":
+                if len(args) == 1 and type(args[0]) is str:
+                    return target.startswith(args[0])
+                raise FatalPolicyError("forbidden_call")
+            if name == "endswith":
+                if len(args) == 1 and type(args[0]) is str:
+                    return target.endswith(args[0])
+                raise FatalPolicyError("forbidden_call")
+            raise FatalPolicyError("forbidden_call")
+        if type(target) is dict and name == "get":
+            if not 1 <= len(args) <= 2:
+                raise FatalPolicyError("forbidden_call")
+            key = args[0]
+            if key is not None and type(key) not in (bool, int, float, str):
+                raise FatalPolicyError("forbidden_call")
+            default = args[1] if len(args) == 2 else None
+            return bounded_copy(target.get(key, default), self.quota)
+        raise FatalPolicyError("forbidden_call")
 
     def _expr(self, node: ast.expr) -> Any:
         self.host.check_active()
@@ -216,20 +264,36 @@ class _TreeWalk:
                     raise FatalPolicyError("string_limit")
             return text
         if isinstance(node, ast.FormattedValue):
-            scalar = self._expr(node.value)
-            if isinstance(scalar, (list, tuple, dict)):
+            if node.conversion != -1 or node.format_spec is not None:
                 raise FatalPolicyError("unsafe_fstring")
-            return format(scalar, self._expr(node.format_spec) if node.format_spec else "")
+            scalar = self._expr(node.value)
+            if scalar is not None and type(scalar) not in (bool, int, float, str):
+                raise FatalPolicyError("unsafe_fstring")
+            if type(scalar) is float and not math.isfinite(scalar):
+                raise FatalPolicyError("nonfinite_float")
+            piece = str(scalar)
+            if len(piece) > self.quota.max_string_len:
+                raise FatalPolicyError("string_limit")
+            return piece
         if isinstance(node, ast.Call):
-            args = [self._expr(argument) for argument in node.args]
             if isinstance(node.func, ast.Name):
+                args = [self._expr(argument) for argument in node.args]
                 return self._builtin(node.func.id, args)
             if isinstance(node.func, ast.Attribute):
-                kwargs = {item.arg: self._expr(item.value) for item in node.keywords if item.arg}
-                result = self.host.call(node.func.attr, tuple(args), kwargs)
-                if self.host.done_summary is not None:
-                    raise _Done
-                return bounded_copy(result, self.quota)
+                if isinstance(node.func.value, ast.Name) and node.func.value.id == "ctx":
+                    args = [self._expr(argument) for argument in node.args]
+                    kwargs = {
+                        item.arg: self._expr(item.value) for item in node.keywords if item.arg
+                    }
+                    result = self.host.call(node.func.attr, tuple(args), kwargs)
+                    if self.host.done_summary is not None:
+                        raise _Done
+                    return bounded_copy(result, self.quota)
+                if node.keywords:
+                    raise FatalPolicyError("forbidden_call")
+                target = self._expr(node.func.value)
+                args = [self._expr(argument) for argument in node.args]
+                return self._call_value_method(target, node.func.attr, args)
         raise FatalPolicyError("forbidden_expression")
 
 

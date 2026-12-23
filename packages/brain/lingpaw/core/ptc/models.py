@@ -57,6 +57,7 @@ class PTCQuotaConfig(BaseModel):
     max_source_bytes: int = Field(default=8192, ge=0, le=8192)
     max_ast_nodes: int = Field(default=300, ge=0, le=300)
     max_ast_depth: int = Field(default=8, ge=0, le=8)
+    max_expr_depth: int = Field(default=16, ge=0, le=16)
     max_literal_len: int = Field(default=4096, ge=0, le=4096)
     max_statement_steps: int = Field(default=120, ge=0)
     max_write_calls: int = Field(default=12, ge=0, le=12)
