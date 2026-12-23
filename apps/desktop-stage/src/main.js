@@ -51,9 +51,11 @@ function send(window, channel, payload) {
 
 function wireOverlay(overlay, screen, client) {
   const scene = new OverlayScene();
+  const displayEvents = ["display-added", "display-removed", "display-metrics-changed"];
   let rect = null;
   let stopWatching;
   function refresh() {
+    if (overlay.isDestroyed()) return;
     scene.prune();
     const bounds = overlay.getBounds();
     const items = [];
@@ -85,28 +87,42 @@ function wireOverlay(overlay, screen, client) {
     scene.clear(null);
     send(overlay, "overlay", []);
   }
-  for (const event of ["display-added", "display-removed", "display-metrics-changed"]) {
-    screen.on(event, () => {
-      overlay.setBounds(virtualDesktopBounds(screen.getAllDisplays()));
-      refresh();
-    });
-  }
-  client.on("state_update", state => {
+  const onDisplayChange = () => {
+    if (overlay.isDestroyed()) return;
+    overlay.setBounds(virtualDesktopBounds(screen.getAllDisplays()));
+    refresh();
+  };
+  const onStateUpdate = state => {
+    if (overlay.isDestroyed()) return;
     if (state.is_stopped || !["L2", "L3"].includes(state.embodiment_level)) reset();
     else observe();
-  });
-  client.on("overlay_draw", payload => {
+  };
+  const onOverlayDraw = payload => {
+    if (overlay.isDestroyed()) return;
     observe();
     scene.draw(payload);
     refresh();
-  });
-  client.on("overlay_clear", ({ overlay_id }) => {
+  };
+  const onOverlayClear = ({ overlay_id }) => {
+    if (overlay.isDestroyed()) return;
     scene.clear(overlay_id);
     refresh();
-  });
+  };
+  for (const event of displayEvents) screen.on(event, onDisplayChange);
+  client.on("state_update", onStateUpdate);
+  client.on("overlay_draw", onOverlayDraw);
+  client.on("overlay_clear", onOverlayClear);
   client.on("safety_alert", reset);
   client.on("disconnected", reset);
-  overlay.once("closed", reset);
+  overlay.once("closed", () => {
+    reset();
+    for (const event of displayEvents) screen.removeListener(event, onDisplayChange);
+    client.removeListener("state_update", onStateUpdate);
+    client.removeListener("overlay_draw", onOverlayDraw);
+    client.removeListener("overlay_clear", onOverlayClear);
+    client.removeListener("safety_alert", reset);
+    client.removeListener("disconnected", reset);
+  });
   return reset;
 }
 
@@ -295,5 +311,5 @@ if (require.main === module) startDesktopStage();
 
 module.exports = {
   BAR_WIDTH, BAR_HEIGHT, ALERT_HEIGHT, WINDOW_WEB_PREFERENCES,
-  buildWindowOptions, createControlBarWindow, createOverlayWindow, startDesktopStage,
+  buildWindowOptions, createControlBarWindow, createOverlayWindow, wireOverlay, startDesktopStage,
 };
