@@ -779,9 +779,12 @@ async def test_cancel_task_allowed_after_subdir_deleted_mid_run(tmp_path: Path) 
     subdir = root / "ephemeral"
     subdir.mkdir(parents=True)
     command = _command("hang")
+    base_py = getattr(sys, "_base_executable", None)
+    if isinstance(base_py, str) and Path(base_py).exists():
+        command[0] = base_py
     marker = 'send(id=new["id"], result={"sessionId": "local"})'
     assert marker in command[2]
-    command[2] = command[2].replace(marker, marker + '\nos.chdir("..")', 1)
+    command[2] = command[2].replace(marker, 'os.chdir("..")\n' + marker, 1)
     cart = AcpCodingCartridge(command, root, StopSignal(), _approve)
     try:
         task_id = await cart.spawn_task("review", "ephemeral")
