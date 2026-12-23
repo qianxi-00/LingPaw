@@ -20,16 +20,19 @@ from pydantic import SecretStr
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
+from lingpaw.config import LingPawSettings
 from lingpaw.logging_redaction import REDACTED, SecretRedactingFilter, redact_text
 from lingpaw.probes.qwen_live_probe import (
     AUDIO_FRAME_HEADER_SIZE,
     BARGE_IN_FLUSH_BUDGET_MS,
+    DEFAULT_QWEN_REALTIME_WSS_TEMPLATE,
     DEFAULT_SESSION_MODEL,
     DEFAULT_VAD_SILENCE_DURATION_MS,
     LIVE_FRAME_PACING_SECONDS,
     MAX_STRAY_FRAMES_AFTER_BARGE_IN,
     MOCK_API_KEY,
     OFFICIAL_SESSION_MODELS,
+    PLAYBACK_SAMPLE_RATE_HZ,
     QWEN_AUDIO_REALTIME_FLASH_MODEL,
     QWEN_AUDIO_REALTIME_PREVIEW_MODEL,
     QWEN_AUDIO_SERVICE_MODEL,
@@ -54,13 +57,16 @@ from lingpaw.probes.qwen_live_probe import (
     _SessionStats,
     _silence_frames_pcm16,
     build_auth_headers,
+    build_conversation_item_create,
     build_input_audio_append,
     build_response_cancel,
+    build_response_create,
     build_session_close,
     build_session_update,
     choose_barge_in_turns,
     configure_probe_logging,
     decode_audio_frame,
+    detect_wire_dialect,
     encode_audio_frame,
     encode_downlink_pcm_frame,
     encode_flush_playback_frame,
@@ -431,9 +437,24 @@ def test_default_session_model_is_official_frontend_model_distinct_from_route() 
     assert WIRE_DOWNLINK_SAMPLE_RATE_HZ == 24000
     config = QwenLiveProbeConfig(_env_file=None)
     assert config.session_model == QWEN_AUDIO_REALTIME_FLASH_MODEL
-    assert config.wss_url_template().endswith("?model={service_model}")
+    assert config.wss_url_template() == DEFAULT_QWEN_REALTIME_WSS_TEMPLATE
+    assert config.wire_dialect() == "realtime"
+    assert config.resolved_wss_url() == (
+        "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen-audio-3.1-realtime-flash"
+    )
     scoped = _make_config()
+    assert scoped.wire_dialect() == "live"
+    assert scoped.wss_url_template().endswith("?model={service_model}")
     assert scoped.resolved_wss_url() == (
+        "wss://ws-demo.cn-beijing.maas.aliyuncs.com/api-ws/v1/live?model=qwen-audio-3.1-live"
+    )
+
+    settings_realtime = LingPawSettings(_env_file=None)
+    assert settings_realtime.resolved_qwen_audio_wss_url() == (
+        "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen-audio-3.1-realtime-flash"
+    )
+    settings_live = LingPawSettings(_env_file=None, dashscope_workspace_id="ws-demo")
+    assert settings_live.resolved_qwen_audio_wss_url() == (
         "wss://ws-demo.cn-beijing.maas.aliyuncs.com/api-ws/v1/live?model=qwen-audio-3.1-live"
     )
 
@@ -464,7 +485,7 @@ def test_config_loads_from_env_and_coerces_blanks(
     blank = QwenLiveProbeConfig(_env_file=None)
     assert blank.api_key is None
     assert blank.workspace_id is None
-    assert blank.missing_credential_names() == ["DASHSCOPE_API_KEY", "DASHSCOPE_WORKSPACE_ID"]
+    assert blank.missing_credential_names() == ["DASHSCOPE_API_KEY"]
 
 
 def test_config_wss_url_template_and_override() -> None:
@@ -560,20 +581,30 @@ def test_missing_credentials_fail_fast_without_secret(
         QwenLiveProbeConfig.model_config, "env_file", tmp_path / "absent.env"
     )
     config = QwenLiveProbeConfig(_env_file=None)
-    assert config.missing_credential_names() == ["DASHSCOPE_API_KEY", "DASHSCOPE_WORKSPACE_ID"]
+    assert config.missing_credential_names() == ["DASHSCOPE_API_KEY"]
     with pytest.raises(MissingCredentialsError) as excinfo:
         config.require_live_credentials()
     message = str(excinfo.value)
     assert "DASHSCOPE_API_KEY" in message
-    assert "DASHSCOPE_WORKSPACE_ID" in message
-    with pytest.raises(MissingCredentialsError):
-        config.resolved_wss_url()
     with pytest.raises(MissingCredentialsError):
         build_auth_headers(config)
 
+    # Workspace-scoped WSS URL template still requires DASHSCOPE_WORKSPACE_ID when unset.
+    ws_template = QwenLiveProbeConfig(
+        _env_file=None,
+        wss_url="wss://{workspace_id}.cn-beijing.maas.aliyuncs.com/api-ws/v1/live?model={model}",
+    )
+    assert ws_template.missing_credential_names() == [
+        "DASHSCOPE_API_KEY",
+        "DASHSCOPE_WORKSPACE_ID",
+    ]
+    with pytest.raises(MissingCredentialsError):
+        ws_template.resolved_wss_url()
+
     monkeypatch.setenv("DASHSCOPE_API_KEY", "plainOnlyKey12345")
     key_only = QwenLiveProbeConfig(_env_file=None)
-    assert key_only.missing_credential_names() == ["DASHSCOPE_WORKSPACE_ID"]
+    assert key_only.missing_credential_names() == []
+    assert key_only.wire_dialect() == "realtime"
     assert "plainOnlyKey12345" not in json.dumps(key_only.describe())
 
     monkeypatch.delenv("DASHSCOPE_API_KEY")
@@ -584,7 +615,6 @@ def test_missing_credentials_fail_fast_without_secret(
     assert payload["mode"] == "live"
     assert payload["ok"] is False
     assert "DASHSCOPE_API_KEY" in payload["error"]
-    assert "DASHSCOPE_WORKSPACE_ID" in payload["error"]
 
 
 async def test_run_live_probe_without_credentials_raises_missing_credentials() -> None:
@@ -1379,7 +1409,7 @@ async def test_live_probe_fails_on_mismatched_cancel_error_event_id(
 async def test_post_cancel_stray_frames_ignored_and_bounded() -> None:
     within_bound = MockQwenServerConfig(
         stray_chunks_after_cancel=MAX_STRAY_FRAMES_AFTER_BARGE_IN,
-        chunk_delay_seconds=0.001,
+        chunk_delay_seconds=0.02,
     )
     report = await run_mock_probe(turns=2, barge_ins=1, mock_config=within_bound)
     assert report.ok is True, report.to_dict()
@@ -1391,7 +1421,7 @@ async def test_post_cancel_stray_frames_ignored_and_bounded() -> None:
 
     over_bound = MockQwenServerConfig(
         stray_chunks_after_cancel=MAX_STRAY_FRAMES_AFTER_BARGE_IN + 1,
-        chunk_delay_seconds=0.001,
+        chunk_delay_seconds=0.02,
     )
     failed = await run_mock_probe(turns=2, barge_ins=1, mock_config=over_bound)
     assert failed.ok is False
@@ -1875,3 +1905,156 @@ def test_cli_live_rejects_invalid_input_pcm_without_traceback(
     assert "even byte length" in payload["error"]
     assert "plainLiveKeyForCliTest" not in captured.out
     assert "Traceback" not in captured.err
+
+
+# ---------------------------------------------------------------------------
+# Official single-key /api-ws/v1/realtime dialect tests
+# ---------------------------------------------------------------------------
+
+
+def test_realtime_dialect_builders_and_parser() -> None:
+    assert (
+        detect_wire_dialect(
+            "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen-audio-3.1-realtime-flash"
+        )
+        == "realtime"
+    )
+    assert (
+        detect_wire_dialect(
+            "wss://ws-1.cn-beijing.maas.aliyuncs.com/api-ws/v1/live?model=qwen-audio-3.1-live"
+        )
+        == "live"
+    )
+
+    cfg = QwenLiveProbeConfig(_env_file=None, api_key=SecretStr("plainRealtimeKey12345"))
+    update = build_session_update(cfg, instructions="test instructions")
+    assert update["type"] == "session.update"
+    session = update["session"]
+    assert "model" not in session
+    assert "transport" not in session
+    assert "delegation" not in session
+    assert session["modalities"] == ["text", "audio"]
+    assert session["input_audio_format"] == "pcm16"
+    assert session["output_audio_format"] == "pcm16"
+    assert session["instructions"] == "test instructions"
+    assert session["turn_detection"] == {
+        "type": "server_vad",
+        "threshold": 0.5,
+        "silence_duration_ms": DEFAULT_VAD_SILENCE_DURATION_MS,
+    }
+
+    append = build_input_audio_append(b"\x01\x00\x02\x00", dialect="realtime")
+    assert append["type"] == "input_audio_buffer.append"
+
+    item = build_conversation_item_create("你好")
+    assert item["type"] == "conversation.item.create"
+    assert item["item"]["content"] == [{"type": "input_text", "text": "你好"}]
+    assert build_response_create()["type"] == "response.create"
+
+    pcm = b"\x11\x00\x22\x00"
+    audio_evt = parse_server_event(
+        json.dumps({"type": "response.audio.delta", "delta": _b64(pcm)})
+    )
+    assert audio_evt.kind is ServerEventKind.OUTPUT_AUDIO_DELTA
+    assert audio_evt.audio_pcm16 == pcm
+    assert audio_evt.start_ms is None and audio_evt.end_ms is None
+
+    in_delta = parse_server_event(
+        json.dumps({"type": "conversation.item.input_audio_transcription.delta", "delta": "你"})
+    )
+    assert in_delta.kind is ServerEventKind.INPUT_TRANSCRIPT_DELTA
+    assert in_delta.delta_text == "你"
+
+    in_stash = parse_server_event(
+        json.dumps(
+            {
+                "type": "conversation.item.input_audio_transcription.delta",
+                "text": "你",
+                "stash": "好呀",
+            }
+        )
+    )
+    assert in_stash.kind is ServerEventKind.INPUT_TRANSCRIPT_DELTA
+    assert in_stash.delta_text == "你好呀"
+
+    in_done = parse_server_event(
+        json.dumps(
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "transcript": "你好呀",
+            }
+        )
+    )
+    assert in_done.kind is ServerEventKind.INPUT_TRANSCRIPT_COMPLETED
+    assert in_done.delta_text == "你好呀"
+
+    out_delta = parse_server_event(
+        json.dumps({"type": "response.audio_transcript.delta", "delta": "收到"})
+    )
+    assert out_delta.kind is ServerEventKind.OUTPUT_TRANSCRIPT_DELTA
+    assert out_delta.delta_text == "收到"
+
+    out_done = parse_server_event(
+        json.dumps({"type": "response.audio_transcript.done", "transcript": "收到啦"})
+    )
+    assert out_done.kind is ServerEventKind.OUTPUT_TRANSCRIPT_DONE
+    assert out_done.delta_text == "收到啦"
+
+
+async def test_realtime_dialect_live_probe_e2e_single_key_with_warmup_seed() -> None:
+    secret = "plainRealtimeSingleKey98765"
+    mock_config = MockQwenServerConfig(
+        dialect="realtime",
+        expected_api_key=secret,
+        chunk_delay_seconds=0.001,
+    )
+    async with running_mock_qwen_server(mock_config) as (url, state):
+        # Single API key only: NO workspace_id required!
+        config = QwenLiveProbeConfig(
+            _env_file=None,
+            api_key=SecretStr(secret),
+            workspace_id=None,
+            wss_url=url,
+            downlink_sample_rate_hz=PLAYBACK_SAMPLE_RATE_HZ,
+        )
+        assert config.missing_credential_names() == []
+        report = await run_live_probe(
+            config,
+            turns=3,
+            barge_ins=1,
+            turn_timeout_seconds=5.0,
+            idle_turn_end_seconds=None,
+            frame_pacing_seconds=0.0,
+        )
+        assert report.ok is True, report.to_dict()
+        assert report.dialect == "realtime"
+        assert report.turns_completed == 3
+        assert report.turns_failed == 0
+        assert report.barge_ins_completed == 1
+        assert report.downlink_wire_rate_validated_frames == report.downlink_frames_received
+        assert report.playback_resample_output_bytes == report.playback_resample_input_bytes * 2
+        assert state.cancels_received == 1
+        assert state.session_closes_received == 0
+        assert any("realtime warmup TTS seed captured" in note for note in report.notes)
+        serialized = report.to_json()
+        assert secret not in serialized
+        payload = json.loads(serialized)
+        assert payload["protocol"]["dialect"] == "realtime"
+        assert payload["protocol"]["downlink"]["local_sample_rate_hz"] == 48000
+        assert payload["protocol"]["downlink"]["resampled_from_wire"] is True
+
+
+def test_cli_env_file_flag_validation(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main(["--mock", "--env-file", str(tmp_path / "missing.env")])
+    assert excinfo.value.code == 2
+
+    missing_code = main(["--live", "--env-file", str(tmp_path / "nonexistent.env")])
+    captured = capsys.readouterr()
+    assert missing_code == 2
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "env file not found" in payload["error"]

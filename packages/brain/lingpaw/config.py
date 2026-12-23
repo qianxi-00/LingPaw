@@ -11,6 +11,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[3]
 DEFAULT_ENV_FILE: Path = REPO_ROOT / ".env"
+DEFAULT_QWEN_REALTIME_WSS_TEMPLATE: str = (
+    "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model={session_model}"
+)
+DEFAULT_QWEN_LIVE_WSS_TEMPLATE: str = (
+    "wss://{workspace_id}.cn-beijing.maas.aliyuncs.com/api-ws/v1/live?model={service_model}"
+)
+QWEN_AUDIO_LIVE_SERVICE_MODEL: str = "qwen-audio-3.1-live"
 
 
 class LingPawSettings(BaseSettings):
@@ -117,6 +124,30 @@ class LingPawSettings(BaseSettings):
         if self.lingpaw_runs_dir.is_absolute():
             return self.lingpaw_runs_dir
         return (REPO_ROOT / self.lingpaw_runs_dir).resolve()
+
+    def resolved_qwen_audio_wss_url(self) -> str:
+        """Resolve Qwen Audio WSS endpoint; defaults to single-key /api-ws/v1/realtime."""
+        template = (self.qwen_audio_wss_url or "").strip()
+        workspace_id = (self.dashscope_workspace_id or "").strip()
+        if not template:
+            template = (
+                DEFAULT_QWEN_LIVE_WSS_TEMPLATE
+                if workspace_id
+                else DEFAULT_QWEN_REALTIME_WSS_TEMPLATE
+            )
+        if "{workspace_id}" in template and not workspace_id:
+            raise ValueError("DASHSCOPE_WORKSPACE_ID is required for workspace-scoped WSS URL")
+        default_model = (
+            self.qwen_audio_model
+            if "/realtime" in template
+            else QWEN_AUDIO_LIVE_SERVICE_MODEL
+        )
+        return template.format(
+            workspace_id=workspace_id,
+            model=default_model,
+            service_model=QWEN_AUDIO_LIVE_SERVICE_MODEL,
+            session_model=self.qwen_audio_model,
+        )
 
 
 @lru_cache(maxsize=1)

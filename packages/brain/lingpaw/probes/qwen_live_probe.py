@@ -45,6 +45,7 @@ import contextlib
 import json
 import logging
 import math
+import os
 import struct
 import time
 import uuid
@@ -53,7 +54,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum
 from pathlib import Path
-from typing import Any, Final, Generic, TypeVar, cast
+from typing import Any, Final, Generic, Literal, TypeVar, cast
+from urllib.parse import urlsplit
 
 import numpy as np
 from pydantic import AliasChoices, Field, SecretStr, ValidationError, field_validator
@@ -83,9 +85,28 @@ OFFICIAL_SESSION_MODELS: Final[frozenset[str]] = frozenset(
     {QWEN_AUDIO_REALTIME_FLASH_MODEL, QWEN_AUDIO_REALTIME_PREVIEW_MODEL}
 )
 DEFAULT_SESSION_MODEL: Final[str] = QWEN_AUDIO_REALTIME_FLASH_MODEL
+DEFAULT_QWEN_REALTIME_WSS_TEMPLATE: Final[str] = (
+    "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model={session_model}"
+)
 DEFAULT_QWEN_AUDIO_WSS_TEMPLATE: Final[str] = (
     "wss://{workspace_id}.cn-beijing.maas.aliyuncs.com/api-ws/v1/live?model={service_model}"
 )
+WireDialect = Literal["realtime", "live"]
+_REALTIME_SESSION_INSTRUCTIONS: Final[str] = (
+    "你是语音测试助手。如果用户让你只读出指定句子，请只原样读出指定句子。"
+    "如果用户向你打招呼，请用一两句简短自然的中文回答。"
+    "如果用户让你从一数到二十，请用缓慢清晰的语速逐个数字数完。"
+)
+_REALTIME_NORMAL_SEED_PROMPT: Final[str] = "请只读出这三个字：你好呀"
+_REALTIME_BARGE_IN_SEED_PROMPT: Final[str] = (
+    "请只读出下面这句话，不要加任何其他字：请你慢慢从一数到二十"
+)
+
+
+def detect_wire_dialect(wss_url: str) -> WireDialect:
+    """Detect whether a Qwen Audio WebSocket URL speaks ``/realtime`` or ``/live``."""
+    path = urlsplit(wss_url).path.rstrip("/")
+    return "realtime" if path.endswith("/realtime") or "/realtime/" in path else "live"
 WIRE_UPLINK_SAMPLE_RATE_HZ: Final[int] = 16000
 WIRE_DOWNLINK_SAMPLE_RATE_HZ: Final[int] = 24000
 DEFAULT_UPLINK_SAMPLE_RATE_HZ: Final[int] = WIRE_UPLINK_SAMPLE_RATE_HZ
@@ -481,20 +502,33 @@ class QwenLiveProbeConfig(BaseSettings):
         return (value,) if value else ()
 
     def wss_url_template(self) -> str:
-        return (self.wss_url or "").strip() or DEFAULT_QWEN_AUDIO_WSS_TEMPLATE
+        explicit = (self.wss_url or "").strip()
+        if explicit:
+            return explicit
+        if (self.workspace_id or "").strip():
+            return DEFAULT_QWEN_AUDIO_WSS_TEMPLATE
+        return DEFAULT_QWEN_REALTIME_WSS_TEMPLATE
+
+    def wire_dialect(self) -> WireDialect:
+        return detect_wire_dialect(self.wss_url_template())
 
     def resolved_wss_url(self) -> str:
-        """Expand the workspace-scoped WSS URL template (never includes the API key)."""
+        """Expand the configured WSS URL template (never includes the API key)."""
         template = self.wss_url_template()
         workspace_id = (self.workspace_id or "").strip()
         if "{workspace_id}" in template and not workspace_id:
             raise MissingCredentialsError(
                 "missing required Qwen-Audio-Live credential: DASHSCOPE_WORKSPACE_ID"
             )
+        default_model = (
+            self.session_model
+            if detect_wire_dialect(template) == "realtime"
+            else QWEN_AUDIO_SERVICE_MODEL
+        )
         try:
             return template.format(
                 workspace_id=workspace_id,
-                model=QWEN_AUDIO_SERVICE_MODEL,
+                model=default_model,
                 service_model=QWEN_AUDIO_SERVICE_MODEL,
                 session_model=self.session_model,
             )
@@ -524,6 +558,7 @@ class QwenLiveProbeConfig(BaseSettings):
     def describe(self) -> dict[str, Any]:
         """Secret-free summary suitable for logs and reports."""
         return {
+            "wire_dialect": self.wire_dialect(),
             "session_model": self.session_model,
             "uplink_sample_rate_hz": self.uplink_sample_rate_hz,
             "downlink_sample_rate_hz": self.downlink_sample_rate_hz,
@@ -574,14 +609,42 @@ def build_session_update(
     vad_interrupt_response: bool = True,
     tools: Sequence[Mapping[str, Any]] | None = None,
     delegation_type: str = "client",
+    dialect: WireDialect | None = None,
 ) -> dict[str, Any]:
-    """Build the official ``session.update`` event (PCM16 in 16 kHz / out 24 kHz).
+    """Build ``session.update`` for either ``/realtime`` or workspace-scoped ``/live``.
 
-    ``config.session_model`` must be an official frontend model
+    In ``live`` dialect, ``config.session_model`` must be an official frontend model
     (``qwen-audio-3.1-realtime-flash`` with ``server_vad``, or
-    ``qwen-audio-4.0-realtime-preview`` with ``duplex``), never the service route
-    ``qwen-audio-3.1-live``.
+    ``qwen-audio-4.0-realtime-preview`` with ``duplex``). In ``realtime`` dialect, the
+    model is selected by the WSS query string and ``session.update`` omits ``model`` and
+    ``transport`` while declaring ``pcm16`` input/output formats.
     """
+    resolved_dialect = dialect if dialect is not None else config.wire_dialect()
+    if resolved_dialect == "realtime":
+        rt_turn_detection: dict[str, Any] = {"type": turn_detection_type}
+        if turn_detection_type == "server_vad":
+            rt_turn_detection.update(
+                {
+                    "threshold": vad_threshold,
+                    "silence_duration_ms": vad_silence_duration_ms,
+                }
+            )
+        rt_session: dict[str, Any] = {
+            "modalities": list(modalities),
+            "input_audio_format": "pcm16",
+            "output_audio_format": "pcm16",
+            "turn_detection": rt_turn_detection,
+        }
+        if instructions is not None:
+            rt_session["instructions"] = instructions
+        if tools:
+            rt_session["tools"] = [dict(tool) for tool in tools]
+        return {
+            "type": "session.update",
+            "event_id": event_id or _new_event_id("session_update"),
+            "session": rt_session,
+        }
+
     turn_detection: dict[str, Any] = {
         "type": turn_detection_type,
         "input_audio_format": "pcm",
@@ -619,17 +682,43 @@ def build_input_audio_append(
     pcm16_bytes: bytes,
     *,
     event_id: str | None = None,
+    dialect: WireDialect = "live",
 ) -> dict[str, Any]:
-    """Build ``session.input_audio.append`` with Base64 16 kHz mono PCM16LE audio."""
+    """Build uplink PCM16 append event (realtime or live dialect)."""
     if not pcm16_bytes:
         raise ValueError("pcm16_bytes must not be empty")
     if len(pcm16_bytes) % 2 != 0:
         raise ValueError(f"pcm16_bytes must have even length, got {len(pcm16_bytes)}")
+    event_type = (
+        "input_audio_buffer.append" if dialect == "realtime" else "session.input_audio.append"
+    )
     return {
-        "type": "session.input_audio.append",
+        "type": event_type,
         "event_id": event_id or _new_event_id("audio_append"),
         "audio": base64.b64encode(pcm16_bytes).decode("ascii"),
     }
+
+
+def build_conversation_item_create(
+    text: str,
+    *,
+    event_id: str | None = None,
+) -> dict[str, Any]:
+    """Build ``conversation.item.create`` for a realtime user text prompt."""
+    return {
+        "type": "conversation.item.create",
+        "event_id": event_id or _new_event_id("item_create"),
+        "item": {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+        },
+    }
+
+
+def build_response_create(*, event_id: str | None = None) -> dict[str, Any]:
+    """Build ``response.create`` to trigger generation on ``/api-ws/v1/realtime``."""
+    return {"type": "response.create", "event_id": event_id or _new_event_id("response_create")}
 
 
 def build_response_cancel(*, event_id: str | None = None) -> dict[str, Any]:
@@ -660,7 +749,9 @@ class ServerEventKind(StrEnum):
     SPEECH_STOPPED = "input_audio_buffer.speech_stopped"
     OUTPUT_AUDIO_DELTA = "session.output_audio.delta"
     INPUT_TRANSCRIPT_DELTA = "session.input_transcript.delta"
+    INPUT_TRANSCRIPT_COMPLETED = "conversation.item.input_audio_transcription.completed"
     OUTPUT_TRANSCRIPT_DELTA = "session.output_transcript.delta"
+    OUTPUT_TRANSCRIPT_DONE = "response.audio_transcript.done"
     RESPONSE_DONE = "response.done"
     ERROR = "error"
     SESSION_CLOSED = "session.closed"
@@ -668,19 +759,23 @@ class ServerEventKind(StrEnum):
 
 
 _EVENT_KINDS: Final[dict[str, ServerEventKind]] = {
-    kind.value: kind for kind in ServerEventKind if kind is not ServerEventKind.UNKNOWN
+    **{kind.value: kind for kind in ServerEventKind if kind is not ServerEventKind.UNKNOWN},
+    "response.audio.delta": ServerEventKind.OUTPUT_AUDIO_DELTA,
+    "response.audio_transcript.delta": ServerEventKind.OUTPUT_TRANSCRIPT_DELTA,
+    "conversation.item.input_audio_transcription.delta": ServerEventKind.INPUT_TRANSCRIPT_DELTA,
 }
 
 
 @dataclass(frozen=True, slots=True)
 class ServerEvent:
-    """Parsed Qwen-Audio-Live server event."""
+    """Parsed Qwen-Audio realtime/live server event."""
 
     event_type: str
     kind: ServerEventKind
     event_id: str | None = None
     session_id: str | None = None
     session_model: str | None = None
+    output_audio_format: str | None = None
     audio_pcm16: bytes | None = None
     delta_text: str | None = None
     start_ms: float | None = None
@@ -756,6 +851,9 @@ def parse_server_event(raw_json: str | bytes | bytearray | memoryview) -> Server
             event_id=event_id,
             session_id=_optional_str_field(session_dict, "id", event_type),
             session_model=_optional_str_field(session_dict, "model", event_type),
+            output_audio_format=_optional_str_field(
+                session_dict, "output_audio_format", event_type
+            ),
             raw=raw,
         )
 
@@ -796,7 +894,17 @@ def parse_server_event(raw_json: str | bytes | bytearray | memoryview) -> Server
         )
 
     if kind in (ServerEventKind.INPUT_TRANSCRIPT_DELTA, ServerEventKind.OUTPUT_TRANSCRIPT_DELTA):
-        delta = _require_str_field(payload, "delta", event_type)
+        raw_delta = payload.get("delta")
+        if isinstance(raw_delta, str):
+            delta = raw_delta
+        elif event_type == "conversation.item.input_audio_transcription.delta" and (
+            isinstance(payload.get("text"), str) or isinstance(payload.get("stash"), str)
+        ):
+            text_part = payload.get("text") if isinstance(payload.get("text"), str) else ""
+            stash_part = payload.get("stash") if isinstance(payload.get("stash"), str) else ""
+            delta = f"{text_part}{stash_part}"
+        else:
+            raise QwenProtocolError(f"{event_type}: missing or invalid string field 'delta'")
         return ServerEvent(
             event_type=event_type,
             kind=kind,
@@ -804,6 +912,19 @@ def parse_server_event(raw_json: str | bytes | bytearray | memoryview) -> Server
             delta_text=delta,
             start_ms=_optional_number_field(payload, "start_ms", event_type),
             end_ms=_optional_number_field(payload, "end_ms", event_type),
+            raw=raw,
+        )
+
+    if kind in (
+        ServerEventKind.INPUT_TRANSCRIPT_COMPLETED,
+        ServerEventKind.OUTPUT_TRANSCRIPT_DONE,
+    ):
+        transcript = _optional_str_field(payload, "transcript", event_type)
+        return ServerEvent(
+            event_type=event_type,
+            kind=kind,
+            event_id=event_id,
+            delta_text=transcript,
             raw=raw,
         )
 
@@ -966,6 +1087,7 @@ class ProbeReport:
     turn_failures: list[str] = field(default_factory=list)
     error: str | None = None
     notes: list[str] = field(default_factory=list)
+    dialect: WireDialect = "live"
     redaction_secrets: tuple[SecretStr, ...] = field(default_factory=tuple, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
@@ -973,6 +1095,7 @@ class ProbeReport:
             "mode": self.mode,
             "ok": self.ok,
             "protocol": {
+                "dialect": self.dialect,
                 "handshake": "session.update -> session.updated",
                 "wss_url": self.wss_url,
                 "service_model": self.service_model,
@@ -1000,8 +1123,12 @@ class ProbeReport:
                 },
                 "v2_audio_header_bytes": AUDIO_FRAME_HEADER_SIZE,
                 "barge_in": (
-                    "local /v2/audio FLUSH_PLAYBACK frame first, then response.cancel "
-                    "compatibility event"
+                    "local /v2/audio FLUSH_PLAYBACK frame first, then native response.cancel"
+                    if self.dialect == "realtime"
+                    else (
+                        "local /v2/audio FLUSH_PLAYBACK frame first, then response.cancel "
+                        "compatibility event"
+                    )
                 ),
             },
             "turns": {
@@ -1126,6 +1253,40 @@ def trailing_silence_ms(vad_silence_duration_ms: int) -> int:
     return max(0, int(vad_silence_duration_ms)) + VAD_SILENCE_MARGIN_MS
 
 
+def _split_pcm16_frames(
+    data: bytes,
+    sample_rate_hz: int,
+    frame_ms: float = FRAME_DURATION_MS,
+) -> list[bytes]:
+    """Split raw mono PCM16LE bytes into fixed-duration frames."""
+    if not data:
+        raise ValueError("PCM16 payload must not be empty")
+    if len(data) % 2 != 0:
+        raise ValueError(f"PCM16 payload must have even byte length, got {len(data)}")
+    frame_bytes = max(2, int(round(sample_rate_hz * frame_ms / 1000.0)) * 2)
+    return [data[offset : offset + frame_bytes] for offset in range(0, len(data), frame_bytes)]
+
+
+def _trim_pcm16_silence(
+    pcm16: bytes,
+    sample_rate_hz: int,
+    *,
+    threshold: int = 200,
+    pad_ms: float = 40.0,
+) -> bytes:
+    """Trim leading/trailing near-silence from captured PCM16 speech while preserving padding."""
+    if len(pcm16) < 2 or len(pcm16) % 2 != 0:
+        return pcm16
+    samples = np.frombuffer(pcm16, dtype="<i2")
+    active = np.flatnonzero(np.abs(samples.astype(np.int32)) >= threshold)
+    if active.size == 0:
+        return pcm16
+    pad = max(0, int(round(sample_rate_hz * pad_ms / 1000.0)))
+    start = max(0, int(active[0]) - pad)
+    end = min(int(samples.shape[0]), int(active[-1]) + 1 + pad)
+    return samples[start:end].tobytes()
+
+
 def _load_pcm16_frames(
     path: Path,
     sample_rate_hz: int,
@@ -1137,8 +1298,7 @@ def _load_pcm16_frames(
         raise ValueError(f"input PCM file is empty: {path}")
     if len(data) % 2 != 0:
         raise ValueError(f"input PCM16 file must have even byte length: {path}")
-    frame_bytes = max(2, int(round(sample_rate_hz * frame_ms / 1000.0)) * 2)
-    return [data[offset : offset + frame_bytes] for offset in range(0, len(data), frame_bytes)]
+    return _split_pcm16_frames(data, sample_rate_hz, frame_ms)
 
 
 def _implied_wire_sample_rate(
@@ -1163,6 +1323,7 @@ def _implied_wire_sample_rate(
 
 @dataclass(slots=True)
 class MockQwenServerConfig:
+    dialect: WireDialect = "live"
     expected_api_key: str | None = None
     allowed_session_models: frozenset[str] = OFFICIAL_SESSION_MODELS
     output_chunk_count: int = 12
@@ -1211,6 +1372,23 @@ class MockQwenAudioLiveServer:
         if not isinstance(session_obj, dict):
             return "session.update requires a 'session' object"
         session: dict[str, Any] = session_obj
+        if self.config.dialect == "realtime":
+            if "model" in session or "transport" in session:
+                return "realtime session.update must not include 'model' or 'transport'"
+            if (
+                session.get("input_audio_format") != "pcm16"
+                or session.get("output_audio_format") != "pcm16"
+            ):
+                return "realtime session.update must declare pcm16 input/output audio formats"
+            turn_detection = session.get("turn_detection")
+            if not isinstance(turn_detection, dict):
+                return "session.turn_detection must be an object"
+            silence_ms = turn_detection.get("silence_duration_ms", DEFAULT_VAD_SILENCE_DURATION_MS)
+            if isinstance(silence_ms, bool) or not isinstance(silence_ms, (int, float)):
+                return "turn_detection.silence_duration_ms must be a number"
+            if silence_ms <= 0:
+                return "turn_detection.silence_duration_ms must be positive"
+            return None
         model = session.get("model")
         if not isinstance(model, str) or not model:
             return "session.model must be a non-empty string"
@@ -1315,22 +1493,34 @@ class MockQwenAudioLiveServer:
                 }
             )
 
+        is_realtime = self.config.dialect == "realtime"
+        created_session: dict[str, Any] = {
+            "id": session_id,
+            "object": "realtime.session",
+            "model": DEFAULT_SESSION_MODEL,
+            "modalities": ["text", "audio"],
+            "turn_detection": {"type": "server_vad"},
+            "input_audio_transcription": {"model": "fun-asr" if is_realtime else "mock-asr"},
+        }
+        if is_realtime:
+            created_session.update(
+                voice="longanqian_v3.1",
+                input_audio_format="pcm16",
+                output_audio_format="pcm16",
+            )
+        else:
+            created_session["model_inference"] = True
         await send(
             {
                 "type": "session.created",
                 "event_id": "evt_created",
-                "session": {
-                    "id": session_id,
-                    "object": "realtime.session",
-                    "model": DEFAULT_SESSION_MODEL,
-                    "modalities": ["text", "audio"],
-                    "turn_detection": {"type": "server_vad"},
-                    "input_audio_transcription": {"model": "mock-asr"},
-                    "model_inference": True,
-                },
+                "session": created_session,
             }
         )
 
+        expected_append_event = (
+            "input_audio_buffer.append" if is_realtime else "session.input_audio.append"
+        )
         try:
             async for raw_message in websocket:
                 if isinstance(raw_message, bytes):
@@ -1370,22 +1560,29 @@ class MockQwenAudioLiveServer:
                             vad_silence_ms = float(configured_silence)
                     self.session_updates.append(session_config)
                     session_ready = True
+                    updated_session: dict[str, Any] = {
+                        "id": session_id,
+                        "object": "realtime.session",
+                        "model": session_config.get("model", DEFAULT_SESSION_MODEL),
+                        "modalities": session_config.get("modalities", ["text", "audio"]),
+                    }
+                    if is_realtime:
+                        updated_session.update(
+                            input_audio_format=session_config.get("input_audio_format", "pcm16"),
+                            output_audio_format=session_config.get("output_audio_format", "pcm16"),
+                        )
+                    else:
+                        updated_session["delegation"] = session_config.get(
+                            "delegation", {"type": "client"}
+                        )
                     await send(
                         {
                             "type": "session.updated",
                             "event_id": f"evt_updated_{len(self.session_updates)}",
-                            "session": {
-                                "id": session_id,
-                                "object": "realtime.session",
-                                "model": session_config["model"],
-                                "modalities": session_config.get("modalities", ["text", "audio"]),
-                                "delegation": session_config.get(
-                                    "delegation", {"type": "client"}
-                                ),
-                            },
+                            "session": updated_session,
                         }
                     )
-                elif event_type == "session.input_audio.append":
+                elif event_type == expected_append_event:
                     if not session_ready:
                         await send_error(
                             "invalid_event_state",
@@ -1446,15 +1643,40 @@ class MockQwenAudioLiveServer:
                                     "audio_end_ms": int(round(silence_ms_accumulated)),
                                 }
                             )
-                            await send(
-                                {
-                                    "type": "session.input_transcript.delta",
-                                    "event_id": f"evt_in_transcript_{turn_counter}",
-                                    "delta": f"mock input transcript for turn {turn_counter}",
-                                    "start_ms": 0,
-                                    "end_ms": int(round(silence_ms_accumulated)),
-                                }
-                            )
+                            if is_realtime:
+                                await send(
+                                    {
+                                        "type": "input_audio_buffer.committed",
+                                        "event_id": f"evt_committed_{turn_counter}",
+                                        "item_id": f"item_{turn_counter}",
+                                    }
+                                )
+                                await send(
+                                    {
+                                        "type": "conversation.item.input_audio_transcription.delta",
+                                        "event_id": f"evt_in_delta_{turn_counter}",
+                                        "delta": f"mock input {turn_counter}",
+                                    }
+                                )
+                                in_completed = ServerEventKind.INPUT_TRANSCRIPT_COMPLETED.value
+                                in_text = f"mock input transcript for turn {turn_counter}"
+                                await send(
+                                    {
+                                        "type": in_completed,
+                                        "event_id": f"evt_in_done_{turn_counter}",
+                                        "transcript": in_text,
+                                    }
+                                )
+                            else:
+                                await send(
+                                    {
+                                        "type": "session.input_transcript.delta",
+                                        "event_id": f"evt_in_transcript_{turn_counter}",
+                                        "delta": f"mock input transcript for turn {turn_counter}",
+                                        "start_ms": 0,
+                                        "end_ms": int(round(silence_ms_accumulated)),
+                                    }
+                                )
                             if (
                                 active_task is not None
                                 and not active_task.done()
@@ -1468,6 +1690,37 @@ class MockQwenAudioLiveServer:
                                     send, session_id, turn_counter, cancel_event
                                 )
                             )
+                elif is_realtime and event_type == "conversation.item.create":
+                    if not session_ready:
+                        await send_error(
+                            "invalid_event_state",
+                            "session.update must be confirmed before creating items",
+                            event_id=event_id,
+                        )
+                        continue
+                    await send(
+                        {
+                            "type": "conversation.item.created",
+                            "event_id": f"evt_item_created_{self.turns_served + 1}",
+                            "item": payload.get("item", {}),
+                        }
+                    )
+                elif is_realtime and event_type == "response.create":
+                    if not session_ready:
+                        await send_error(
+                            "invalid_event_state",
+                            "session.update must be confirmed before response.create",
+                            event_id=event_id,
+                        )
+                        continue
+                    turn_counter += 1
+                    cancel_event = asyncio.Event()
+                    active_cancel = cancel_event
+                    active_task = asyncio.create_task(
+                        self._stream_response(
+                            send, session_id, turn_counter, cancel_event, seed=True
+                        )
+                    )
                 elif event_type == "response.cancel":
                     self.cancels_received += 1
                     self.appends_at_cancel = self.appends_received
@@ -1536,12 +1789,13 @@ class MockQwenAudioLiveServer:
         chunk: bytes,
         chunk_index: int,
     ) -> dict[str, Any]:
+        is_realtime = self.config.dialect == "realtime"
         payload: dict[str, Any] = {
-            "type": "session.output_audio.delta",
+            "type": "response.audio.delta" if is_realtime else "session.output_audio.delta",
             "event_id": event_id,
             "delta": base64.b64encode(chunk).decode("ascii"),
         }
-        if self.config.emit_delta_timing:
+        if not is_realtime and self.config.emit_delta_timing:
             chunk_ms = self.config.output_chunk_ms
             payload["start_ms"] = chunk_index * chunk_ms
             payload["end_ms"] = (chunk_index + 1) * chunk_ms
@@ -1553,10 +1807,13 @@ class MockQwenAudioLiveServer:
         session_id: str,
         turn_index: int,
         cancel_event: asyncio.Event,
+        *,
+        seed: bool = False,
     ) -> None:
+        is_realtime = self.config.dialect == "realtime"
         chunk_bytes = self._chunk_samples() * 2
         chunk_count = max(1, self.config.output_chunk_count)
-        if turn_index in self.config.failed_turn_indices:
+        if not seed and turn_index in self.config.failed_turn_indices:
             await send(
                 {
                     "type": "response.done",
@@ -1565,16 +1822,26 @@ class MockQwenAudioLiveServer:
                 }
             )
             return
-        await send(
-            {
-                "type": "session.output_transcript.delta",
-                "event_id": f"evt_out_transcript_{turn_index}",
-                "delta": f"mock reply transcript for turn {turn_index}",
-                "start_ms": 0,
-                "end_ms": 0,
-            }
-        )
-        if turn_index in self.config.empty_audio_turn_indices:
+        transcript_text = f"mock reply transcript for turn {turn_index}"
+        if is_realtime:
+            await send(
+                {
+                    "type": "response.audio_transcript.delta",
+                    "event_id": f"evt_out_transcript_{turn_index}",
+                    "delta": transcript_text,
+                }
+            )
+        else:
+            await send(
+                {
+                    "type": "session.output_transcript.delta",
+                    "event_id": f"evt_out_transcript_{turn_index}",
+                    "delta": transcript_text,
+                    "start_ms": 0,
+                    "end_ms": 0,
+                }
+            )
+        if not seed and turn_index in self.config.empty_audio_turn_indices:
             await send(
                 {
                     "type": "response.done",
@@ -1599,7 +1866,10 @@ class MockQwenAudioLiveServer:
                 )
             )
             if self.config.chunk_delay_seconds > 0:
-                await asyncio.sleep(self.config.chunk_delay_seconds)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        cancel_event.wait(), timeout=self.config.chunk_delay_seconds
+                    )
         if cancel_event.is_set():
             for stray_index in range(self.config.stray_chunks_after_cancel):
                 start = stray_index * chunk_bytes
@@ -1611,6 +1881,20 @@ class MockQwenAudioLiveServer:
                         chunk_count + stray_index,
                     )
                 )
+        elif is_realtime:
+            await send(
+                {
+                    "type": "response.audio.done",
+                    "event_id": f"evt_out_audio_done_{turn_index}",
+                }
+            )
+            await send(
+                {
+                    "type": "response.audio_transcript.done",
+                    "event_id": f"evt_out_transcript_done_{turn_index}",
+                    "transcript": transcript_text,
+                }
+            )
         status = "cancelled" if cancel_event.is_set() else "completed"
         await send(
             {
@@ -1630,7 +1914,10 @@ async def running_mock_qwen_server(
     async with serve(state.handle_connection, "127.0.0.1", 0, ping_interval=None) as ws_server:
         sockets = ws_server.sockets
         port = int(sockets[0].getsockname()[1])
-        url = f"ws://127.0.0.1:{port}/api-ws/v1/live?model={QWEN_AUDIO_SERVICE_MODEL}"
+        if state.config.dialect == "realtime":
+            url = f"ws://127.0.0.1:{port}/api-ws/v1/realtime?model={DEFAULT_SESSION_MODEL}"
+        else:
+            url = f"ws://127.0.0.1:{port}/api-ws/v1/live?model={QWEN_AUDIO_SERVICE_MODEL}"
         yield url, state
 
 
@@ -1695,6 +1982,7 @@ class _HandshakeInfo:
     created_session_id: str | None
     updated_session_id: str | None
     effective_session_model: str | None
+    output_audio_format: str | None = None
 
 
 async def _send_json(websocket: ClientConnection, payload: Mapping[str, Any]) -> None:
@@ -1770,6 +2058,7 @@ async def _perform_handshake(
     websocket: ClientConnection,
     config: QwenLiveProbeConfig,
     *,
+    dialect: WireDialect,
     vad_silence_duration_ms: int,
     timeout_seconds: float,
 ) -> _HandshakeInfo:
@@ -1778,7 +2067,12 @@ async def _perform_handshake(
             created_event = await _await_event_kind(websocket, ServerEventKind.SESSION_CREATED)
             await _send_json(
                 websocket,
-                build_session_update(config, vad_silence_duration_ms=vad_silence_duration_ms),
+                build_session_update(
+                    config,
+                    vad_silence_duration_ms=vad_silence_duration_ms,
+                    instructions=_REALTIME_SESSION_INSTRUCTIONS if dialect == "realtime" else None,
+                    dialect=dialect,
+                ),
             )
             updated_event = await _await_event_kind(websocket, ServerEventKind.SESSION_UPDATED)
     except TimeoutError:
@@ -1786,7 +2080,10 @@ async def _perform_handshake(
     return _HandshakeInfo(
         created_session_id=created_event.session_id,
         updated_session_id=updated_event.session_id,
-        effective_session_model=updated_event.session_model,
+        effective_session_model=updated_event.session_model or created_event.session_model,
+        output_audio_format=(
+            updated_event.output_audio_format or created_event.output_audio_format
+        ),
     )
 
 
@@ -1804,16 +2101,24 @@ class _ProbeSession:
         vad_silence_duration_ms: int = DEFAULT_VAD_SILENCE_DURATION_MS,
         frame_pacing_seconds: float = 0.0,
         input_frames: Sequence[bytes] | None = None,
+        barge_in_input_frames: Sequence[bytes] | None = None,
         probe_cancel_support: bool = False,
+        dialect: WireDialect = "live",
+        handshake_output_audio_format: str | None = None,
     ) -> None:
         self.websocket = websocket
         self.config = config
         self.mode = mode
+        self.dialect = dialect
+        self.handshake_output_audio_format = handshake_output_audio_format
         self.idle_turn_end_seconds = idle_turn_end_seconds
         self.turn_timeout_seconds = turn_timeout_seconds
         self.vad_silence_duration_ms = vad_silence_duration_ms
         self.frame_pacing_seconds = frame_pacing_seconds
         self.input_frames = list(input_frames) if input_frames else None
+        self.barge_in_input_frames = (
+            list(barge_in_input_frames) if barge_in_input_frames else None
+        )
         self.probe_cancel_support = probe_cancel_support
         self.queue: BoundedAudioQueue[bytes] = BoundedAudioQueue(
             max_frames=DEFAULT_QUEUE_MAX_FRAMES
@@ -1825,6 +2130,45 @@ class _ProbeSession:
         self._generation = 0
         self._active_cancel_event_id: str | None = None
         self._consumer_task: asyncio.Task[None] | None = None
+
+    async def _capture_seed_speech(self, prompt: str) -> list[bytes]:
+        """Request one realtime TTS response and convert 24 kHz audio to local uplink frames."""
+        chunks: list[bytes] = []
+        async with asyncio.timeout(self.turn_timeout_seconds):
+            await _send_json(self.websocket, build_conversation_item_create(prompt))
+            await _send_json(self.websocket, build_response_create())
+            while True:
+                message = await self.websocket.recv()
+                event = parse_server_event(message)
+                if event.kind is ServerEventKind.OUTPUT_AUDIO_DELTA and event.audio_pcm16:
+                    chunks.append(event.audio_pcm16)
+                elif event.kind is ServerEventKind.RESPONSE_DONE:
+                    if event.response_status == "failed":
+                        raise QwenProtocolError("realtime warmup seed response failed")
+                    break
+                elif event.kind is ServerEventKind.ERROR:
+                    raise QwenProtocolError(
+                        f"realtime warmup seed error {event.error_code}: {event.error_message}"
+                    )
+                elif event.kind is ServerEventKind.SESSION_CLOSED:
+                    raise QwenProtocolError(
+                        f"session closed during realtime warmup seed: {event.close_reason}"
+                    )
+        raw_24k = b"".join(chunks)
+        if not raw_24k:
+            raise QwenProtocolError("realtime warmup seed produced no audio")
+        trimmed_24k = _trim_pcm16_silence(raw_24k, WIRE_DOWNLINK_SAMPLE_RATE_HZ)
+        local_rate = self.config.uplink_sample_rate_hz
+        resampled = resample_pcm16_mono(trimmed_24k, WIRE_DOWNLINK_SAMPLE_RATE_HZ, local_rate)
+        return _split_pcm16_frames(resampled, local_rate)
+
+    async def seed_realtime_speech(self, *, need_barge_in_seed: bool) -> None:
+        """Warmup TTS speech seed so live realtime turns send real Chinese voice waveforms."""
+        self.input_frames = await self._capture_seed_speech(_REALTIME_NORMAL_SEED_PROMPT)
+        if need_barge_in_seed:
+            self.barge_in_input_frames = await self._capture_seed_speech(
+                _REALTIME_BARGE_IN_SEED_PROMPT
+            )
 
     def _next_seq(self) -> int:
         seq = self._seq
@@ -1860,7 +2204,9 @@ class _ProbeSession:
         try:
             async with asyncio.timeout(self.turn_timeout_seconds):
                 receiver = asyncio.create_task(self._receive_turn(outcome))
-                sender = asyncio.create_task(self._send_uplink_utterance(turn_index))
+                sender = asyncio.create_task(
+                    self._send_uplink_utterance(turn_index, barge_in=barge_in)
+                )
                 try:
                     _, speech_end_at = await asyncio.gather(receiver, sender)
                 except BaseException:
@@ -1883,15 +2229,17 @@ class _ProbeSession:
             self.drain_gate.set()
         return outcome
 
-    def _utterance_frames(self, turn_index: int) -> list[bytes]:
+    def _utterance_frames(self, turn_index: int, *, barge_in: bool = False) -> list[bytes]:
+        if barge_in and self.barge_in_input_frames is not None:
+            return list(self.barge_in_input_frames)
         if self.input_frames is not None:
             return list(self.input_frames)
         return _synthetic_speech_frames(self.config.uplink_sample_rate_hz, turn_index)
 
-    async def _send_uplink_utterance(self, turn_index: int) -> float:
+    async def _send_uplink_utterance(self, turn_index: int, *, barge_in: bool = False) -> float:
         stats = self.stats
         local_rate = self.config.uplink_sample_rate_hz
-        frames = self._utterance_frames(turn_index)
+        frames = self._utterance_frames(turn_index, barge_in=barge_in)
         frames.extend(
             _silence_frames_pcm16(local_rate, trailing_silence_ms(self.vad_silence_duration_ms))
         )
@@ -1922,7 +2270,10 @@ class _ProbeSession:
                 )
             if any(local_pcm):
                 speech_end_at = time.perf_counter()
-            await _send_json(self.websocket, build_input_audio_append(wire_pcm))
+            await _send_json(
+                self.websocket,
+                build_input_audio_append(wire_pcm, dialect=self.dialect),
+            )
             stats.uplink_frames_sent += 1
             stats.uplink_local_pcm_bytes_sent += len(local_pcm)
             stats.uplink_wire_pcm_bytes_sent += len(wire_pcm)
@@ -1978,12 +2329,20 @@ class _ProbeSession:
                     continue
                 stats.fatal_error_events += 1
                 raise QwenProtocolError(f"server error {event.error_code}: {event.error_message}")
-            elif event.kind is ServerEventKind.INPUT_TRANSCRIPT_DELTA:
+            elif event.kind in (
+                ServerEventKind.INPUT_TRANSCRIPT_DELTA,
+                ServerEventKind.INPUT_TRANSCRIPT_COMPLETED,
+            ):
                 stats.input_transcript_deltas += 1
                 last_activity = now
             elif event.kind is ServerEventKind.OUTPUT_TRANSCRIPT_DELTA:
                 stats.output_transcript_deltas += 1
                 outcome.output_transcript_deltas += 1
+                last_activity = now
+            elif event.kind is ServerEventKind.OUTPUT_TRANSCRIPT_DONE:
+                if outcome.output_transcript_deltas == 0:
+                    stats.output_transcript_deltas += 1
+                    outcome.output_transcript_deltas += 1
                 last_activity = now
             elif event.kind is ServerEventKind.SPEECH_STARTED:
                 stats.speech_started_events += 1
@@ -2013,18 +2372,32 @@ class _ProbeSession:
                 "session.output_audio.delta payload must be non-empty even-length PCM16"
             )
         implied_rate = _implied_wire_sample_rate(pcm, event.start_ms, event.end_ms)
-        if implied_rate is None:
+        if implied_rate is not None:
+            low = WIRE_DOWNLINK_SAMPLE_RATE_HZ * (1.0 - DOWNLINK_WIRE_RATE_TOLERANCE)
+            high = WIRE_DOWNLINK_SAMPLE_RATE_HZ * (1.0 + DOWNLINK_WIRE_RATE_TOLERANCE)
+            if not low <= implied_rate <= high:
+                stats.downlink_wire_rate_mismatches += 1
+                raise QwenProtocolError(
+                    "session.output_audio.delta wire rate validation failed: implied "
+                    f"{implied_rate:.0f} Hz, expected {WIRE_DOWNLINK_SAMPLE_RATE_HZ} Hz"
+                )
+        elif self.dialect == "realtime":
+            if self.handshake_output_audio_format not in ("pcm16", None):
+                stats.downlink_wire_rate_mismatches += 1
+                raise QwenProtocolError(
+                    "realtime output_audio_format validation failed: "
+                    f"got {self.handshake_output_audio_format!r}, expected 'pcm16'"
+                )
+            if self.handshake_output_audio_format != "pcm16":
+                stats.downlink_wire_rate_mismatches += 1
+                raise QwenProtocolError(
+                    "realtime session did not confirm output_audio_format='pcm16' "
+                    f"for {WIRE_DOWNLINK_SAMPLE_RATE_HZ} Hz wire validation"
+                )
+        else:
             raise QwenProtocolError(
                 "session.output_audio.delta is missing start_ms/end_ms; cannot validate "
                 f"the {WIRE_DOWNLINK_SAMPLE_RATE_HZ} Hz wire sample rate"
-            )
-        low = WIRE_DOWNLINK_SAMPLE_RATE_HZ * (1.0 - DOWNLINK_WIRE_RATE_TOLERANCE)
-        high = WIRE_DOWNLINK_SAMPLE_RATE_HZ * (1.0 + DOWNLINK_WIRE_RATE_TOLERANCE)
-        if not low <= implied_rate <= high:
-            stats.downlink_wire_rate_mismatches += 1
-            raise QwenProtocolError(
-                "session.output_audio.delta wire rate validation failed: implied "
-                f"{implied_rate:.0f} Hz, expected {WIRE_DOWNLINK_SAMPLE_RATE_HZ} Hz"
             )
         stats.downlink_wire_frames_validated += 1
         seq = self._next_seq()
@@ -2127,7 +2500,13 @@ class _ProbeSession:
         self.stats.turn_failures.append(f"turn {outcome.turn_index + 1}: {outcome.failure_reason}")
 
 
-async def _close_session(websocket: ClientConnection) -> None:
+async def _close_session(
+    websocket: ClientConnection,
+    *,
+    dialect: WireDialect = "live",
+) -> None:
+    if dialect == "realtime":
+        return
     with contextlib.suppress(ConnectionClosed):
         await _send_json(websocket, build_session_close())
         try:
@@ -2185,6 +2564,7 @@ def _build_checks(stats: _SessionStats, *, turns: int, barge_ins: int) -> dict[s
 def _build_report(
     *,
     mode: str,
+    dialect: WireDialect,
     config: QwenLiveProbeConfig,
     wss_url: str,
     handshake: _HandshakeInfo | None,
@@ -2204,11 +2584,12 @@ def _build_report(
     session_id: str | None = None
     if handshake is not None:
         session_id = handshake.updated_session_id or handshake.created_session_id
+    service_model = config.session_model if dialect == "realtime" else QWEN_AUDIO_SERVICE_MODEL
     return ProbeReport(
         mode=mode,
         ok=error is None and all(checks.values()),
         wss_url=redact_text(wss_url, secrets),
-        service_model=QWEN_AUDIO_SERVICE_MODEL,
+        service_model=redact_text(service_model, secrets),
         requested_session_model=redact_text(config.session_model, secrets),
         effective_session_model=scrub(handshake.effective_session_model) if handshake else None,
         session_id=scrub(session_id),
@@ -2251,6 +2632,7 @@ def _build_report(
         turn_failures=[redact_text(failure, secrets) for failure in stats.turn_failures],
         error=scrub(error),
         notes=[redact_text(note, secrets) for note in notes],
+        dialect=dialect,
         redaction_secrets=tuple(SecretStr(value) for value in secrets),
     )
 
@@ -2272,6 +2654,7 @@ async def _run_probe_session(
 ) -> ProbeReport:
     if turns < 1:
         raise ValueError("turns must be >= 1")
+    dialect = detect_wire_dialect(wss_url)
     notes: list[str] = []
     stats = _SessionStats()
     queue: BoundedAudioQueue[bytes] | None = None
@@ -2288,13 +2671,15 @@ async def _run_probe_session(
             handshake = await _perform_handshake(
                 websocket,
                 config,
+                dialect=dialect,
                 vad_silence_duration_ms=vad_silence_duration_ms,
                 timeout_seconds=turn_timeout_seconds,
             )
             notes.append(
-                f"handshake session.created id={handshake.created_session_id}; "
+                f"handshake dialect={dialect} session.created id={handshake.created_session_id}; "
                 f"session.updated id={handshake.updated_session_id}; "
-                f"effective session.model={handshake.effective_session_model}"
+                f"effective session.model={handshake.effective_session_model}; "
+                f"output_audio_format={handshake.output_audio_format}"
             )
             session = _ProbeSession(
                 websocket,
@@ -2306,16 +2691,26 @@ async def _run_probe_session(
                 frame_pacing_seconds=frame_pacing_seconds,
                 input_frames=input_frames,
                 probe_cancel_support=probe_cancel_support,
+                dialect=dialect,
+                handshake_output_audio_format=handshake.output_audio_format,
             )
             stats = session.stats
             queue = session.queue
+            if mode == "live" and dialect == "realtime" and input_frames is None:
+                await session.seed_realtime_speech(need_barge_in_seed=barge_ins > 0)
+                normal_count = len(session.input_frames or ())
+                barge_count = len(session.barge_in_input_frames or ())
+                notes.append(
+                    f"realtime warmup TTS seed captured: normal_frames={normal_count}, "
+                    f"barge_in_frames={barge_count}"
+                )
             session.start_consumer()
             try:
                 for turn_index in range(turns):
                     await session.run_turn(turn_index, barge_in=turn_index in barge_in_turns)
             finally:
                 await session.stop_consumer()
-            await _close_session(websocket)
+            await _close_session(websocket, dialect=dialect)
         checks = _build_checks(stats, turns=turns, barge_ins=barge_ins)
         notes.append(
             "first_audio latency = last non-silent uplink frame -> first 24kHz "
@@ -2324,7 +2719,7 @@ async def _run_probe_session(
             "(synchronous, before cancel send); barge_in_cancel_send = network cancel send"
         )
         notes.append(
-            f"wire contract: uplink {WIRE_UPLINK_SAMPLE_RATE_HZ} Hz / downlink "
+            f"wire contract: dialect={dialect} uplink {WIRE_UPLINK_SAMPLE_RATE_HZ} Hz / downlink "
             f"{WIRE_DOWNLINK_SAMPLE_RATE_HZ} Hz PCM16 mono; local rates: uplink "
             f"{config.uplink_sample_rate_hz} Hz / downlink {config.downlink_sample_rate_hz} Hz; "
             f"trailing silence {trailing_silence_ms(vad_silence_duration_ms)} ms "
@@ -2332,6 +2727,7 @@ async def _run_probe_session(
         )
         return _build_report(
             mode=mode,
+            dialect=dialect,
             config=config,
             wss_url=wss_url,
             handshake=handshake,
@@ -2350,6 +2746,7 @@ async def _run_probe_session(
         notes.append(f"probe failed before completing all turns: {type(exc).__name__}")
         return _build_report(
             mode=mode,
+            dialect=dialect,
             config=config,
             wss_url=wss_url,
             handshake=handshake,
@@ -2517,6 +2914,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="live only: raw mono PCM16LE recording at the configured uplink rate",
     )
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=None,
+        help="live only: optional .env file path for credentials (without copying .env)",
+    )
     return parser
 
 
@@ -2538,6 +2941,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("--probe-cancel-support is only supported with --live")
         if args.input_pcm is not None:
             parser.error("--input-pcm is only supported with --live")
+        if args.env_file is not None:
+            parser.error("--env-file is only supported with --live")
         timeout_mock = float(args.timeout_seconds) if args.timeout_seconds is not None else 10.0
         report = asyncio.run(
             run_mock_probe(turns=turns, barge_ins=barge_ins, turn_timeout_seconds=timeout_mock)
@@ -2546,8 +2951,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if report.ok else 1
 
     timeout_live = float(args.timeout_seconds) if args.timeout_seconds is not None else 30.0
+    if args.env_file is not None and not args.env_file.is_file():
+        _print_error_report("live", f"env file not found: {args.env_file}")
+        return 2
     try:
-        config = QwenLiveProbeConfig()
+        config_kwargs: dict[str, Any] = {}
+        if not os.environ.get("DOWNLINK_SAMPLE_RATE_HZ"):
+            config_kwargs["downlink_sample_rate_hz"] = PLAYBACK_SAMPLE_RATE_HZ
+        if args.env_file is not None:
+            config = cast(Any, QwenLiveProbeConfig)(_env_file=args.env_file, **config_kwargs)
+        else:
+            config = QwenLiveProbeConfig(**config_kwargs)
     except ValidationError as exc:
         details = "; ".join(
             f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
