@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 import uuid
 from base64 import b64decode
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
@@ -22,7 +22,12 @@ from lingpaw.perception.change_gate import encode_frame_jpeg_b64
 from lingpaw.safety.models import MatchPhase, VerifyStatus
 
 from .batch_runner import BatchExecutionTrace, BatchTranslator, ExecutableBatch, StepExecutionTrace
-from .observer import MatchPlaybookMemory, apply_compact_safety_overrides
+from .observer import (
+    _AMBIGUOUS_IN_MATCH_SUMMARY_KEYWORDS,
+    _IN_MATCH_GAMEPLAY_PHASES,
+    MatchPlaybookMemory,
+    apply_compact_safety_overrides,
+)
 from .perception_models import BatchStepSpec, CompactObservation, load_rules_snapshot, load_slot_map
 from .verifier import BatchLedgerVerifier
 
@@ -39,6 +44,46 @@ _MANIFEST = CartridgeManifest(
     grant_policy="single_match",
 )
 _TRACE_LOG = TypeAdapter(tuple[StepExecutionTrace, ...])
+
+
+def _field_texts(value: object) -> Iterator[str]:
+    """Read unvalidated strings, choice lists and legacy card title/description fields."""
+    entries = value if isinstance(value, (list, tuple)) else (value,)
+    for entry in entries:
+        if isinstance(entry, str):
+            yield entry
+        elif isinstance(entry, Mapping):
+            yield from (text for text in entry.values() if isinstance(text, str))
+
+
+def _raw_sensitive_ui(meta: Mapping[str, Any], keywords: Sequence[str]) -> bool:
+    """Check explicit UI signals even when unrelated observation fields cannot validate."""
+    phase = meta.get("phase")
+    if meta.get("sensitive") or meta.get("sensitive_detected"):
+        return True
+    if isinstance(phase, str) and phase.strip().casefold() in (
+        MatchPhase.HARD_STOPPED,
+        "payment",
+        "store",
+        "disenchant",
+    ):
+        return True
+
+    popup = meta.get("popup_text")
+    in_match_no_popup = (
+        isinstance(phase, str)
+        and phase in _IN_MATCH_GAMEPLAY_PHASES
+        and (popup is None or (isinstance(popup, str) and not popup.strip()))
+    )
+    for field, value in meta.items():
+        summary = in_match_no_popup and field in ("pill", "note_delta")
+        for text in _field_texts(value):
+            for keyword in keywords:
+                if summary and keyword in _AMBIGUOUS_IN_MATCH_SUMMARY_KEYWORDS:
+                    continue
+                if keyword and keyword in text:
+                    return True
+    return False
 
 
 def _equip_item(item_slot: int, x2: float, y2: float) -> dict[str, Any]:
@@ -123,11 +168,7 @@ class JccS19Cartridge(EnvironmentCartridge):
         kwargs: Mapping[str, Any],
         latest_meta: Mapping[str, Any],
     ) -> PreDispatchVerdict:
-        if (
-            latest_meta.get("sensitive")
-            or latest_meta.get("sensitive_detected")
-            or latest_meta.get("phase") == MatchPhase.HARD_STOPPED
-        ):
+        if _raw_sensitive_ui(latest_meta, self._translator.rules.sensitive_ui_keywords):
             return PreDispatchVerdict(allow=False, abort_reason="sensitive_ui", hard_stop=True)
         try:
             obs = CompactObservation.model_validate(
@@ -164,6 +205,7 @@ class JccS19Cartridge(EnvironmentCartridge):
     ) -> str:
         """Verify serialized StepExecutionTrace records, never a tool's self-reported success."""
         delta: int | None = None
+        parts: list[str] = []
         try:
             before = CompactObservation.model_validate(dict(before_meta))
             after = CompactObservation.model_validate(dict(after_meta))
@@ -175,8 +217,20 @@ class JccS19Cartridge(EnvironmentCartridge):
             trace = BatchExecutionTrace(batch=batch, step_traces=steps)
             result = self._verifier.verify_batch(trace, before, after)
             status = result.overall_status
+            for outcome, label in (
+                (VerifyStatus.UNCERTAIN, "uncertain_write"),
+                (VerifyStatus.CANCELLED, "cancelled"),
+                (VerifyStatus.REJECTED, "rejected"),
+            ):
+                indices = [str(step.step_index) for step in result.steps if step.status is outcome]
+                if indices:
+                    parts.append(f"{label}[{','.join(indices)}]")
             if not result.cross_round_skipped:
                 delta = result.actual_gold_delta
-        receipt = f"batch[{status.value}] n={len(raw_log)} dG={delta}"[:80]
+        parts.append(f"batch[{status.value}] n={len(raw_log)}")
+        receipt = " ".join(parts)[:80]
+        with_delta = f"{receipt} dG={delta}"
+        if len(with_delta) <= 80:
+            receipt = with_delta
         self._playbook.set_batch_feedback(receipt)
         return receipt

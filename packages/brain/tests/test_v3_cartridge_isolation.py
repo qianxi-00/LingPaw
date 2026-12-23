@@ -14,7 +14,11 @@ import pytest
 from lingpaw.cartridges import base
 from lingpaw.cartridges.base import CartridgeManifest, CartridgeRegistry, EnvironmentCartridge
 from lingpaw.cartridges.jcc_s19 import JccS19Cartridge, observer
-from lingpaw.cartridges.jcc_s19.batch_runner import BatchTranslator, StepExecutionTrace
+from lingpaw.cartridges.jcc_s19.batch_runner import (
+    BatchTranslator,
+    PlannedBatchStep,
+    StepExecutionTrace,
+)
 from lingpaw.cartridges.jcc_s19.perception_models import (
     BatchStepSpec,
     CompactObservation,
@@ -88,12 +92,31 @@ async def test_capture_wraps_the_bound_source_and_surfaces_hard_pause() -> None:
         {"phase": "hard_stopped"},
         {"popup_text": "确认分解"},
         {"phase": "pvp_prep", "conf": 0.98, "choices": ["商城"]},
+        {"gold": -1, "popup_text": "立即微信支付"},
+        {"sensitive_detected": False, "popup_text": "确认分解"},
+        {"gold": -1, "choices": [None, "商城"]},
+        {"sensitive_detected": False, "choice_cards": [{"title": "购买点券"}]},
+        {"sensitive_detected": False, "summary": "正在充值"},
+        {"phase": "pvp_prep", "pill": "确认支付", "gold": -1},
+        {"note_delta": "确认分解", "conf": 2},
+        {"phase": "payment"},
+        {"phase": "store"},
+        {"phase": "disenchant"},
     ],
 )
 def test_sensitive_screen_preempts_tool_and_satchel_checks(meta: dict[str, Any]) -> None:
     verdict = JccS19Cartridge().pre_dispatch_guard("equip_item", (), {}, meta)
     assert not verdict.allow and verdict.hard_stop
     assert not verdict.requires_confirmation
+
+
+def test_raw_screen_check_preserves_normal_shop_and_validation_rules() -> None:
+    guard = JccS19Cartridge().pre_dispatch_guard
+    meta = {"phase": "pvp_prep", "conf": 0.95, "pill": "商城有巴德先买下", "shop": ["巴德:1"]}
+    assert guard("buy_shop_slot", (0,), {}, meta).allow
+    invalid = guard("buy_shop_slot", (0,), {}, {**meta, "gold": -1})
+    assert not invalid.allow and not invalid.hard_stop
+    assert invalid.abort_reason == "invalid_observation"
 
 
 def test_tool_intents_are_subject_to_the_same_preparation_and_satchel_rules() -> None:
@@ -118,15 +141,10 @@ def test_tool_intents_are_subject_to_the_same_preparation_and_satchel_rules() ->
     assert guard("buy_shop_slot", (), {"slot": 0}, {**meta, "shop": ["武器:1"]}).allow
 
 
-async def test_receipt_uses_ledger_evidence_not_raw_success_or_free_text() -> None:
-    cartridge = JccS19Cartridge()
-    step = BatchStepSpec.model_validate(cartridge.get_ptc_toolbox()["buy_xp"].handler())
-    obs = CompactObservation(phase=MatchPhase.PVE_PREP, conf=0.97, gold=20, steps=[step])
-    translator = BatchTranslator(load_slot_map(), load_rules_snapshot())
-    planned = translator.translate(obs).steps[0]
+def _trace(index: int, planned: PlannedBatchStep, status: VerifyStatus) -> dict[str, Any]:
     record = ExecutionRecord(
-        action_id="act-1",
-        status=VerifyStatus.VERIFIED,
+        action_id=f"act-{index}",
+        status=status,
         cancel_reason=None,
         enqueued_at=1.0,
         dispatched_at=1.01,
@@ -135,7 +153,16 @@ async def test_receipt_uses_ledger_evidence_not_raw_success_or_free_text() -> No
         cleanup_clean=True,
         executor_thread_ident=1,
     )
-    log = [asdict(StepExecutionTrace(0, planned, record, record.action_id))]
+    return asdict(StepExecutionTrace(index, planned, record, record.action_id))
+
+
+async def test_receipt_uses_ledger_evidence_not_raw_success_or_free_text() -> None:
+    cartridge = JccS19Cartridge()
+    step = BatchStepSpec.model_validate(cartridge.get_ptc_toolbox()["buy_xp"].handler())
+    obs = CompactObservation(phase=MatchPhase.PVE_PREP, conf=0.97, gold=20, steps=[step])
+    translator = BatchTranslator(load_slot_map(), load_rules_snapshot())
+    planned = translator.translate(obs).steps[0]
+    log = [_trace(0, planned, VerifyStatus.VERIFIED)]
     before = obs.model_dump(mode="json")
     after = {**before, "gold": 20 - translator.rules.xp_cost}
     verified = await cartridge.verify_and_summarize(before, after, log)
@@ -147,6 +174,41 @@ async def test_receipt_uses_ledger_evidence_not_raw_success_or_free_text() -> No
     assert "uncertain" in uncertain
     for receipt in (verified, rejected, uncertain):
         assert 0 < len(receipt.encode("ascii")) <= 80
+
+
+async def test_mixed_receipts_identify_uncertain_writes_and_cancelled_steps() -> None:
+    cartridge = JccS19Cartridge()
+    tools = cartridge.get_ptc_toolbox()
+    obs = CompactObservation(
+        phase=MatchPhase.PVP_PREP,
+        conf=0.97,
+        gold=30,
+        shop=["巴德:1"],
+        steps=[
+            BatchStepSpec.model_validate(tools["buy_shop_slot"].handler(0)),
+            BatchStepSpec.model_validate({**tools["buy_xp"].handler(), "repeat": 5}),
+        ],
+    )
+    planned = BatchTranslator(load_slot_map(), load_rules_snapshot()).translate(obs).steps
+    before = obs.model_dump(mode="json")
+    low_conf = {**before, "conf": 0.4}
+    first = _trace(0, planned[0], VerifyStatus.VERIFIED)
+    rejected = _trace(1, planned[1], VerifyStatus.REJECTED)
+    cancelled = _trace(1, planned[1], VerifyStatus.CANCELLED)
+    mixed = await cartridge.verify_and_summarize(before, low_conf, [first, rejected])
+    assert mixed.startswith("uncertain_write[0]")
+    assert "rejected[1]" in mixed and "batch[rejected]" in mixed
+    bought = {**before, "shop": [""], "gold": 29}
+    partial = await cartridge.verify_and_summarize(before, bought, [first, cancelled])
+    assert "batch[verified]" in partial and "cancelled[1]" in partial
+    assert "uncertain_write" not in partial
+    statuses = [VerifyStatus.VERIFIED, VerifyStatus.REJECTED, VerifyStatus.CANCELLED] * 2
+    log = [_trace(index, step, statuses[index]) for index, step in enumerate(planned)]
+    full = await cartridge.verify_and_summarize(before, low_conf, log)
+    assert full.startswith("uncertain_write[0,3]")
+    assert "rejected[1,4]" in full and "cancelled[2,5]" in full
+    for receipt in (mixed, partial, full):
+        assert len(receipt.encode("ascii")) <= 80
 
 
 @pytest.mark.parametrize(
