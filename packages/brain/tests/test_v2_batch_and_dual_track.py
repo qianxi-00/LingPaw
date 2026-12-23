@@ -1096,7 +1096,7 @@ async def test_v2_end_to_end_synthetic_match_replay(tmp_path: Path) -> None:
         runtime.authorize_single_match("v2-e2e")
         runtime.heartbeat_watchdog.disarm()
 
-        summary = await orch.run_match(max_ticks=10, loop_interval_s=0.0)
+        summary = await orch.run_match(max_ticks=10, loop_interval_s=0.01)
         assert summary.completed is True
         assert summary.stopped is False
         assert summary.hard_stopped is False
