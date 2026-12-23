@@ -31,39 +31,93 @@ _POINTER_TOOLS: frozenset[str] = frozenset({"pointer_click", "pointer_drag", "sc
 _ALLOWED_CONFIRM_SOURCES: frozenset[str] = frozenset({"ui_click", "physical_key"})
 
 
-def _extract_target_control(
+def _as_coord(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    return float(val)
+
+
+def _extract_pointer_points(
+    tool_name: str,
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+) -> tuple[tuple[float, float], ...]:
+    points: list[tuple[float, float]] = []
+    if tool_name == "pointer_drag":
+        x1 = _as_coord(kwargs.get("x1") if "x1" in kwargs else (args[0] if len(args) > 0 else None))
+        y1 = _as_coord(kwargs.get("y1") if "y1" in kwargs else (args[1] if len(args) > 1 else None))
+        x2 = _as_coord(kwargs.get("x2") if "x2" in kwargs else (args[2] if len(args) > 2 else None))
+        y2 = _as_coord(kwargs.get("y2") if "y2" in kwargs else (args[3] if len(args) > 3 else None))
+        if x1 is not None and y1 is not None:
+            points.append((x1, y1))
+        if x2 is not None and y2 is not None:
+            points.append((x2, y2))
+        return tuple(points)
+
+    if tool_name in _POINTER_TOOLS:
+        x = _as_coord(kwargs.get("x") if "x" in kwargs else (args[0] if len(args) > 0 else None))
+        y = _as_coord(kwargs.get("y") if "y" in kwargs else (args[1] if len(args) > 1 else None))
+        if x is not None and y is not None:
+            points.append((x, y))
+    return tuple(points)
+
+
+def _point_in_norm_box(x: float, y: float, norm_box: Any) -> bool:
+    if not isinstance(norm_box, (list, tuple)) or len(norm_box) != 4:
+        return False
+    coords = [_as_coord(v) for v in norm_box]
+    if any(v is None for v in coords):
+        return False
+    left, top, right, bottom = (
+        coords[0],
+        coords[1],
+        coords[2],
+        coords[3],
+    )
+    assert left is not None and top is not None and right is not None and bottom is not None
+    return left <= x <= right and top <= y <= bottom
+
+
+def _extract_target_controls(
+    tool_name: str,
     args: tuple[Any, ...],
     kwargs: Mapping[str, Any],
     latest_meta: Mapping[str, Any],
-) -> Mapping[str, Any] | None:
+) -> tuple[Mapping[str, Any], ...]:
     controls = latest_meta.get("controls")
     if not isinstance(controls, (list, tuple)):
-        return None
+        return ()
     first_arg = args[0] if args and isinstance(args[0], str) else ""
     target_aid = str(kwargs.get("aid", "") or first_arg)
     target_name = str(kwargs.get("name", "") or kwargs.get("label", ""))
+    pointer_points = _extract_pointer_points(tool_name, args, kwargs)
+
+    matched: list[Mapping[str, Any]] = []
     for ctrl in controls:
         if not isinstance(ctrl, Mapping):
             continue
-        if target_aid and str(ctrl.get("aid", "")) == target_aid:
-            return ctrl
-        if target_name and str(ctrl.get("name", "")) == target_name:
-            return ctrl
-    return None
+        by_id = bool(target_aid and str(ctrl.get("aid", "")) == target_aid)
+        by_name = bool(target_name and str(ctrl.get("name", "")) == target_name)
+        by_point = any(
+            _point_in_norm_box(px, py, ctrl.get("norm_box")) for px, py in pointer_points
+        )
+        if by_id or by_name or by_point:
+            matched.append(ctrl)
+    return tuple(matched)
 
 
 def _collect_text_candidates(
     args: tuple[Any, ...],
     kwargs: Mapping[str, Any],
     latest_meta: Mapping[str, Any],
-    control: Mapping[str, Any] | None,
+    controls: tuple[Mapping[str, Any], ...],
 ) -> tuple[str, ...]:
     texts: list[str] = []
     for key in ("window_title", "title", "target_label", "label"):
         val = latest_meta.get(key)
         if isinstance(val, str) and val.strip():
             texts.append(val)
-    if control is not None:
+    for control in controls:
         for key in ("name", "aid", "role"):
             val = control.get(key)
             if isinstance(val, str) and val.strip():
@@ -158,7 +212,16 @@ class DesktopSafetyGuard:
                 hard_stop=False,
                 abort_reason="missing_window_allowlist_grant",
             )
-        if not window_title or not grant.is_window_allowed(window_title):
+        if tool_name == "focus_window":
+            raw_target = kwargs.get("title") if "title" in kwargs else (args[0] if args else "")
+            target_title = raw_target.strip() if isinstance(raw_target, str) else ""
+            if not target_title or not grant.is_window_allowed(target_title):
+                return PreDispatchVerdict(
+                    allow=False,
+                    hard_stop=False,
+                    abort_reason="window_not_in_allowlist",
+                )
+        elif not window_title or not grant.is_window_allowed(window_title):
             return PreDispatchVerdict(
                 allow=False,
                 hard_stop=False,
@@ -180,11 +243,11 @@ class DesktopSafetyGuard:
             )
 
         # 4. High-risk confirmation: password field, sensitive label/title, or mutating effect.
-        control = _extract_target_control(args, kwargs, latest_meta)
+        controls = _extract_target_controls(tool_name, args, kwargs, latest_meta)
         is_password = bool(
             latest_meta.get("is_password") is True
             or kwargs.get("is_password") is True
-            or (control is not None and control.get("is_password") is True)
+            or any(ctrl.get("is_password") is True for ctrl in controls)
         )
         if is_password:
             return PreDispatchVerdict(
@@ -193,7 +256,7 @@ class DesktopSafetyGuard:
                 confirm_prompt=f"Confirm password-field action '{tool_name}' on '{window_title}'",
             )
 
-        texts = _collect_text_candidates(args, kwargs, latest_meta, control)
+        texts = _collect_text_candidates(args, kwargs, latest_meta, controls)
         sensitive_hit = self.match_sensitive_text(texts)
         if sensitive_hit is not None:
             return PreDispatchVerdict(

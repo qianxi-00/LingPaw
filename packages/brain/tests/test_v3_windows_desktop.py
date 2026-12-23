@@ -30,12 +30,16 @@ from lingpaw.cartridges.windows_desktop import (
     WindowGeometry,
     WindowsDesktopCartridge,
     capture_print_window_gdi,
+    capture_screen_crop_gdi,
+    spawn_job_bound_worker,
 )
+from lingpaw.cartridges.windows_desktop.capture import Win32CaptureBackend
 from lingpaw.cartridges.windows_desktop.uia_worker_proc import (
     ComUiaEngine,
     handle_worker_request,
     normalize_box_to_client_rect,
 )
+from lingpaw.core.ptc.host_proxy import sanitize_tool_return
 from lingpaw.core.safety import ConfirmGate, PhysicalInputLeaseManager, TaskScopeGrantManager
 from lingpaw.core.safety.confirm_gate import ConfirmRequest
 from lingpaw.core.safety.runtime_bridge import TakeoverMode
@@ -947,3 +951,276 @@ async def test_capture_and_extract_epoch_invalidation_and_uncertain_receipt() ->
     assert "fb=1" in receipt
     assert len(receipt) <= 180
     assert len(receipt.split()) <= 20
+
+
+# --- 7. Review Regressions (Allowlist, Pointer Hit-Test, Stderr/Handles, BitBlt, PTC Return) ---
+
+
+def test_focus_window_enforces_target_title_allowlist() -> None:
+    stop = StopSignal()
+    grants = TaskScopeGrantManager(stop)
+    grants.issue("window_allowlist", "desktop", allowed_windows=("AllowedApp",))
+    guard = DesktopSafetyGuard(grants, ConfirmGate(stop))
+    allowed_meta = {"window_title": "AllowedApp"}
+
+    # Unallowed target title MUST be rejected even when latest_meta shows an allowlisted window!
+    bad_pos = guard.evaluate("focus_window", "idempotent_nav", ("UnallowedApp",), {}, allowed_meta)
+    assert bad_pos.allow is False and bad_pos.abort_reason == "window_not_in_allowlist"
+
+    bad_kw = guard.evaluate(
+        "focus_window", "idempotent_nav", (), {"title": "UnallowedApp"}, allowed_meta
+    )
+    assert bad_kw.allow is False and bad_kw.abort_reason == "window_not_in_allowlist"
+
+    bad_empty = guard.evaluate("focus_window", "idempotent_nav", ("  ",), {}, allowed_meta)
+    assert bad_empty.allow is False and bad_empty.abort_reason == "window_not_in_allowlist"
+
+    ok = guard.evaluate("focus_window", "idempotent_nav", ("AllowedApp",), {}, allowed_meta)
+    assert ok.allow is True and ok.requires_confirmation is False
+
+
+@pytest.mark.parametrize(
+    ("x", "y", "expected_match"),
+    [
+        (150, 150, "password"),
+        (350, 350, "确认删除"),
+        (550, 550, "支付"),
+        (750, 750, "发送"),
+    ],
+)
+async def test_pointer_click_and_drag_hittest_sensitive_or_password_controls(
+    x: int, y: int, expected_match: str
+) -> None:
+    stop = StopSignal()
+    grants = TaskScopeGrantManager(stop)
+    grants.issue("window_allowlist", "desktop", allowed_windows=("ShopApp",))
+    confirm = ConfirmGate(stop)
+    guard = DesktopSafetyGuard(grants, confirm)
+    lease_mgr = PhysicalInputLeaseManager(
+        stop, on_mode_change=lambda _m: None, takeover_mode="manual", tail_settle_s=0.30
+    )
+    driver = RecordingDriver(lease_mgr)
+    executor = DualTierEffectExecutor(
+        driver=driver, lease_manager=lease_mgr, stop_signal=stop, wait_fn=lambda _s: False
+    )
+    geom = WindowGeometry(
+        hwnd=61, title="ShopApp", class_name="ShopCls", client_rect=(0, 0, 1000, 1000)
+    )
+    controls = (
+        UiaControl(
+            aid="pwd",
+            name="PIN",
+            role="Edit",
+            norm_xy=(150, 150),
+            norm_box=(100, 100, 200, 200),
+            is_password=True,
+        ),
+        UiaControl(
+            aid="btn_del",
+            name="确认删除",
+            role="Button",
+            norm_xy=(350, 350),
+            norm_box=(300, 300, 400, 400),
+        ),
+        UiaControl(
+            aid="btn_pay",
+            name="支付",
+            role="Button",
+            norm_xy=(550, 550),
+            norm_box=(500, 500, 600, 600),
+        ),
+        UiaControl(
+            aid="btn_send",
+            name="发送",
+            role="Button",
+            norm_xy=(750, 750),
+            norm_box=(700, 700, 800, 800),
+        ),
+    )
+    capturer = DesktopWindowCapturer(FakeCaptureBackend(geom))
+    cartridge = WindowsDesktopCartridge(
+        safety_guard=guard,
+        capturer=capturer,
+        uia_client=FakeUiaClient(controls=controls),
+        executor=executor,
+        stop_signal=stop,
+        target_hwnd=61,
+    )
+    _, meta, _ = await cartridge.capture_and_extract()
+
+    # Clicking outside sensitive/password controls requires no confirmation.
+    safe = cartridge.pre_dispatch_guard("pointer_click", (50, 50), {}, meta)
+    assert safe.allow is True and safe.requires_confirmation is False
+
+    # Clicking inside password/sensitive control MUST require confirmation!
+    verdict = cartridge.pre_dispatch_guard("pointer_click", (x, y), {}, meta)
+    assert verdict.allow is True and verdict.requires_confirmation is True
+    prompt = verdict.confirm_prompt
+    assert expected_match in prompt.lower() or expected_match in prompt
+
+    # pointer_drag hitting the control at either endpoint also requires confirmation.
+    drag_verdict = cartridge.pre_dispatch_guard("pointer_drag", (50, 50, x, y), {}, meta)
+    assert drag_verdict.allow is True and drag_verdict.requires_confirmation is True
+
+    # Denied confirmation executes ZERO OS clicks, and voice is rejected.
+    def _deny_and_try_voice(req: ConfirmRequest) -> None:
+        with pytest.raises(ValueError):
+            guard.submit_decision(req.confirm_id, approved=True, source="voice")  # type: ignore[arg-type]
+        guard.submit_decision(req.confirm_id, approved=False, source="ui_click")
+
+    denied = await cartridge.dispatch_guarded(
+        "pointer_click", x, y, latest_meta=meta, on_confirm_request=_deny_and_try_voice
+    )
+    assert denied.status is VerifyStatus.REJECTED
+    assert driver.events == []
+
+
+def test_uia_worker_heavy_stderr_does_not_deadlock_and_failed_spawn_cleans_up(
+    tmp_path: Path,
+) -> None:
+    cmd = _write_fake_worker(
+        tmp_path,
+        """
+        import json, sys
+        # Exceed Windows anonymous pipe buffer (4KB) on stderr to prove NUL/DEVNULL redirection.
+        sys.stderr.write("E" * 80000 + "\\n")
+        sys.stderr.flush()
+        for line in sys.stdin:
+            req = json.loads(line)
+            out = {"req_id": req["req_id"], "ok": True, "controls": [], "per_monitor_v2": True}
+            sys.stdout.write(json.dumps(out) + "\\n")
+            sys.stdout.flush()
+        """,
+    )
+    client = UiaSubprocessClient(worker_command=cmd)
+    try:
+        assert client.ping()["ok"] is True
+        res = client.scan_controls(101)
+        assert not res.degraded_visual_only
+    finally:
+        client.close()
+
+    with pytest.raises(OSError):
+        spawn_job_bound_worker(("__nonexistent_lingpaw_worker_binary_xyz__.exe",))
+
+
+def test_screen_crop_checks_select_object_and_bitblt_and_win32_ctypes_signatures() -> None:
+    calls: list[str] = []
+
+    class CropGdiOps:
+        def __init__(self, *, fail_select: bool = False) -> None:
+            self.fail_select = fail_select
+
+        def get_dc(self, hwnd: int) -> int:
+            calls.append("get_dc")
+            return 10
+
+        def create_compatible_dc(self, hdc: int) -> int:
+            calls.append("create_dc")
+            return 20
+
+        def create_compatible_bitmap(self, hdc: int, width: int, height: int) -> int:
+            calls.append("create_bmp")
+            return 30
+
+        def select_object(self, hdc: int, obj: int) -> int:
+            calls.append(f"select:{obj}")
+            if self.fail_select:
+                return 0
+            return 40 if obj == 30 else 30
+
+        def print_window(self, hwnd: int, hdc: int, flags: int) -> bool:
+            return False
+
+        def get_dibits_bgr(
+            self, hdc: int, hbmp: int, width: int, height: int
+        ) -> NDArray[np.uint8] | None:
+            calls.append("get_dibits")
+            return np.zeros((height, width, 3), dtype=np.uint8)
+
+        def delete_object(self, obj: int) -> None:
+            calls.append(f"delete_obj:{obj}")
+
+        def delete_dc(self, hdc: int) -> None:
+            calls.append(f"delete_dc:{hdc}")
+
+        def release_dc(self, hwnd: int, hdc: int) -> None:
+            calls.append(f"release_dc:{hdc}")
+
+    # 1. Failed SelectObject -> returns None, skips BitBlt/GetDIBits, frees GDI handles.
+    res_sel = capture_screen_crop_gdi(
+        (0, 0, 16, 16), CropGdiOps(fail_select=True), lambda *_: True
+    )
+    assert res_sel is None
+    assert "get_dibits" not in calls
+    assert "delete_obj:30" in calls and "delete_dc:20" in calls and "release_dc:10" in calls
+
+    # 2. Failed BitBlt -> returns None, skips GetDIBits, restores old_bmp & frees GDI handles.
+    calls.clear()
+    res_blt = capture_screen_crop_gdi((0, 0, 16, 16), CropGdiOps(), lambda *_: False)
+    assert res_blt is None
+    assert "get_dibits" not in calls
+    assert "select:40" in calls and "delete_obj:30" in calls and "delete_dc:20" in calls
+    assert "release_dc:10" in calls
+
+    # 3. Verify explicit 64-bit ctypes signatures on Windows.
+    if sys.platform == "win32":
+        backend = Win32CaptureBackend()
+        assert backend._kernel32.OpenProcess.restype is ctypes.c_void_p
+        assert backend._user32.GetForegroundWindow.restype is ctypes.c_void_p
+        assert backend._user32.WindowFromPoint.restype is ctypes.c_void_p
+        assert backend._user32.GetAncestor.restype is ctypes.c_void_p
+        assert backend._gdi32.BitBlt.argtypes is not None
+        assert backend._advapi32.OpenProcessToken.argtypes is not None
+        assert backend._advapi32.GetTokenInformation.argtypes is not None
+
+
+def test_ptc_toolbox_returns_pure_json_primitives_and_non_nav_fails_closed() -> None:
+    stop = StopSignal()
+    lease_mgr = PhysicalInputLeaseManager(
+        stop, on_mode_change=lambda _m: None, takeover_mode="manual", tail_settle_s=0.30
+    )
+    driver = RecordingDriver(lease_mgr)
+    executor = DualTierEffectExecutor(
+        driver=driver, lease_manager=lease_mgr, stop_signal=stop, wait_fn=lambda _s: False
+    )
+    geom = WindowGeometry(
+        hwnd=91, title="Calc", class_name="CalcCls", client_rect=(0, 0, 400, 400)
+    )
+    capturer = DesktopWindowCapturer(FakeCaptureBackend(geom))
+    cartridge = WindowsDesktopCartridge(
+        capturer=capturer,
+        uia_client=FakeUiaClient(),
+        executor=executor,
+        stop_signal=stop,
+        target_hwnd=91,
+        focus_window_fn=lambda _t: True,
+    )
+    tools = cartridge.get_ptc_toolbox()
+
+    # Read and write toolbox handlers must pass HostToolProxy.sanitize_tool_return directly.
+    for result in (
+        tools["active_window"].handler(),
+        tools["list_controls"].handler(),
+        tools["focus_window"].handler("Calc"),
+        tools["pointer_click"].handler(500, 500),
+        tools["uia_key"].handler("1"),
+    ):
+        sanitized = sanitize_tool_return(result)
+        assert sanitized == result
+
+    # Fail-closed check: non-idempotent_nav effect class never falls back to pointer click.
+    driver.events.clear()
+    static = np.full((400, 400, 3), 40, dtype=np.uint8)
+    ro_outcome = executor.execute_uia_action(
+        tool_name="uia_read_probe",
+        effect_class="read_only",
+        geometry=geom,
+        target_norm_xy=(500, 500),
+        uia_action=lambda: UiaActionResult(ok=True, action="invoke", aid="x"),
+        capture_frame=lambda: static,
+        read_uia_state=lambda: {"child_count": 1},
+    )
+    assert ro_outcome.status is VerifyStatus.UNCERTAIN
+    assert ro_outcome.used_pointer_fallback is False
+    assert driver.events == []

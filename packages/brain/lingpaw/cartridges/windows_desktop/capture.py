@@ -244,16 +244,126 @@ class CaptureBackend(Protocol):
     def screen_crop(self, rect: ClientRect) -> NDArray[np.uint8] | None: ...
 
 
+def capture_screen_crop_gdi(
+    rect: ClientRect,
+    ops: GdiSurfaceOps,
+    bitblt: Callable[[int, int, int, int, int, int, int, int, int], bool],
+) -> NDArray[np.uint8] | None:
+    """Capture screen region via BitBlt, validating SelectObject/BitBlt and freeing GDI handles."""
+    left, top, right, bottom = rect
+    width = right - left
+    height = bottom - top
+    if width <= 0 or height <= 0:
+        return None
+    screen_dc = 0
+    mem_dc = 0
+    bmp = 0
+    old_bmp = 0
+    bmp_selected = False
+    try:
+        screen_dc = ops.get_dc(0)
+        if not screen_dc:
+            return None
+        mem_dc = ops.create_compatible_dc(screen_dc)
+        bmp = ops.create_compatible_bitmap(screen_dc, width, height)
+        if not mem_dc or not bmp:
+            return None
+        old_bmp = ops.select_object(mem_dc, bmp)
+        if not old_bmp:
+            return None
+        bmp_selected = True
+        if not bitblt(mem_dc, 0, 0, width, height, screen_dc, left, top, _SRCCOPY):
+            return None
+        ops.select_object(mem_dc, old_bmp)
+        bmp_selected = False
+        return ops.get_dibits_bgr(mem_dc, bmp, width, height)
+    finally:
+        if bmp_selected and mem_dc and old_bmp:
+            with contextlib.suppress(Exception):
+                ops.select_object(mem_dc, old_bmp)
+        if bmp:
+            with contextlib.suppress(Exception):
+                ops.delete_object(bmp)
+        if mem_dc:
+            with contextlib.suppress(Exception):
+                ops.delete_dc(mem_dc)
+        if screen_dc:
+            with contextlib.suppress(Exception):
+                ops.release_dc(0, screen_dc)
+
+
 class Win32CaptureBackend:
     """Live Windows 10/11 capture backend (Per-Monitor DPI V2)."""
 
     def __init__(self, gdi_ops: GdiSurfaceOps | None = None) -> None:
         if sys.platform != "win32":
             raise RuntimeError("Win32CaptureBackend requires Windows")
+        from ctypes import wintypes
+
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
         self._gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self._advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+        # Explicit 64-bit Win32 signatures (HANDLE/HWND/HDC as c_void_p).
+        self._user32.GetWindowThreadProcessId.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        self._user32.GetWindowThreadProcessId.restype = ctypes.c_uint32
+        self._user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        self._user32.GetWindowTextW.restype = ctypes.c_int
+        self._user32.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        self._user32.GetClassNameW.restype = ctypes.c_int
+        self._user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.RECT)]
+        self._user32.GetWindowRect.restype = ctypes.c_int
+        self._user32.GetClientRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.RECT)]
+        self._user32.GetClientRect.restype = ctypes.c_int
+        self._user32.ClientToScreen.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.POINT)]
+        self._user32.ClientToScreen.restype = ctypes.c_int
+        with contextlib.suppress(AttributeError):
+            self._user32.GetDpiForWindow.argtypes = [ctypes.c_void_p]
+            self._user32.GetDpiForWindow.restype = ctypes.c_uint32
+        self._user32.GetForegroundWindow.argtypes = []
+        self._user32.GetForegroundWindow.restype = ctypes.c_void_p
+        self._user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        self._user32.WindowFromPoint.restype = ctypes.c_void_p
+        self._user32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        self._user32.GetAncestor.restype = ctypes.c_void_p
+
+        self._gdi32.BitBlt.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint32,
+        ]
+        self._gdi32.BitBlt.restype = ctypes.c_int
+
+        self._kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        self._kernel32.OpenProcess.restype = ctypes.c_void_p
+        self._kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        self._kernel32.CloseHandle.restype = ctypes.c_int
+
+        self._advapi32.OpenProcessToken.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        self._advapi32.OpenProcessToken.restype = ctypes.c_int
+        self._advapi32.GetTokenInformation.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        self._advapi32.GetTokenInformation.restype = ctypes.c_int
+
         self._gdi_ops = gdi_ops if gdi_ops is not None else Win32GdiSurfaceOps()
 
     def ensure_pmv2(self) -> bool:
@@ -268,9 +378,10 @@ class Win32CaptureBackend:
         if not proc:
             # Access denied opening target process token usually indicates an elevated process.
             return ctypes.get_last_error() == 5
+        proc_ptr = ctypes.c_void_p(proc)
         token = ctypes.c_void_p()
         try:
-            if not self._advapi32.OpenProcessToken(proc, _TOKEN_QUERY, ctypes.byref(token)):
+            if not self._advapi32.OpenProcessToken(proc_ptr, _TOKEN_QUERY, ctypes.byref(token)):
                 return ctypes.get_last_error() == 5
             elevation = ctypes.c_uint32(0)
             ret_len = ctypes.c_uint32(0)
@@ -285,7 +396,7 @@ class Win32CaptureBackend:
         finally:
             if token.value:
                 self._kernel32.CloseHandle(token)
-            self._kernel32.CloseHandle(proc)
+            self._kernel32.CloseHandle(proc_ptr)
 
     def get_window_geometry(self, hwnd: int) -> WindowGeometry:
         from ctypes import wintypes
@@ -348,49 +459,23 @@ class Win32CaptureBackend:
         return capture_print_window_gdi(hwnd, width, height, self._gdi_ops)
 
     def screen_crop(self, rect: ClientRect) -> NDArray[np.uint8] | None:
-        left, top, right, bottom = rect
-        width = right - left
-        height = bottom - top
-        if width <= 0 or height <= 0:
-            return None
-        screen_dc = 0
-        mem_dc = 0
-        bmp = 0
-        old_bmp = 0
-        bmp_selected = False
-        try:
-            screen_dc = self._gdi_ops.get_dc(0)
-            if not screen_dc:
-                return None
-            mem_dc = self._gdi_ops.create_compatible_dc(screen_dc)
-            bmp = self._gdi_ops.create_compatible_bitmap(screen_dc, width, height)
-            if not mem_dc or not bmp:
-                return None
-            old_bmp = self._gdi_ops.select_object(mem_dc, bmp)
-            bmp_selected = True
-            self._gdi32.BitBlt(
-                ctypes.c_void_p(mem_dc),
-                0,
-                0,
-                width,
-                height,
-                ctypes.c_void_p(screen_dc),
-                left,
-                top,
-                _SRCCOPY,
-            )
-            self._gdi_ops.select_object(mem_dc, old_bmp)
-            bmp_selected = False
-            return self._gdi_ops.get_dibits_bgr(mem_dc, bmp, width, height)
-        finally:
-            if bmp_selected and mem_dc and old_bmp:
-                self._gdi_ops.select_object(mem_dc, old_bmp)
-            if bmp:
-                self._gdi_ops.delete_object(bmp)
-            if mem_dc:
-                self._gdi_ops.delete_dc(mem_dc)
-            if screen_dc:
-                self._gdi_ops.release_dc(0, screen_dc)
+        return capture_screen_crop_gdi(
+            rect,
+            self._gdi_ops,
+            lambda dst_dc, dx, dy, w, h, src_dc, sx, sy, rop: bool(
+                self._gdi32.BitBlt(
+                    ctypes.c_void_p(dst_dc),
+                    dx,
+                    dy,
+                    w,
+                    h,
+                    ctypes.c_void_p(src_dc),
+                    sx,
+                    sy,
+                    rop,
+                )
+            ),
+        )
 
 
 def default_occlusion_sample_points(client_rect: ClientRect) -> tuple[tuple[int, int], ...]:
@@ -616,6 +701,7 @@ __all__ = [
     "Win32CaptureBackend",
     "Win32GdiSurfaceOps",
     "capture_print_window_gdi",
+    "capture_screen_crop_gdi",
     "compute_roi_mae",
     "default_occlusion_sample_points",
     "encode_bgr_to_jpeg",

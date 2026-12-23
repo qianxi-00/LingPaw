@@ -246,8 +246,8 @@ class DualTierEffectExecutor:
             )
 
         # Unchanged (uia_no_effect) or unconfirmed outcome:
-        # Tier 2: side_effect_mutating -> ZERO auto-fallback, ZERO retry -> UNCERTAIN!
-        if effect_class == "side_effect_mutating":
+        # Fail-closed: ONLY idempotent_nav may ever fall back to pointer click!
+        if effect_class != "idempotent_nav":
             return DesktopActionOutcome(
                 status=VerifyStatus.UNCERTAIN,
                 tool_name=tool_name,

@@ -32,6 +32,10 @@ _STARTF_USESTDHANDLES = 0x00000100
 _HANDLE_FLAG_INHERIT = 0x00000001
 _JOB_OBJECT_EXTENDED_LIMIT_INFO = 9
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_GENERIC_WRITE = 0x40000000
+_FILE_SHARE_READ_WRITE = 0x00000003
+_OPEN_EXISTING = 3
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
 
 class _SECURITY_ATTRIBUTES(ctypes.Structure):
@@ -223,10 +227,22 @@ def spawn_job_bound_worker(command: Sequence[str]) -> ManagedWorkerProcess:
     k32.AssignProcessToJobObject.restype = ctypes.c_int
     k32.ResumeThread.argtypes = [ctypes.c_void_p]
     k32.ResumeThread.restype = ctypes.c_uint32
+    k32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    k32.TerminateJobObject.restype = ctypes.c_int
     k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     k32.TerminateProcess.restype = ctypes.c_int
     k32.CloseHandle.argtypes = [ctypes.c_void_p]
     k32.CloseHandle.restype = ctypes.c_int
+    k32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(_SECURITY_ATTRIBUTES),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    k32.CreateFileW.restype = ctypes.c_void_p
 
     job_handle = int(k32.CreateJobObjectW(None, None) or 0)
     if not job_handle:
@@ -251,17 +267,36 @@ def spawn_job_bound_worker(command: Sequence[str]) -> ManagedWorkerProcess:
     )
     stdin_r, stdin_w = ctypes.c_void_p(), ctypes.c_void_p()
     stdout_r, stdout_w = ctypes.c_void_p(), ctypes.c_void_p()
-    stderr_r, stderr_w = ctypes.c_void_p(), ctypes.c_void_p()
 
     raw_handles: list[int] = []
+    opened_fds: list[int] = []
+    opened_files: list[IO[str]] = []
+    proc_handle = 0
     try:
-        for r_ref, w_ref in ((stdin_r, stdin_w), (stdout_r, stdout_w), (stderr_r, stderr_w)):
+        for r_ref, w_ref in ((stdin_r, stdin_w), (stdout_r, stdout_w)):
             if not k32.CreatePipe(ctypes.byref(r_ref), ctypes.byref(w_ref), ctypes.byref(sa), 0):
                 raise OSError(f"CreatePipe failed: {ctypes.get_last_error()}")
             raw_handles.extend((int(r_ref.value or 0), int(w_ref.value or 0)))
 
+        # Redirect child stderr to NUL (matching POSIX DEVNULL) to prevent undrained pipe deadlock.
+        nul_handle = int(
+            k32.CreateFileW(
+                "NUL",
+                _GENERIC_WRITE,
+                _FILE_SHARE_READ_WRITE,
+                ctypes.byref(sa),
+                _OPEN_EXISTING,
+                0,
+                None,
+            )
+            or 0
+        )
+        if not nul_handle or nul_handle == _INVALID_HANDLE_VALUE:
+            raise OSError(f"CreateFileW(NUL) failed: {ctypes.get_last_error()}")
+        raw_handles.append(nul_handle)
+
         # Parent-side ends must NOT be inherited by child.
-        for parent_h in (stdin_w, stdout_r, stderr_r):
+        for parent_h in (stdin_w, stdout_r):
             k32.SetHandleInformation(parent_h, _HANDLE_FLAG_INHERIT, 0)
 
         si = _STARTUPINFOW()
@@ -269,7 +304,7 @@ def spawn_job_bound_worker(command: Sequence[str]) -> ManagedWorkerProcess:
         si.dwFlags = _STARTF_USESTDHANDLES
         si.hStdInput = stdin_r.value
         si.hStdOutput = stdout_w.value
-        si.hStdError = stderr_w.value
+        si.hStdError = ctypes.c_void_p(nul_handle)
         pi = _PROCESS_INFORMATION()
 
         cmdline = subprocess.list2cmdline(list(command))
@@ -307,36 +342,53 @@ def spawn_job_bound_worker(command: Sequence[str]) -> ManagedWorkerProcess:
                 k32.CloseHandle(ctypes.c_void_p(thread_handle))
 
         # Close child ends in parent immediately so EOF propagates on worker exit.
-        for child_h in (stdin_r, stdout_w, stderr_w):
-            h_val = int(child_h.value or 0)
-            if h_val:
-                k32.CloseHandle(ctypes.c_void_p(h_val))
-                if h_val in raw_handles:
-                    raw_handles.remove(h_val)
+        for child_h in (int(stdin_r.value or 0), int(stdout_w.value or 0), nul_handle):
+            if child_h:
+                k32.CloseHandle(ctypes.c_void_p(child_h))
+                if child_h in raw_handles:
+                    raw_handles.remove(child_h)
 
         # Transfer ownership of parent ends to Python file objects via CRT fds.
-        stdin_fd = msvcrt.open_osfhandle(int(stdin_w.value or 0), 0)
-        raw_handles.remove(int(stdin_w.value or 0))
-        stdout_fd = msvcrt.open_osfhandle(int(stdout_r.value or 0), os.O_RDONLY)
-        raw_handles.remove(int(stdout_r.value or 0))
-        stderr_fd = msvcrt.open_osfhandle(int(stderr_r.value or 0), os.O_RDONLY)
-        raw_handles.remove(int(stderr_r.value or 0))
+        stdin_w_val = int(stdin_w.value or 0)
+        stdin_fd = msvcrt.open_osfhandle(stdin_w_val, 0)
+        raw_handles.remove(stdin_w_val)
+        opened_fds.append(stdin_fd)
+
+        stdout_r_val = int(stdout_r.value or 0)
+        stdout_fd = msvcrt.open_osfhandle(stdout_r_val, os.O_RDONLY)
+        raw_handles.remove(stdout_r_val)
+        opened_fds.append(stdout_fd)
 
         stdin_file = os.fdopen(stdin_fd, "w", encoding="utf-8", newline="\n", buffering=1)
+        opened_fds.remove(stdin_fd)
+        opened_files.append(stdin_file)
+
         stdout_file = os.fdopen(stdout_fd, "r", encoding="utf-8", errors="replace", buffering=1)
-        stderr_file = os.fdopen(stderr_fd, "r", encoding="utf-8", errors="replace", buffering=1)
+        opened_fds.remove(stdout_fd)
+        opened_files.append(stdout_file)
+
         return ManagedWorkerProcess(
             pid=int(pi.dwProcessId),
             stdin=stdin_file,
             stdout=stdout_file,
-            stderr=stderr_file,
+            stderr=None,
             _job_handle=job_handle,
             _process_handle=proc_handle,
         )
     except Exception:
+        for file_obj in opened_files:
+            with contextlib.suppress(Exception):
+                file_obj.close()
+        for fd in opened_fds:
+            with contextlib.suppress(Exception):
+                os.close(fd)
         for h_val in raw_handles:
             if h_val:
                 k32.CloseHandle(ctypes.c_void_p(h_val))
+        if proc_handle:
+            k32.TerminateProcess(ctypes.c_void_p(proc_handle), 1)
+            k32.CloseHandle(ctypes.c_void_p(proc_handle))
+        k32.TerminateJobObject(ctypes.c_void_p(job_handle), 1)
         k32.CloseHandle(ctypes.c_void_p(job_handle))
         raise
 

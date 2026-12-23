@@ -8,6 +8,7 @@ from .capture import (
     Win32CaptureBackend,
     Win32GdiSurfaceOps,
     capture_print_window_gdi,
+    capture_screen_crop_gdi,
     compute_roi_mae,
     norm_to_physical_xy,
 )
@@ -63,6 +64,7 @@ __all__ = [
     "WindowGeometry",
     "WindowsDesktopCartridge",
     "capture_print_window_gdi",
+    "capture_screen_crop_gdi",
     "compute_roi_mae",
     "norm_to_physical_xy",
     "run_with_physical_lease",

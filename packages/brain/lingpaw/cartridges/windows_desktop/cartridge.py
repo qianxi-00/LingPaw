@@ -108,6 +108,23 @@ class WindowsDesktopCartridge(EnvironmentCartridge):
         self._latest_controls: tuple[UiaControl, ...] = ()
         self._latest_geometry: WindowGeometry | None = None
         self._latest_meta: dict[str, Any] = {}
+        self._exec_handlers: Mapping[str, Callable[..., Any]] = MappingProxyType(
+            {
+                "list_controls": self._tool_list_controls,
+                "uia_text": self._tool_uia_text,
+                "active_window": self._tool_active_window,
+                "wait_until_control": self._tool_wait_until_control,
+                "wait_until_change": self._tool_wait_until_change,
+                "focus_window": self._exec_focus_window,
+                "uia_invoke": self._exec_uia_invoke,
+                "scroll": self._exec_scroll,
+                "pointer_click": self._exec_pointer_click,
+                "uia_set_value": self._exec_uia_set_value,
+                "uia_key": self._exec_uia_key,
+                "uia_invoke_mutating": self._exec_uia_invoke_mutating,
+                "pointer_drag": self._exec_pointer_drag,
+            }
+        )
         self._tools: Mapping[str, CartridgeToolDescriptor] = self._build_toolbox()
 
     @property
@@ -312,7 +329,7 @@ class WindowsDesktopCartridge(EnvironmentCartridge):
                     message=f"Confirmation {status}; 0 OS actions executed",
                 )
 
-        result = self._tools[tool_name].handler(*args, **kwargs)
+        result = self._exec_handlers[tool_name](*args, **kwargs)
         if isinstance(result, DesktopActionOutcome):
             return result
         return DesktopActionOutcome(
@@ -466,7 +483,7 @@ class WindowsDesktopCartridge(EnvironmentCartridge):
             if mae is not None and mae >= 2.0:
                 return {"ok": True, "changed": True, "mae": round(mae, 2)}
 
-    def _tool_focus_window(self, title: str) -> DesktopActionOutcome:
+    def _exec_focus_window(self, title: str) -> DesktopActionOutcome:
         ok = self._focus_window_fn(title) if self._focus_window_fn is not None else False
         return DesktopActionOutcome(
             status=VerifyStatus.VERIFIED if ok else VerifyStatus.UNCERTAIN,
@@ -475,6 +492,9 @@ class WindowsDesktopCartridge(EnvironmentCartridge):
             code="focus_ok" if ok else "focus_unconfirmed",
             data={"title": title},
         )
+
+    def _tool_focus_window(self, title: str) -> dict[str, Any]:
+        return self._exec_focus_window(title).to_log_dict()
 
     def _invoke_with_effect(
         self,
@@ -505,19 +525,29 @@ class WindowsDesktopCartridge(EnvironmentCartridge):
             check_occluded=lambda xy: capturer.is_norm_point_occluded(hwnd, xy, geom.client_rect),
         )
 
-    def _tool_uia_invoke(
+    def _exec_uia_invoke(
         self, aid: str, norm_xy: NormPoint | None = None
     ) -> DesktopActionOutcome:
         return self._invoke_with_effect("uia_invoke", "idempotent_nav", aid, norm_xy=norm_xy)
 
-    def _tool_uia_invoke_mutating(
+    def _tool_uia_invoke(
+        self, aid: str, norm_xy: NormPoint | None = None
+    ) -> dict[str, Any]:
+        return self._exec_uia_invoke(aid, norm_xy=norm_xy).to_log_dict()
+
+    def _exec_uia_invoke_mutating(
         self, aid: str, norm_xy: NormPoint | None = None
     ) -> DesktopActionOutcome:
         return self._invoke_with_effect(
             "uia_invoke_mutating", "side_effect_mutating", aid, norm_xy=norm_xy
         )
 
-    def _tool_uia_set_value(self, aid: str, value: str) -> DesktopActionOutcome:
+    def _tool_uia_invoke_mutating(
+        self, aid: str, norm_xy: NormPoint | None = None
+    ) -> dict[str, Any]:
+        return self._exec_uia_invoke_mutating(aid, norm_xy=norm_xy).to_log_dict()
+
+    def _exec_uia_set_value(self, aid: str, value: str) -> DesktopActionOutcome:
         capturer = self._capturer
         uia = self._uia
         executor = self._executor
@@ -538,12 +568,18 @@ class WindowsDesktopCartridge(EnvironmentCartridge):
             read_uia_state=lambda: self._read_state_snapshot(hwnd, geom),
         )
 
-    def _tool_uia_key(self, keys: str) -> DesktopActionOutcome:
+    def _tool_uia_set_value(self, aid: str, value: str) -> dict[str, Any]:
+        return self._exec_uia_set_value(aid, value).to_log_dict()
+
+    def _exec_uia_key(self, keys: str) -> DesktopActionOutcome:
         if self._executor is None:
             raise RuntimeError("uia_key requires a bound DualTierEffectExecutor")
         return self._executor.send_keys_leased(keys, tool_name="uia_key")
 
-    def _tool_scroll(self, x: int, y: int, delta: int) -> DesktopActionOutcome:
+    def _tool_uia_key(self, keys: str) -> dict[str, Any]:
+        return self._exec_uia_key(keys).to_log_dict()
+
+    def _exec_scroll(self, x: int, y: int, delta: int) -> DesktopActionOutcome:
         capturer = self._capturer
         executor = self._executor
         if executor is None or capturer is None:
@@ -558,7 +594,10 @@ class WindowsDesktopCartridge(EnvironmentCartridge):
             ),
         )
 
-    def _tool_pointer_click(self, x: int, y: int) -> DesktopActionOutcome:
+    def _tool_scroll(self, x: int, y: int, delta: int) -> dict[str, Any]:
+        return self._exec_scroll(x, y, delta).to_log_dict()
+
+    def _exec_pointer_click(self, x: int, y: int) -> DesktopActionOutcome:
         capturer = self._capturer
         executor = self._executor
         if executor is None or capturer is None:
@@ -572,7 +611,10 @@ class WindowsDesktopCartridge(EnvironmentCartridge):
             ),
         )
 
-    def _tool_pointer_drag(
+    def _tool_pointer_click(self, x: int, y: int) -> dict[str, Any]:
+        return self._exec_pointer_click(x, y).to_log_dict()
+
+    def _exec_pointer_drag(
         self, x1: int, y1: int, x2: int, y2: int
     ) -> DesktopActionOutcome:
         capturer = self._capturer
@@ -588,6 +630,9 @@ class WindowsDesktopCartridge(EnvironmentCartridge):
                 geom.hwnd, xy, geom.client_rect
             ),
         )
+
+    def _tool_pointer_drag(self, x1: int, y1: int, x2: int, y2: int) -> dict[str, Any]:
+        return self._exec_pointer_drag(x1, y1, x2, y2).to_log_dict()
 
 
 __all__ = ["WindowsDesktopCartridge"]
