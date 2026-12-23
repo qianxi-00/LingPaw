@@ -1,6 +1,7 @@
 """M3 agent modules: TurnDirective planner, local rule engine, verifier, and match orchestrator."""
 
-from lingpaw.agent.match_loop import (
+# Compatibility shim — remove after Wave 3 migration
+from lingpaw.cartridges.jcc_s19.match_loop import (
     BoardTracker,
     LatestObservationHolder,
     LiveObservationSource,
@@ -9,13 +10,13 @@ from lingpaw.agent.match_loop import (
     ObservationSource,
     StepOutcome,
 )
-from lingpaw.agent.planner import (
+from lingpaw.cartridges.jcc_s19.planner import (
     DEFAULT_PLANNER_TIMEOUT_S,
     ChoiceDecision,
     TurnDirectivePlanner,
     fallback_turn_directive,
 )
-from lingpaw.agent.rule_engine import (
+from lingpaw.cartridges.jcc_s19.rule_engine import (
     T_REM_FREEZE_S,
     T_REM_NO_REFRESH_S,
     AnchorResolver,
@@ -23,7 +24,7 @@ from lingpaw.agent.rule_engine import (
     PlannedStep,
     RuleDecision,
 )
-from lingpaw.agent.verifier import (
+from lingpaw.cartridges.jcc_s19.verifier import (
     MIN_VERIFICATION_CONFIDENCE,
     RESOURCE_SPENDING_ACTIONS,
     FourStateVerifier,

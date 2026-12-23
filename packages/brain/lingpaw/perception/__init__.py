@@ -1,18 +1,14 @@
-"""M2 perception subsystem: profiles, change gate, safe anchor resolver, and hybrid observer."""
+"""Load the shared change gate without importing its cartridge consumers recursively."""
 
 from __future__ import annotations
+
+# Compatibility shim — remove after Wave 3 migration
+from typing import TYPE_CHECKING, Any
 
 from lingpaw.perception.change_gate import (
     ChangeGate,
     encode_frame_jpeg_b64,
     roi_mae_diff,
-)
-from lingpaw.perception.grid_overlay import (
-    detect_shop_slot_emptied,
-    detect_stage_or_modal_shift,
-    render_annotated_frame,
-    shop_card_cost_features,
-    shop_slot_cost_bar_roi,
 )
 from lingpaw.perception.models import (
     DEFAULT_PROFILES_DIR,
@@ -45,18 +41,27 @@ from lingpaw.perception.models import (
     phase_target_signature,
     shop_target_signature,
 )
-from lingpaw.perception.observer import (
-    ALLOWLISTED_DYNAMIC_BUTTONS,
-    LOW_CONFIDENCE_EXEMPT_PHASES,
-    HybridGameObserver,
-    MatchPlaybookMemory,
-    SafeAnchorResolver,
-    V2FastObserver,
-    apply_compact_safety_overrides,
-    apply_safety_overrides,
-    build_v2_system_prompt,
-    classify_item_category,
-)
+
+if TYPE_CHECKING:
+    from lingpaw.perception.grid_overlay import (
+        detect_shop_slot_emptied,
+        detect_stage_or_modal_shift,
+        render_annotated_frame,
+        shop_card_cost_features,
+        shop_slot_cost_bar_roi,
+    )
+    from lingpaw.perception.observer import (
+        ALLOWLISTED_DYNAMIC_BUTTONS,
+        LOW_CONFIDENCE_EXEMPT_PHASES,
+        HybridGameObserver,
+        MatchPlaybookMemory,
+        SafeAnchorResolver,
+        V2FastObserver,
+        apply_compact_safety_overrides,
+        apply_safety_overrides,
+        build_v2_system_prompt,
+        classify_item_category,
+    )
 
 __all__ = [
     "ALLOWLISTED_DYNAMIC_BUTTONS",
@@ -107,3 +112,11 @@ __all__ = [
     "shop_slot_cost_bar_roi",
     "shop_target_signature",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name not in __all__:
+        raise AttributeError(name)
+    from lingpaw.cartridges.jcc_s19 import grid_overlay, observer
+
+    return getattr(grid_overlay if name in grid_overlay.__all__ else observer, name)
