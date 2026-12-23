@@ -2,349 +2,110 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta
-    http-equiv="Content-Security-Policy"
-    content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self';"
-  />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src lingpaw-asset:; img-src lingpaw-asset:; worker-src 'self'; base-uri 'none'; form-action 'none'" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LingPaw Control Bar</title>
+  <title>pet-stage</title>
   <style>
-    * {
-      box-sizing: border-box;
-      margin: 0;
-      padding: 0;
-      user-select: none;
-    }
-
-    body {
-      font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
-      background: #101520;
-      color: #edf2f7;
-      overflow: hidden;
-      width: 640px;
-    }
-
-    .bar {
-      display: flex;
-      flex-direction: column;
-      justify-content: space-between;
-      gap: 8px;
-      width: 640px;
-      height: 108px;
-      padding: 10px 14px;
-      border: 1px solid rgba(148, 163, 184, 0.22);
-      border-radius: 10px;
-      background: linear-gradient(
-        180deg,
-        rgba(26, 35, 52, 0.96) 0%,
-        rgba(15, 21, 34, 0.98) 100%
-      );
-      -webkit-app-region: drag;
-    }
-
-    .top-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      min-width: 0;
-    }
-
-    .status-row {
-      display: flex;
-      align-items: center;
-      gap: 7px;
-      min-width: 0;
-      flex: 1;
-      flex-wrap: nowrap;
-    }
-
-    .dot {
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      background: #64748b;
-      flex-shrink: 0;
-      box-shadow: 0 0 0 2px rgba(100, 116, 139, 0.25);
-    }
-
-    .dot.connected {
-      background: #22c55e;
-      box-shadow: 0 0 8px rgba(34, 197, 94, 0.75);
-    }
-
-    .dot.stopped {
-      background: #ef4444;
-      box-shadow: 0 0 8px rgba(239, 68, 68, 0.85);
-    }
-
-    .title {
-      font-size: 13px;
-      font-weight: 700;
-      letter-spacing: 0.3px;
-      color: #f8fafc;
-      flex-shrink: 0;
-    }
-
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 11px;
-      font-weight: 600;
-      white-space: nowrap;
-      border: 1px solid transparent;
-      flex-shrink: 0;
-    }
-
-    .badge-phase {
-      background: rgba(30, 41, 59, 0.92);
-      color: #93c5fd;
-      border-color: rgba(51, 65, 85, 0.9);
-      max-width: 120px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      display: inline-block;
-    }
-
-    .badge-grant-off {
-      background: rgba(31, 36, 48, 0.9);
-      color: #94a3b8;
-      border-color: #334155;
-    }
-
-    .badge-grant-on {
-      background: rgba(34, 197, 94, 0.16);
-      color: #86efac;
-      border-color: rgba(34, 197, 94, 0.45);
-    }
-
-    .badge-mode-manual {
-      background: rgba(245, 158, 11, 0.16);
-      color: #fcd34d;
-      border-color: rgba(245, 158, 11, 0.42);
-      font-family: Consolas, "Cascadia Mono", monospace;
-      font-size: 10.5px;
-    }
-
-    .badge-mode-strict {
-      background: rgba(56, 189, 248, 0.16);
-      color: #7dd3fc;
-      border-color: rgba(56, 189, 248, 0.42);
-      font-family: Consolas, "Cascadia Mono", monospace;
-      font-size: 10.5px;
-    }
-
-    .badge-mode-unknown {
-      background: rgba(51, 65, 85, 0.45);
-      color: #94a3b8;
-      border-color: rgba(71, 85, 105, 0.65);
-      font-family: Consolas, "Cascadia Mono", monospace;
-      font-size: 10.5px;
-    }
-
-    .actions {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-shrink: 0;
-      -webkit-app-region: no-drag;
-    }
-
-    button {
-      border: none;
-      border-radius: 8px;
-      font-family: inherit;
-      font-weight: 700;
-      cursor: pointer;
-      transition: transform 0.08s ease, opacity 0.15s ease, background 0.15s ease;
-    }
-
-    button:active:not(:disabled) {
-      transform: scale(0.97);
-    }
-
-    button:disabled {
-      opacity: 0.42;
-      cursor: not-allowed;
-    }
-
-    .btn-grant {
-      padding: 8px 11px;
-      font-size: 12px;
-      background: #2563eb;
-      color: #ffffff;
-    }
-
-    .btn-grant:hover:not(:disabled) {
-      background: #1d4ed8;
-    }
-
-    .btn-stop {
-      padding: 8px 14px;
-      font-size: 12.5px;
-      background: #ef4444;
-      color: #ffffff;
-      box-shadow: 0 0 12px rgba(239, 68, 68, 0.55);
-    }
-
-    .btn-stop:hover:not(:disabled) {
-      background: #dc2626;
-    }
-
-    .pill-row {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      min-width: 0;
-      height: 34px;
-      padding: 0 12px;
-      border-radius: 999px;
-      background: rgba(9, 13, 22, 0.72);
-      border: 1px solid rgba(99, 102, 241, 0.28);
-    }
-
-    .pill-row.pill-error,
-    .pill-row.pill-stopped {
-      border-color: rgba(239, 68, 68, 0.48);
-      background: rgba(45, 16, 22, 0.75);
-    }
-
-    .batch-badge {
-      display: inline-flex;
-      align-items: center;
-      padding: 2px 7px;
-      border-radius: 999px;
-      font-family: Consolas, "Cascadia Mono", monospace;
-      font-size: 11px;
-      font-weight: 700;
-      color: #c7d2fe;
-      background: rgba(79, 70, 229, 0.34);
-      border: 1px solid rgba(129, 140, 248, 0.45);
-      white-space: nowrap;
-      flex-shrink: 0;
-    }
-
-    .batch-badge[hidden] {
-      display: none;
-    }
-
-    .thought-text {
-      font-size: 12px;
-      color: #e2e8f0;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      min-width: 0;
-      flex: 1;
-    }
-
-    .thought-text.muted {
-      color: #94a3b8;
-    }
-
-    .thought-text.danger {
-      color: #fecaca;
-    }
-
-    .alert-banner {
-      display: none;
-      padding: 10px 14px;
-      min-height: 92px;
-      border-left: 4px solid #f59e0b;
-      background: #271f12;
-      color: #fef3c7;
-      gap: 10px;
-      align-items: center;
-      justify-content: space-between;
-      -webkit-app-region: no-drag;
-    }
-
-    .alert-banner.visible {
-      display: flex;
-    }
-
-    .alert-banner.hard-stopped {
-      border-left-color: #ef4444;
-      background: #2b1216;
-      color: #fee2e2;
-    }
-
-    .alert-copy {
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      min-width: 0;
-      flex: 1;
-    }
-
-    .alert-title {
-      font-size: 12px;
-      font-weight: 700;
-    }
-
-    .alert-desc {
-      font-size: 11px;
-      line-height: 1.35;
-      opacity: 0.92;
-      word-break: break-word;
-    }
-
-    .btn-resume {
-      padding: 8px 12px;
-      font-size: 12px;
-      background: #f59e0b;
-      color: #111827;
-      flex-shrink: 0;
-    }
-
-    .btn-resume:hover {
-      background: #d97706;
-    }
-
-    .manual-reset-tag {
-      font-size: 11px;
-      font-weight: 700;
-      padding: 6px 10px;
-      border-radius: 6px;
-      background: rgba(239, 68, 68, 0.22);
-      color: #fecaca;
-      border: 1px solid rgba(239, 68, 68, 0.55);
-      flex-shrink: 0;
-    }
+    * { box-sizing: border-box; margin: 0; }
+    [hidden] { display: none !important; }
+    body { color: #f1f5ff; font: 12px "Segoe UI", "Microsoft YaHei", sans-serif; overflow: hidden; user-select: none; }
+    .bar, dialog { border: 1px solid #40516a; border-radius: 15px; background: linear-gradient(125deg,#1b2c42,#101822 72%); }
+    .bar { display: flex; align-items: center; gap: 8px; height: 108px; padding: 8px 10px; -webkit-app-region: drag; }
+    .pet { width: 82px; height: 89px; flex: none; }
+    .pet > * { width: 100%; height: 100%; object-fit: contain; }
+    main { flex: 1; display: grid; gap: 5px; min-width: 0; }
+    header, form, .pill-row, .actions, .alert-banner.visible { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .dot { width: 8px; height: 8px; background: #778699; border-radius: 50%; flex: none; }
+    .connected { background: #55e5ac; box-shadow: 0 0 9px #34d39999; }
+    .stopped { background: #ff5166; }
+    .badge, #batch-badge { font-size: 11px; padding: 3px 6px; border-radius: 6px; color: #a7c5e7; background: #24344b; }
+    .badge-mode-manual { color: #ffc177; }
+    .badge-grant-on, .badge-mode-strict { color: #72e9c3; }
+    .badge, .thought-text, #batch-badge { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+    #mode-badge { flex: none; max-width: 185px; }
+    #phase-badge { max-width: 102px; }
+    .pill-row { background: #0c121dbb; border: 1px solid #354561; border-radius: 15px; height: 25px; padding: 0 10px; }
+    #batch-badge { color: #bcadff; max-width: 40%; }
+    .thought-text { flex: 1; }
+    .muted { color: #9caec5; }
+    .danger, .pill-error, .pill-stopped { color: #ffabae; border-color: #a64154; }
+    button, input, select { -webkit-app-region: no-drag; color: inherit; font: inherit; border: 1px solid #455a76; padding: 4px 9px; border-radius: 7px; background: #273953; }
+    button, select { cursor: pointer; flex: none; font-weight: 600; }
+    button:disabled, select:disabled { opacity: .55; cursor: default; }
+    button:hover:enabled { filter: brightness(1.25); }
+    .stop { margin-left: auto; font-weight: 800; background: #c62039; border-color: #ff7182; padding: 5px 13px; }
+    input { flex: 1; background: #111c2a; min-width: 0; user-select: text; }
+    #mic[aria-pressed="true"], #allow { background: #036c5c; border-color: #37c49c; }
+    .alert-banner { background: #372a14; border-radius: 10px; height: 92px; display: none; padding: 10px 14px; justify-content: space-between; }
+    .hard-stopped { background: #461820; }
+    .alert-copy, .details { overflow: auto; max-height: 100%; overflow-wrap: anywhere; }
+    #manual-reset-tag { flex: none; }
+    dialog { color: inherit; width: 100%; max-width: 100%; height: 100%; max-height: 100%; padding: 18px; }
+    dialog[open] { display: flex; flex-direction: column; gap: 12px; }
+    dialog::backdrop { background: #0e1926; }
+    h2 { display: flex; justify-content: space-between; font-size: 16px; color: #ffce8e; }
+    .details { flex: 1; line-height: 1.6; font-size: 13px; user-select: text; }
+    .details p { margin-bottom: 7px; white-space: pre-wrap; }
+    #risk { color: #ffabae; }
+    #roi { color: #a7c5e7; }
+    .actions button { padding: 7px 14px; }
   </style>
 </head>
 <body>
-  <div class="bar" id="control-bar">
-    <div class="top-row">
-      <div class="status-row">
-        <span class="dot" id="conn-dot" title="连接状态"></span>
-        <span class="title">LingPaw</span>
-        <span class="badge badge-phase" id="phase-badge">Disconnected</span>
-        <span class="badge badge-grant-off" id="grant-badge">未授权</span>
-        <span class="badge badge-mode-unknown" id="mode-badge">MODE --</span>
+  <div class="bar">
+    <div class="pet">
+      <div id="pet-placeholder">
+        <svg viewBox="0 0 82 89" role="img" aria-label="灵爪">
+          <ellipse cx="41" cy="77" rx="30" ry="5" fill="#0d1522" />
+          <path fill="#8adacc" d="M13 41 15 12Q17 8 21 11L34 21H50L65 10Q70 9 70 17L69 43Q76 70 43 76Q6 74 13 41Z" />
+          <path fill="#20324b" d="M18 45Q18 30 42 30T66 45Q66 60 42 60T18 45" />
+          <path stroke="#e4fff8" stroke-width="4" stroke-linecap="round" d="M31 42V47M52 42V47" />
+          <path fill="none" stroke="#fcc883" stroke-width="2" stroke-linecap="round" d="M38 49Q41 53 45 49" />
+          <ellipse cx="29" cy="72" rx="9" ry="6" fill="#cff8eb" /><ellipse cx="54" cy="72" rx="9" ry="6" fill="#cff8eb" />
+        </svg>
       </div>
-      <div class="actions">
-        <button class="btn-grant" id="btn-grant" type="button" disabled>授权一局</button>
-        <button class="btn-stop" id="btn-stop" type="button">停止 STOP</button>
+      <img id="pet-sprite" alt="灵爪" hidden />
+      <canvas id="pet-gaze" width="192" height="208" hidden></canvas>
+    </div>
+    <main>
+      <header>
+        <span class="dot" id="conn-dot"></span><strong>LingPaw</strong>
+        <span class="badge" id="phase-badge">离线</span><span class="badge" id="grant-badge">未授权</span>
+        <span class="badge" id="mode-badge">MODE --</span>
+        <button id="btn-grant" disabled>授权一局</button><button class="stop" id="btn-stop">STOP</button>
+      </header>
+      <div class="pill-row" id="pill-row" role="status">
+        <span id="batch-badge" hidden></span><span class="thought-text muted" id="thought-text">等待连接 Brain</span>
       </div>
-    </div>
-    <div class="pill-row" id="pill-row">
-      <span class="batch-badge" id="batch-badge" hidden></span>
-      <span class="thought-text muted" id="thought-text">等待连接 Brain (127.0.0.1:8765)</span>
-    </div>
+      <form id="command">
+        <select id="level" aria-label="具身等级" disabled>
+          <option value="L0">L0 休眠</option><option value="L1">L1 观察</option>
+          <option value="L2">L2 标注</option><option value="L3">L3 执行</option>
+        </select>
+        <input id="text" aria-label="文字指令" placeholder="输入指令，回车发送" maxlength="4096" autocomplete="off" disabled />
+        <button id="submit-text" disabled>发送</button>
+        <button type="button" id="mic" aria-pressed="false" disabled>麦克风关</button>
+      </form>
+    </main>
   </div>
-
   <div class="alert-banner" id="alert-banner" role="alert">
-    <div class="alert-copy">
-      <div class="alert-title" id="alert-title">安全提示</div>
-      <div class="alert-desc" id="alert-desc"></div>
-    </div>
-    <button class="btn-resume" id="btn-resume" type="button">恢复继续</button>
-    <span class="manual-reset-tag" id="manual-reset-tag" hidden>需人工复核重置</span>
+    <div class="alert-copy"><strong id="alert-title"></strong><div id="alert-desc"></div></div>
+    <button id="btn-resume">恢复继续</button><span id="manual-reset-tag" hidden>需人工复核重置</span>
   </div>
-
+  <dialog id="preview" aria-labelledby="preview-title">
+    <h2 id="preview-title">高风险操作 · 请核对后确认 <span id="countdown"></span></h2>
+    <div class="details">
+      <strong id="cartridge"></strong><p id="summary"></p>
+      <strong>风险原因</strong><p id="risk"></p><p id="roi"></p>
+    </div>
+    <div class="actions">
+      <button id="deny" autofocus>拒绝 · Ctrl + Backspace</button>
+      <button id="allow">允许本次 · Ctrl + Enter</button>
+      <button class="stop" id="preview-stop">STOP</button>
+    </div>
+  </dialog>
+  <script src="./audio-bridge.js"></script>
+  <script src="./openpet.js"></script>
   <script src="./renderer.js"></script>
 </body>
 </html>
