@@ -10,14 +10,16 @@ import logging
 import secrets
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from typing import Any, Final, Literal
 
 import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
+from lingpaw.cartridges.base import EnvironmentCartridge
 from lingpaw.config import LingPawSettings, get_settings
 from lingpaw.core.runtime.core_runtime import CoreSafetyRuntime
+from lingpaw.core.runtime.v3_bootstrap import V3RuntimeBundle, build_v3_runtime
 from lingpaw.core.safety import (
     ConfirmGate,
     ConfirmRequest,
@@ -651,6 +653,7 @@ class BrainApp(FastAPI):
     audio_hub: AudioSessionHub
     confirm_gate: ConfirmGate
     task_grant_manager: TaskScopeGrantManager
+    v3_bundle: V3RuntimeBundle | None = None
 
     async def broadcast_state(
         self,
@@ -837,6 +840,7 @@ def create_brain_app(
     on_resume: Callable[[str], None] | None = None,
     manage_runtime_lifecycle: bool = False,
     core_runtime: CoreSafetyRuntime | None = None,
+    v3_bundle: V3RuntimeBundle | None = None,
     on_uplink_pcm: AudioUplinkCallback | None = None,
     on_embodiment_level: Callable[[v2.EmbodimentLevel], Awaitable[None] | None] | None = None,
     on_switch_cartridge: Callable[[str], Awaitable[None] | None] | None = None,
@@ -854,15 +858,42 @@ def create_brain_app(
     if not owner_token or not owner_token.strip():
         raise ValueError("owner_token must not be empty")
 
+    effective_core_runtime = (
+        core_runtime
+        if core_runtime is not None
+        else (v3_bundle.core_runtime if v3_bundle is not None else None)
+    )
+    effective_initial_cartridge = initial_cartridge_id
+    if (
+        effective_initial_cartridge is None
+        and v3_bundle is not None
+        and v3_bundle.registry.active is not None
+    ):
+        effective_initial_cartridge = v3_bundle.registry.active.manifest.cartridge_id
+
+    uplink_callback: AudioUplinkCallback | None = on_uplink_pcm
+    if v3_bundle is not None:
+        bundle_ref = v3_bundle
+        user_uplink = on_uplink_pcm
+
+        async def _dispatch_uplink_with_bundle(frame: Any) -> None:
+            await bundle_ref.on_uplink_pcm(frame)
+            if user_uplink is not None:
+                await _maybe_await(user_uplink(frame))
+
+        uplink_callback = _dispatch_uplink_with_bundle
+
     hub = _BrainSessionHub(runtime, owner_token, six_clocks=six_clocks)
-    audio_hub = AudioSessionHub(owner_token, on_uplink_pcm=on_uplink_pcm)
+    audio_hub = AudioSessionHub(owner_token, on_uplink_pcm=uplink_callback)
+    if v3_bundle is not None:
+        v3_bundle.bind_audio_hub(audio_hub)
     v2_hub = _V2ControlHub(
         runtime,
         owner_token,
         audio_hub,
-        core_runtime=core_runtime,
+        core_runtime=effective_core_runtime,
         six_clocks=six_clocks,
-        initial_cartridge_id=initial_cartridge_id,
+        initial_cartridge_id=effective_initial_cartridge,
         initial_embodiment_level=initial_embodiment_level,
     )
     audio_hub.set_error_callback(v2_hub.send_error_to_session)
@@ -874,13 +905,19 @@ def create_brain_app(
 
     def _register_stop_callbacks() -> None:
         runtime.stop_signal.register_callback(_invalidate_audio_on_stop)
-        if core_runtime is not None and core_runtime.stop_signal is not runtime.stop_signal:
-            core_runtime.stop_signal.register_callback(_invalidate_audio_on_stop)
+        if (
+            effective_core_runtime is not None
+            and effective_core_runtime.stop_signal is not runtime.stop_signal
+        ):
+            effective_core_runtime.stop_signal.register_callback(_invalidate_audio_on_stop)
 
     def _unregister_stop_callbacks() -> None:
         runtime.stop_signal.unregister_callback(_invalidate_audio_on_stop)
-        if core_runtime is not None and core_runtime.stop_signal is not runtime.stop_signal:
-            core_runtime.stop_signal.unregister_callback(_invalidate_audio_on_stop)
+        if (
+            effective_core_runtime is not None
+            and effective_core_runtime.stop_signal is not runtime.stop_signal
+        ):
+            effective_core_runtime.stop_signal.unregister_callback(_invalidate_audio_on_stop)
 
     _register_stop_callbacks()
 
@@ -894,14 +931,16 @@ def create_brain_app(
             if manage_runtime_lifecycle:
                 await runtime.start()
                 runtime_started = True
-                if core_runtime is not None:
-                    await core_runtime.start()
+                if effective_core_runtime is not None:
+                    await effective_core_runtime.start()
                     core_started = True
             yield
         finally:
             if manage_runtime_lifecycle:
-                if core_started and core_runtime is not None:
-                    await core_runtime.stop()
+                if v3_bundle is not None and v3_bundle.orchestrator is not None:
+                    await v3_bundle.orchestrator.close()
+                if core_started and effective_core_runtime is not None:
+                    await effective_core_runtime.stop()
                 if runtime_started:
                     await runtime.stop()
             _unregister_stop_callbacks()
@@ -913,11 +952,13 @@ def create_brain_app(
     app.audio_hub = audio_hub
     app.confirm_gate = v2_hub.confirm_gate
     app.task_grant_manager = v2_hub.task_grant_manager
+    app.v3_bundle = v3_bundle
     app.state.hub = hub
     app.state.v2_hub = v2_hub
     app.state.audio_hub = audio_hub
     app.state.runtime = runtime
-    app.state.core_runtime = core_runtime
+    app.state.core_runtime = effective_core_runtime
+    app.state.v3_bundle = v3_bundle
     app.state.six_clocks = six_clocks
 
     @app.get("/health")
@@ -1275,6 +1316,10 @@ def create_brain_app(
                 elif msg_type == "emergency_stop":
                     reason: str = msg_payload["reason"]
                     v2_hub.trigger_emergency_stop(reason, emit_flush_in_callback=False)
+                    if v3_bundle is not None:
+                        v3_bundle.stop_active_task()
+                        if v3_bundle.voice_adapter is not None:
+                            v3_bundle.voice_adapter.interrupt_playback()
                     await asyncio.gather(
                         app.broadcast_state(),
                         audio_hub.flush_playback(),
@@ -1304,6 +1349,19 @@ def create_brain_app(
                     await v2_hub.broadcast_state()
                 elif msg_type == "switch_cartridge":
                     cartridge_id: str = msg_payload["cartridge_id"]
+                    if v3_bundle is not None:
+                        try:
+                            v3_bundle.switch_cartridge(cartridge_id)
+                        except KeyError:
+                            await v2_hub.send_json(
+                                websocket,
+                                _safe_v2_error(
+                                    v2_hub.next_seq(),
+                                    "unknown_cartridge",
+                                    f"Cartridge '{cartridge_id}' is not registered",
+                                ),
+                            )
+                            continue
                     v2_hub.cartridge_id = cartridge_id
                     if on_switch_cartridge is not None:
                         await _maybe_await(on_switch_cartridge(cartridge_id))
@@ -1389,12 +1447,16 @@ def create_brain_app(
                         )
                 elif msg_type == "user_text_command":
                     text: str = msg_payload["text"]
+                    if v3_bundle is not None:
+                        await v3_bundle.user_text_command(text)
                     if on_user_text_command is not None:
                         await _maybe_await(on_user_text_command(text))
                 elif msg_type == "voice_control":
                     enabled: bool = msg_payload["enabled"]
                     v2_hub.voice_enabled = enabled
                     next_voice_state: v2.VoiceState = "listening" if enabled else "off"
+                    if v3_bundle is not None:
+                        await v3_bundle.voice_control(enabled, flush_audio=False)
                     if on_voice_control is not None:
                         await _maybe_await(on_voice_control(enabled))
                     if not enabled:
@@ -1457,6 +1519,64 @@ def _resolve_owner_token(settings: LingPawSettings) -> str:
     return secrets.token_hex(32)
 
 
+def create_v3_app(
+    owner_token: str,
+    *,
+    v3_bundle: V3RuntimeBundle | None = None,
+    runtime: BrainRuntime | None = None,
+    cartridges: Sequence[EnvironmentCartridge] = (),
+    initial_cartridge_id: str | None = None,
+    six_clocks: SixClocksLogger | None = None,
+    manage_runtime_lifecycle: bool = False,
+    on_uplink_pcm: AudioUplinkCallback | None = None,
+    on_embodiment_level: Callable[[v2.EmbodimentLevel], Awaitable[None] | None] | None = None,
+    on_switch_cartridge: Callable[[str], Awaitable[None] | None] | None = None,
+    on_grant_task_scope: Callable[[TaskScopeGrant], Awaitable[None] | None] | None = None,
+    on_confirm_decision: (
+        Callable[[str, bool, ConfirmSource, ConfirmStatus], Awaitable[None] | None] | None
+    ) = None,
+    on_user_text_command: Callable[[str], Awaitable[None] | None] | None = None,
+    on_voice_control: Callable[[bool], Awaitable[None] | None] | None = None,
+    on_emergency_stop: Callable[[str], Awaitable[None] | None] | None = None,
+    initial_embodiment_level: v2.EmbodimentLevel = "L0",
+) -> BrainApp:
+    """Create a loopback v3 BrainApp wired with V3RuntimeBundle and default idle BrainRuntime."""
+    effective_bundle = (
+        v3_bundle
+        if v3_bundle is not None
+        else build_v3_runtime(
+            cartridges=cartridges,
+            initial_cartridge_id=initial_cartridge_id,
+        )
+    )
+    effective_runtime = (
+        runtime
+        if runtime is not None
+        else BrainRuntime(
+            driver=_IdleNoopDriver(),
+            snapshot_producer=_idle_snapshot_producer,
+            takeover_mode="manual",
+        )
+    )
+    return create_brain_app(
+        effective_runtime,
+        owner_token,
+        six_clocks=six_clocks,
+        manage_runtime_lifecycle=manage_runtime_lifecycle,
+        v3_bundle=effective_bundle,
+        on_uplink_pcm=on_uplink_pcm,
+        on_embodiment_level=on_embodiment_level,
+        on_switch_cartridge=on_switch_cartridge,
+        on_grant_task_scope=on_grant_task_scope,
+        on_confirm_decision=on_confirm_decision,
+        on_user_text_command=on_user_text_command,
+        on_voice_control=on_voice_control,
+        on_emergency_stop=on_emergency_stop,
+        initial_cartridge_id=initial_cartridge_id,
+        initial_embodiment_level=initial_embodiment_level,
+    )
+
+
 def main() -> None:
     """CLI entrypoint: `python -m lingpaw.server.ws_server` bound strictly to loopback."""
     settings = get_settings()
@@ -1509,5 +1629,6 @@ __all__ = [
     "WS_CLOSE_AUTH_FAILED",
     "WS_CLOSE_FORBIDDEN_ORIGIN",
     "create_brain_app",
+    "create_v3_app",
     "main",
 ]

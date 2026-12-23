@@ -62,7 +62,10 @@ class BrainClientV2 extends EventEmitter {
     };
     watch(this.handshakeTimeoutMs);
     control.once("open", () => control.send(JSON.stringify(hello)));
-    control.on("error", () => this.emit("client_error", new Error("Control connection failed")));
+    control.on("error", () => {
+      if (this.control !== control || this.closed) return;
+      this.emit("client_error", new Error("Control connection failed"));
+    });
     control.on("message", (data, binary) => {
       if (control.readyState !== WebSocket.OPEN || this.closed) return;
       let message;
@@ -148,7 +151,10 @@ class BrainClientV2 extends EventEmitter {
       else if (frame.frameType === DOWNLINK_PCM) this.emit("downlink_audio", frame.payload, frame.sampleRateHz);
       else audio.close(4400, "invalid_audio_direction");
     });
-    audio.on("error", () => this.emit("audio_error", new Error("Audio connection failed")));
+    audio.on("error", () => {
+      if (this.audio !== audio || this.closed) return;
+      this.emit("audio_error", new Error("Audio connection failed"));
+    });
     audio.once("close", () => {
       if (this.audio === audio) this._disconnectAudio();
     });
@@ -156,9 +162,10 @@ class BrainClientV2 extends EventEmitter {
 
   _disconnectAudio() {
     if (!this.audio) return;
+    const audio = this.audio;
     this.audioReady = false;
-    this.audio.terminate();
     this.audio = null;
+    audio.terminate();
     this.emit("flush_playback");
     this.emit("audio_disconnected");
   }
@@ -191,6 +198,7 @@ class BrainClientV2 extends EventEmitter {
   sendSwitchCartridge(id) { this._send("switch_cartridge", { cartridge_id: id }); }
   sendTextCommand(text) { this._send("user_text_command", { text }); }
   sendVoiceControl(enabled) { this._send("voice_control", { enabled }); }
+  grantTaskScope(scope) { this._send("grant_task_scope", scope); }
   grantSingleMatch(label = "jcc_standard") { this._send("grant_single_match", { match_label: label }); }
   resumeFromPause(note = "") { this._send("resume_from_pause", { note }); }
 
