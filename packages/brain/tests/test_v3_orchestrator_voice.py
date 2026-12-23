@@ -748,3 +748,205 @@ async def test_connect_restarts_done_worker(
         adapter._worker = dead
         await adapter.connect()
         assert await connections.get() is not None
+
+
+def test_qwen_live_config_defaults_to_single_key_realtime_and_preserves_workspace_live() -> None:
+    realtime_cfg = QwenLiveConfig(_env_file=None, DASHSCOPE_API_KEY="sk-single-key-only")
+    assert realtime_cfg.workspace_id is None
+    assert realtime_cfg.endpoint() == (
+        "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen-audio-3.1-realtime-flash"
+    )
+    assert realtime_cfg.wire_dialect() == "realtime"
+
+    blank_ws_cfg = QwenLiveConfig(
+        _env_file=None,
+        DASHSCOPE_API_KEY="sk-single-key-only",
+        DASHSCOPE_WORKSPACE_ID="   ",
+        QWEN_AUDIO_WSS_URL="",
+    )
+    assert blank_ws_cfg.workspace_id is None
+    assert blank_ws_cfg.wire_dialect() == "realtime"
+
+    live_cfg = QwenLiveConfig(
+        _env_file=None,
+        DASHSCOPE_API_KEY="sk-workspace-key",
+        DASHSCOPE_WORKSPACE_ID="ws-beijing-01",
+    )
+    assert live_cfg.endpoint() == (
+        "wss://ws-beijing-01.cn-beijing.maas.aliyuncs.com/api-ws/v1/live?model=qwen-audio-3.1-live"
+    )
+    assert live_cfg.wire_dialect() == "live"
+
+
+@asynccontextmanager
+async def loopback_realtime(
+    tls: tuple[ssl.SSLContext, ssl.SSLContext],
+) -> AsyncIterator[tuple[QwenAudioLiveAdapter, asyncio.Queue[ServerConnection], QwenLiveConfig]]:
+    connections: asyncio.Queue[ServerConnection] = asyncio.Queue()
+    marker = uuid4().hex
+
+    async def handshake(socket: ServerConnection) -> None:
+        assert socket.request is not None
+        assert (
+            socket.request.path
+            == "/api-ws/v1/realtime?model=qwen-audio-3.1-realtime-flash"
+        )
+        assert socket.request.headers["Authorization"] == f"Bearer {marker}"
+        await socket.send(
+            json.dumps(
+                {
+                    "type": "session.created",
+                    "session": {
+                        "id": "rt-local",
+                        "model": "qwen-audio-3.1-realtime-flash",
+                        "voice": "longanqian_v3.1",
+                        "input_audio_transcription": {"model": "fun-asr"},
+                    },
+                }
+            )
+        )
+        update = json.loads(await socket.recv())
+        assert update["type"] == "session.update"
+        session = update["session"]
+        assert "model" not in session and "transport" not in session
+        assert session["modalities"] == ["text", "audio"]
+        assert session["input_audio_format"] == "pcm16"
+        assert session["output_audio_format"] == "pcm16"
+        assert session["turn_detection"]["type"] == "server_vad"
+        assert session["turn_detection"]["silence_duration_ms"] == 500
+        await socket.send(
+            json.dumps(
+                {
+                    "type": "session.updated",
+                    "session": {
+                        "id": "rt-local",
+                        "input_audio_format": "pcm16",
+                        "output_audio_format": "pcm16",
+                    },
+                }
+            )
+        )
+        connections.put_nowait(socket)
+        await socket.wait_closed()
+
+    async with serve(handshake, "127.0.0.1", 0, ssl=tls[0]) as server:
+        port = server.sockets[0].getsockname()[1]
+        config = QwenLiveConfig(
+            _env_file=None,
+            DASHSCOPE_API_KEY=marker,
+            QWEN_AUDIO_WSS_URL=f"wss://127.0.0.1:{port}/api-ws/v1/realtime?model={{model}}",
+        )
+        adapter = QwenAudioLiveAdapter(config, max_frames=4, ssl_context=tls[1])
+        try:
+            async with asyncio.timeout(5):
+                yield adapter, connections, config
+        finally:
+            await adapter.close()
+
+
+async def test_realtime_dialect_uplink_downlink_reply_cancel_and_voice_guard(
+    tls: tuple[ssl.SSLContext, ssl.SSLContext],
+) -> None:
+    async def blocked(request: str) -> str:
+        await asyncio.Event().wait()
+        return request
+
+    async with loopback_realtime(tls) as (adapter, connections, _):
+        assert adapter.wire_dialect == "realtime"
+        router = ThreeWayMixedRouter(
+            narrow_tools={},
+            ptc_runner=blocked,
+            spawn_task=blocked,
+            authorize=lambda name, request: True,
+        )
+        brain = DualDecoupledOrchestrator(
+            adapter, router, StopSignal(), coalesce_ms=5, silence_ms=15
+        )
+        seen_events: list[VoiceEvent] = []
+        original_cb = brain.on_voice_event
+
+        def spy(event: VoiceEvent) -> None:
+            seen_events.append(event)
+            original_cb(event)
+
+        adapter.set_event_callback(spy)
+        try:
+            await adapter.connect()
+            socket = await connections.get()
+
+            # 1) Uplink uses input_audio_buffer.append
+            pcm_up = bytes([5, 0]) * 320
+            await adapter.push_uplink_pcm(pcm_up, 16000)
+            up_msg = json.loads(await socket.recv())
+            assert up_msg["type"] == "input_audio_buffer.append"
+            assert base64.b64decode(up_msg["audio"], validate=True) == pcm_up
+
+            # 2) Spoken reply uses conversation.item.create + response.create,
+            #    receives response.audio.delta, and barge-in sends response.cancel
+            reply_task = asyncio.create_task(adapter.enqueue_spoken_reply("任务进展播报"))
+            create_msg = json.loads(await socket.recv())
+            assert create_msg["type"] == "conversation.item.create"
+            assert create_msg["item"]["content"] == [
+                {"type": "input_text", "text": "任务进展播报"}
+            ]
+            resp_create = json.loads(await socket.recv())
+            assert resp_create["type"] == "response.create"
+
+            pcm_down = bytes([7, 0]) * 480
+            await socket.send(
+                json.dumps(
+                    {
+                        "type": "response.audio.delta",
+                        "delta": base64.b64encode(pcm_down).decode("ascii"),
+                    }
+                )
+            )
+            frame = decode_audio_frame(await adapter.next_playback_frame())
+            assert frame.frame_type is AudioFrameType.DOWNLINK_PCM
+            assert frame.sample_rate_hz == 24000 and frame.payload == pcm_down
+
+            # Trigger barge-in -> immediate FLUSH_PLAYBACK + wire response.cancel
+            adapter.interrupt_playback()
+            assert (
+                decode_audio_frame(await adapter.next_playback_frame()).frame_type
+                is AudioFrameType.FLUSH_PLAYBACK
+            )
+            cancel_msg = json.loads(await socket.recv())
+            assert cancel_msg["type"] == "response.cancel"
+            await socket.send(
+                json.dumps({"type": "response.done", "response": {"status": "cancelled"}})
+            )
+            with pytest.raises(asyncio.CancelledError):
+                await reply_task
+
+            # 3) Input transcription completed preserves speech duration_ms for VoiceCancelGuard
+            bg_task = brain.dispatch("ptc", "desktop")
+            await socket.send(
+                json.dumps({"type": "input_audio_buffer.speech_started", "audio_start_ms": 100})
+            )
+            await socket.send(
+                json.dumps({"type": "input_audio_buffer.speech_stopped", "audio_end_ms": 500})
+            )
+            await socket.send(
+                json.dumps(
+                    {
+                        "type": "conversation.item.input_audio_transcription.delta",
+                        "text": "",
+                        "stash": "停",
+                    }
+                )
+            )
+            await socket.send(
+                json.dumps(
+                    {
+                        "type": "conversation.item.input_audio_transcription.completed",
+                        "transcript": "停一下",
+                    }
+                )
+            )
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(bg_task, 0.5)
+            finals = [e for e in seen_events if e.kind == "final_transcript"]
+            assert finals and finals[-1].text == "停一下" and finals[-1].duration_ms == 400.0
+        finally:
+            await brain.close()
