@@ -1224,3 +1224,109 @@ def test_ptc_toolbox_returns_pure_json_primitives_and_non_nav_fails_closed() -> 
     assert ro_outcome.status is VerifyStatus.UNCERTAIN
     assert ro_outcome.used_pointer_fallback is False
     assert driver.events == []
+
+
+def test_physical_input_detector_update_cursor_anchor_preserves_wm_input_takeover() -> None:
+    from lingpaw.safety.native_input_guard import PhysicalInputDetector
+
+    detector = PhysicalInputDetector(mouse_threshold_px=6.0)
+    detector.arm(anchor_pos=(100, 100))
+
+    # Syncing anchor for an authorized synthetic SetCursorPos avoids false-positive poll stop.
+    detector.update_cursor_anchor((400, 400))
+    assert detector.on_cursor_pos(400, 400) is None
+    assert detector.on_cursor_pos(403, 403) is None
+
+    # Any REAL physical mouse drift beyond threshold still stops immediately.
+    assert detector.on_mouse_relative(dx=10, dy=0, h_device=12345) == "physical_mouse_move"
+    assert detector.on_key_down(0x1B, h_device=12345) == "physical_esc"
+
+
+@pytest.mark.parametrize("auto_select_companion", [True, False])
+async def test_live_runner_roi_changed_ptc_handles_smart_auto_select(
+    auto_select_companion: bool,
+) -> None:
+    from lingpaw.cartridges.windows_desktop.live_runner import (
+        MatchedWindow,
+        _execute_step_ptc,
+    )
+    from lingpaw.core.runtime.core_runtime import CoreSafetyRuntime
+
+    geom = WindowGeometry(
+        hwnd=99, title="SmartApp", class_name="Chrome_WidgetWin_0", client_rect=(0, 0, 1000, 1000)
+    )
+    baseline = np.full((200, 200, 3), 40, dtype=np.uint8)
+    after_click1 = baseline.copy()
+    if auto_select_companion:
+        # Simulate smart UI auto-lifting/highlighting companion item #2 around (800, 700).
+        after_click1[125:155, 145:175] = 220
+
+    clicked_phys: list[tuple[int, int]] = []
+
+    class _DynamicBackend(FakeCaptureBackend):
+        def print_window(self, hwnd: int, width: int, height: int) -> PrintWindowOutcome:
+            _ = (hwnd, width, height)
+            img = after_click1 if clicked_phys else baseline
+            return PrintWindowOutcome(api_ok=True, frame_bgr=img.copy())
+
+    class _SimpleDriver:
+        def click(self, x_phys: int, y_phys: int) -> None:
+            clicked_phys.append((x_phys, y_phys))
+
+    capturer = DesktopWindowCapturer(_DynamicBackend(geom))
+    frame = capturer.capture(99)
+    runtime = CoreSafetyRuntime(takeover_mode="manual", heartbeat_timeout_s=30.0)
+    await runtime.start()
+    try:
+        grant = runtime.authorize("window_allowlist", "smart", allowed_windows=("SmartApp",))
+        ptc = (
+            "ctx.pointer_click(985, 560)\n"
+            "ctx.wait_ms(10)\n"
+            "if not ctx.roi_changed(1024, 546):\n"
+            "    ctx.pointer_click(1024, 546)\n"
+            "    ctx.wait_ms(10)\n"
+            "ctx.pointer_click(881, 438)\n"
+            'result = {"ok": True}\n'
+        )
+        clicks, status, err = _execute_step_ptc(
+            ptc_src=ptc,
+            matched=MatchedWindow(
+                hwnd=99, title="SmartApp", class_name="Chrome_WidgetWin_0", pid=1
+            ),
+            frame=frame,
+            capturer=capturer,
+            core_runtime=runtime,
+            grant_id=grant.grant_id,
+            driver=_SimpleDriver(),  # type: ignore[arg-type]
+            dry_run=False,
+            click_gap_ms=0,
+            coord_mode="pixel",
+            encoded_size=(1280, 781),
+        )
+        assert status == "ok" and err is None
+        if auto_select_companion:
+            # Companion auto-selected -> click #2 skipped (only click #1 + Submit)!
+            assert len(clicks) == 2
+            assert clicks[-1] == (689, 562)
+        else:
+            # Companion NOT auto-selected -> click #1 + click #2 + Submit!
+            assert len(clicks) == 3
+            assert clicks[-1] == (689, 562)
+    finally:
+        await runtime.stop()
+
+
+def test_live_runner_grids_parsers_and_payment_guard() -> None:
+    from lingpaw.cartridges.windows_desktop.live_runner import (
+        PAYMENT_HARD_STOP_PATTERN,
+        draw_norm_grid,
+        draw_pixel_grid,
+        parse_json_reply,
+    )
+
+    sample = np.full((300, 500, 3), 80, dtype=np.uint8)
+    assert draw_norm_grid(sample).shape == sample.shape
+    assert draw_pixel_grid(sample).shape == sample.shape
+    assert parse_json_reply('```json\n{"ok": true}\n```') == {"ok": True}
+    assert PAYMENT_HARD_STOP_PATTERN.search("请使用微信支付完成确认付款") is not None
+    assert PAYMENT_HARD_STOP_PATTERN.search("今日限时特惠弹窗，右上角有关闭按钮") is None

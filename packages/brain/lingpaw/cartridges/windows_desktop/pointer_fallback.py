@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import time
 from collections.abc import Callable, Mapping
 from typing import Any, Protocol, TypeVar, runtime_checkable
 
@@ -47,18 +48,55 @@ class Win32SendInputDriver:
     _MOUSEEVENTF_ABSOLUTE = 0x8000
     _MOUSEEVENTF_VIRTUALDESK = 0x4000
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        hold_ms: int = 50,
+        move_settle_ms: int = 25,
+        on_synthetic_cursor_move: Callable[[int, int], None] | None = None,
+    ) -> None:
         if sys.platform != "win32":
             raise RuntimeError("Win32SendInputDriver requires Windows")
-        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._user32: Any = ctypes.WinDLL("user32", use_last_error=True)
+        self._user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+        self._user32.SetCursorPos.restype = ctypes.c_int
+        self._user32.mouse_event.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_size_t,
+        ]
+        self._user32.mouse_event.restype = None
+        self._user32.keybd_event.argtypes = [
+            ctypes.c_ubyte,
+            ctypes.c_ubyte,
+            ctypes.c_uint32,
+            ctypes.c_size_t,
+        ]
+        self._user32.keybd_event.restype = None
+        self._user32.VkKeyScanW.argtypes = [ctypes.c_wchar]
+        self._user32.VkKeyScanW.restype = ctypes.c_short
+        self._hold_s = max(0.0, float(hold_ms) / 1000.0)
+        self._move_settle_s = max(0.0, float(move_settle_ms) / 1000.0)
+        self._on_synthetic_cursor_move = on_synthetic_cursor_move
 
     def _move_cursor(self, x_phys: int, y_phys: int) -> None:
-        self._user32.SetCursorPos(int(x_phys), int(y_phys))
+        ix, iy = int(x_phys), int(y_phys)
+        if self._on_synthetic_cursor_move is not None:
+            self._on_synthetic_cursor_move(ix, iy)
+        self._user32.SetCursorPos(ix, iy)
+        if self._move_settle_s > 0.0:
+            time.sleep(self._move_settle_s)
 
     def click(self, x_phys: int, y_phys: int) -> None:
         self._move_cursor(x_phys, y_phys)
         self._user32.mouse_event(self._MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-        self._user32.mouse_event(self._MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+        try:
+            if self._hold_s > 0.0:
+                time.sleep(self._hold_s)
+        finally:
+            self._user32.mouse_event(self._MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
 
     def drag(self, x1_phys: int, y1_phys: int, x2_phys: int, y2_phys: int) -> None:
         self._move_cursor(x1_phys, y1_phys)

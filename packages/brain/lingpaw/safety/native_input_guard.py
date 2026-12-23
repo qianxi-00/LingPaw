@@ -244,6 +244,12 @@ class PhysicalInputDetector:
             self._anchor_pos = anchor_pos
             self._armed = True
 
+    def update_cursor_anchor(self, anchor_pos: tuple[int, int]) -> None:
+        """Sync polling anchor for an authorized cursor move without disarming WM_INPUT."""
+        with self._state_lock:
+            if self._armed and self._anchor_pos is not None:
+                self._anchor_pos = (int(anchor_pos[0]), int(anchor_pos[1]))
+
     def disarm(self) -> None:
         """Disarm detection and clear tracked mouse state."""
         with self._state_lock:
@@ -522,6 +528,10 @@ class NativeInputGuard:
         if anchor_pos is None:
             anchor_pos = self._cursor_pos_getter()
         self._detector.arm(anchor_pos=anchor_pos)
+
+    def update_cursor_anchor(self, anchor_pos: tuple[int, int]) -> None:
+        """Update GetCursorPos polling anchor for authorized synthetic cursor positioning."""
+        self._detector.update_cursor_anchor(anchor_pos)
 
     def disarm(self) -> None:
         """Disarm physical takeover detection."""
