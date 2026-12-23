@@ -1,0 +1,155 @@
+"""Human-issued, session-bound task authorization. Path checks are not an OS sandbox."""
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+from uuid import uuid4
+
+from lingpaw.core.safety.runtime_bridge import TERMINAL_PHASES, StopSignal
+
+GrantPolicy = Literal["single_match", "window_allowlist", "workspace_scoped"]
+
+
+def _absolute_path(path: str | Path) -> Path:
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        raise ValueError("Workspace paths must be absolute")
+    return candidate.resolve()
+
+
+@dataclass(frozen=True, slots=True)
+class TaskScopeGrant:
+    grant_id: str
+    policy: GrantPolicy
+    label: str
+    allowed_windows: tuple[str, ...]
+    workspace_path: str | None
+    issued_at_mono: float
+    session_counter: int
+    os_sandbox_enforced: bool = field(default=False, init=False)
+
+    def __post_init__(self) -> None:
+        if not self.label.strip():
+            raise ValueError("A grant requires a nonblank label")
+        if self.policy not in ("single_match", "window_allowlist", "workspace_scoped"):
+            raise ValueError("Unknown grant policy")
+        if not isinstance(self.allowed_windows, tuple) or any(
+            not isinstance(title, str) or not title.strip() for title in self.allowed_windows
+        ):
+            raise ValueError("Expected a tuple of exact, nonblank window titles")
+        if (self.policy == "window_allowlist") != bool(self.allowed_windows):
+            raise ValueError("Only a window grant requires a nonempty allowlist")
+        if (self.policy == "workspace_scoped") != (self.workspace_path is not None):
+            raise ValueError("Only a workspace grant requires a workspace path")
+        if self.workspace_path is not None:
+            object.__setattr__(self, "workspace_path", str(_absolute_path(self.workspace_path)))
+
+    def is_window_allowed(self, title: str) -> bool:
+        return title in self.allowed_windows
+
+    def is_workspace_path_allowed(self, path: str | Path) -> bool:
+        if self.workspace_path is None:
+            return False
+        try:
+            return _absolute_path(path).is_relative_to(self.workspace_path)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return False
+
+
+class TaskScopeGrantManager:
+    """One active grant. A stop or a new session invalidates even a cached grant ID."""
+
+    def __init__(self, stop_signal: StopSignal) -> None:
+        self._stop = stop_signal
+        self._lock = threading.Lock()
+        self._grant: TaskScopeGrant | None = None
+        self._last_revoke_reason: str | None = None
+        stop_signal.register_callback(self._on_stop)
+
+    def issue(
+        self,
+        policy: GrantPolicy,
+        label: str,
+        *,
+        allowed_windows: tuple[str, ...] = (),
+        workspace_path: str | Path | None = None,
+    ) -> TaskScopeGrant:
+        session = self._stop.session_counter
+        grant = TaskScopeGrant(
+            grant_id=f"grant-{uuid4().hex}",
+            policy=policy,
+            label=label.strip(),
+            allowed_windows=allowed_windows,
+            workspace_path=str(workspace_path) if workspace_path is not None else None,
+            issued_at_mono=time.monotonic(),
+            session_counter=session,
+        )
+        with self._lock:
+            if session != self._stop.session_counter or self._stop.is_stopped:
+                raise InterruptedError("Cannot issue a grant for a stopped or stale session")
+            self._grant = grant
+            self._last_revoke_reason = None
+        return grant
+
+    def current_grant(self) -> TaskScopeGrant | None:
+        with self._lock:
+            if (
+                self._grant is None
+                or self._grant.session_counter != self._stop.session_counter
+                or self._stop.is_stopped
+            ):
+                return None
+            return self._grant
+
+    def validate(
+        self,
+        grant_id: str | None,
+        *,
+        window_title: str | None = None,
+        workspace_path: str | Path | None = None,
+    ) -> bool:
+        """Validate the ID and any requested scope, rechecking after filesystem I/O."""
+        grant = self.current_grant()
+        return (
+            grant is not None
+            and grant.grant_id == grant_id
+            and (window_title is None or grant.is_window_allowed(window_title))
+            and (workspace_path is None or grant.is_workspace_path_allowed(workspace_path))
+            and grant is self.current_grant()
+        )
+
+    def is_window_allowed(self, title: str) -> bool:
+        grant = self.current_grant()
+        return grant is not None and grant.is_window_allowed(title)
+
+    def is_workspace_path_allowed(self, path: str | Path) -> bool:
+        grant = self.current_grant()
+        return (
+            grant is not None
+            and grant.is_workspace_path_allowed(path)
+            and grant is self.current_grant()
+        )
+
+    def revoke(self, reason: str) -> None:
+        with self._lock:
+            self._grant = None
+            self._last_revoke_reason = reason
+
+    @property
+    def last_revoke_reason(self) -> str | None:
+        with self._lock:
+            return self._last_revoke_reason
+
+    def _on_stop(self, reason: str, session: int) -> None:
+        with self._lock:
+            if self._grant is not None and self._grant.session_counter < session:
+                self._grant = None
+                self._last_revoke_reason = reason
+
+    def on_phase_transition(self, phase: str) -> None:
+        if phase in TERMINAL_PHASES:
+            self.revoke(f"phase_transition:{phase}")
