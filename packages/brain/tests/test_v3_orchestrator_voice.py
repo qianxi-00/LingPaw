@@ -25,9 +25,11 @@ from lingpaw.core.orchestrator.runtime import (
     Runner,
     ThreeWayMixedRouter,
 )
+from lingpaw.core.ptc.models import StopAbortedError
 from lingpaw.core.voice import QwenAudioLiveAdapter, QwenLiveConfig, VoiceCancelGuard, VoiceEvent
 from lingpaw.core.voice.base import (
     NARROW_TOOLS,
+    AudioFrame,
     AudioFrameType,
     VoiceEventCallback,
     decode_audio_frame,
@@ -85,6 +87,9 @@ def test_network_frames_and_sequence_rollover() -> None:
     ):
         with pytest.raises(ValueError):
             decode_audio_frame(invalid)
+    for bad_seq in (-1, 0x1_0000_0000, True):
+        with pytest.raises(ValueError):
+            AudioFrame(AudioFrameType.FLUSH_PLAYBACK, bad_seq, 0, 0)
 
 
 class MockVoice:
@@ -281,7 +286,8 @@ async def test_interrupted_delivery_replays_speech_not_side_effects() -> None:
 @pytest.fixture(scope="module")
 def tls(tmp_path_factory: pytest.TempPathFactory) -> tuple[ssl.SSLContext, ssl.SSLContext]:
     directory = tmp_path_factory.mktemp("voice-tls")
-    cert, key = directory / "cert.pem", directory / "key.pem"
+    cert, key, conf = directory / "cert.pem", directory / "key.pem", directory / "openssl.cnf"
+    conf.write_text("[req]\ndistinguished_name = dn\n[dn]\n", encoding="utf-8")
     git = Path(shutil.which("git") or "git").resolve()
     openssl = shutil.which("openssl") or git.parents[1] / "usr/bin/openssl.exe"
     subprocess.run(
@@ -289,6 +295,8 @@ def tls(tmp_path_factory: pytest.TempPathFactory) -> tuple[ssl.SSLContext, ssl.S
             openssl,
             "req",
             "-x509",
+            "-config",
+            conf,
             "-newkey",
             "rsa:2048",
             "-nodes",
@@ -514,3 +522,229 @@ async def test_wss_to_brain_interruption_only_redelivers_the_receipt(
             assert executions == ["desktop"]
         finally:
             await brain.close()
+
+
+async def test_streaming_asr_split_across_speech_stopped_cancels_task(
+    tls: tuple[ssl.SSLContext, ssl.SSLContext],
+) -> None:
+    async def blocked(request: str) -> str:
+        await asyncio.Event().wait()
+        return request
+
+    async with loopback(tls) as (adapter, connections, _):
+        router = ThreeWayMixedRouter(
+            narrow_tools={},
+            ptc_runner=blocked,
+            spawn_task=blocked,
+            authorize=lambda name, request: True,
+        )
+        brain = DualDecoupledOrchestrator(
+            adapter, router, StopSignal(), coalesce_ms=5, silence_ms=15
+        )
+        try:
+            await adapter.connect()
+            socket = await connections.get()
+            task = brain.dispatch("ptc", "desktop")
+            await socket.send(
+                json.dumps({"type": "input_audio_buffer.speech_started", "audio_start_ms": 100})
+            )
+            await socket.send(json.dumps({"type": "session.input_transcript.delta", "delta": "停"}))
+            await socket.send(
+                json.dumps({"type": "input_audio_buffer.speech_stopped", "audio_end_ms": 600})
+            )
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            await socket.send(
+                json.dumps({"type": "session.input_transcript.delta", "delta": "一下"})
+            )
+            await socket.send(json.dumps({"type": "session.input_transcript.done"}))
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 0.5)
+        finally:
+            await brain.close()
+
+
+@pytest.mark.parametrize(
+    ("head", "tail", "expected"),
+    [("先别", "停", "先别停"), ("先别", "停一下", "先别停一下")],
+)
+async def test_streaming_asr_split_across_speech_stopped_preserves_negation(
+    tls: tuple[ssl.SSLContext, ssl.SSLContext], head: str, tail: str, expected: str
+) -> None:
+    release = asyncio.Event()
+
+    async def wait_release(request: str) -> str:
+        await release.wait()
+        return request
+
+    async with loopback(tls) as (adapter, connections, _):
+        router = ThreeWayMixedRouter(
+            narrow_tools={},
+            ptc_runner=wait_release,
+            spawn_task=wait_release,
+            authorize=lambda name, request: True,
+        )
+        brain = DualDecoupledOrchestrator(
+            adapter, router, StopSignal(), coalesce_ms=5, silence_ms=15
+        )
+        finals: list[str] = []
+        original_callback = brain.on_voice_event
+
+        def spy(event: VoiceEvent) -> None:
+            if event.kind == "final_transcript":
+                finals.append(event.text)
+            original_callback(event)
+
+        adapter.set_event_callback(spy)
+        try:
+            await adapter.connect()
+            socket = await connections.get()
+            task = brain.dispatch("ptc", "desktop")
+            await socket.send(
+                json.dumps({"type": "input_audio_buffer.speech_started", "audio_start_ms": 100})
+            )
+            await socket.send(json.dumps({"type": "session.input_transcript.delta", "delta": head}))
+            await socket.send(
+                json.dumps({"type": "input_audio_buffer.speech_stopped", "audio_end_ms": 600})
+            )
+            await asyncio.sleep(0.05)
+            await socket.send(json.dumps({"type": "session.input_transcript.delta", "delta": tail}))
+            await asyncio.sleep(0.32)
+            assert finals == [expected]
+            assert not task.done()
+            release.set()
+            assert (await task).route == Route.PTC
+        finally:
+            await brain.close()
+
+
+async def test_spoken_reply_fails_promptly_on_server_error_without_lock_stall(
+    tls: tuple[ssl.SSLContext, ssl.SSLContext],
+) -> None:
+    async with loopback(tls) as (adapter, connections, _):
+        await adapter.connect()
+        socket = await connections.get()
+        started = time.monotonic()
+        reply = asyncio.create_task(adapter.enqueue_spoken_reply("任务完成"))
+        message = json.loads(await socket.recv())
+        assert message["type"] == "session.commentary.append"
+        await socket.send(json.dumps({"type": "error", "error": {"message": "rate_limited"}}))
+        with pytest.raises(RuntimeError, match="rate_limited"):
+            await asyncio.wait_for(reply, 0.5)
+        assert time.monotonic() - started < 0.5
+        followup = asyncio.create_task(adapter.enqueue_spoken_reply("恢复正常"))
+        assert json.loads(await socket.recv())["content"] == "恢复正常"
+        await socket.send(json.dumps({"type": "response.done"}))
+        await asyncio.wait_for(followup, 0.5)
+
+
+async def test_spoken_reply_resolves_promptly_on_response_done(
+    tls: tuple[ssl.SSLContext, ssl.SSLContext],
+) -> None:
+    async with loopback(tls) as (adapter, connections, _):
+        await adapter.connect()
+        socket = await connections.get()
+        started = time.monotonic()
+        silent_reply = asyncio.create_task(adapter.enqueue_spoken_reply("无音频完成"))
+        assert json.loads(await socket.recv())["type"] == "session.commentary.append"
+        await socket.send(json.dumps({"type": "response.done"}))
+        await asyncio.wait_for(silent_reply, 0.5)
+        assert time.monotonic() - started < 0.5
+
+        started = time.monotonic()
+        voiced_reply = asyncio.create_task(adapter.enqueue_spoken_reply("短音频完成"))
+        assert json.loads(await socket.recv())["type"] == "session.commentary.append"
+        await socket.send(audio_delta(bytes(960)))
+        await socket.send(json.dumps({"type": "response.done"}))
+        await asyncio.wait_for(voiced_reply, 0.5)
+        assert time.monotonic() - started < 0.5
+
+
+async def test_mid_speech_notice_and_spoken_reply_do_not_send_or_stall(
+    tls: tuple[ssl.SSLContext, ssl.SSLContext],
+) -> None:
+    async def wait_runner(request: str) -> str:
+        await asyncio.Event().wait()
+        return request
+
+    async with loopback(tls) as (adapter, connections, _):
+        router = ThreeWayMixedRouter(
+            narrow_tools={},
+            ptc_runner=wait_runner,
+            spawn_task=wait_runner,
+            authorize=lambda name, request: request != "denied",
+        )
+        brain = DualDecoupledOrchestrator(
+            adapter, router, StopSignal(), coalesce_ms=5, silence_ms=15
+        )
+        try:
+            await adapter.connect()
+            socket = await connections.get()
+            await socket.send(
+                json.dumps({"type": "input_audio_buffer.speech_started", "audio_start_ms": 0})
+            )
+            await adapter.next_playback_frame()
+            assert brain.collector.user_speaking
+
+            started = time.monotonic()
+            brain.dispatch("acp", "code")
+            brain.on_voice_event(VoiceEvent("tool_intent", "denied", tool_name="ptc"))
+            with pytest.raises(RuntimeError, match="speaking"):
+                await asyncio.wait_for(adapter.enqueue_spoken_reply("插话"), 0.5)
+            assert time.monotonic() - started < 0.5
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(socket.recv(), 0.08)
+
+            await socket.send(
+                json.dumps({"type": "input_audio_buffer.speech_stopped", "audio_end_ms": 400})
+            )
+            await asyncio.sleep(0.02)
+            assert not brain.collector.user_speaking
+            started = time.monotonic()
+            after = asyncio.create_task(adapter.enqueue_spoken_reply("继续播报"))
+            assert json.loads(await socket.recv())["content"] == "继续播报"
+            await socket.send(json.dumps({"type": "response.done"}))
+            await asyncio.wait_for(after, 0.5)
+            assert time.monotonic() - started < 0.5
+        finally:
+            await brain.close()
+
+
+async def test_stop_aborted_error_and_task_done_callback_leave_no_unretrieved_exception() -> None:
+    voice = MockVoice()
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict[str, object]] = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+
+    async def aborting_runner(request: str) -> str:
+        if request == "stop":
+            raise StopAbortedError("stop_requested")
+        raise BaseException("synthetic_base_failure")
+
+    try:
+        async with runtime(voice, aborting_runner, coalesce_ms=5, silence_ms=5) as brain:
+            task = brain.dispatch("ptc", "stop")
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert voice.replies.empty()
+
+            brain.on_voice_event(VoiceEvent("tool_intent", "stop", tool_name="ptc"))
+            brain.on_voice_event(VoiceEvent("tool_intent", "boom", tool_name="ptc"))
+            await asyncio.sleep(0.02)
+            brain.collector._deliver()
+        await asyncio.sleep(0.02)
+        assert not unhandled
+    finally:
+        loop.set_exception_handler(previous_handler)
+
+
+async def test_connect_restarts_done_worker(
+    tls: tuple[ssl.SSLContext, ssl.SSLContext],
+) -> None:
+    async with loopback(tls) as (adapter, connections, _):
+        dead: asyncio.Task[None] = asyncio.create_task(asyncio.sleep(0))
+        await dead
+        adapter._worker = dead
+        await adapter.connect()
+        assert await connections.get() is not None

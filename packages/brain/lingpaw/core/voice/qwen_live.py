@@ -177,7 +177,7 @@ class QwenAudioLiveAdapter:
         return redact_text(value, (self._config.api_key.get_secret_value(),))
 
     async def connect(self) -> None:
-        if self._worker is None:
+        if self._worker is None or self._worker.done():
             self._worker = asyncio.create_task(self._supervise())
         try:
             async with asyncio.timeout(15):
@@ -235,6 +235,7 @@ class QwenAudioLiveAdapter:
                 self._transcript = ""
                 if self._transcript_timer is not None:
                     self._transcript_timer.cancel()
+                    self._transcript_timer = None
                 self._speech_start_ms = None
                 if self._speaking:
                     self._speaking = False
@@ -306,6 +307,8 @@ class QwenAudioLiveAdapter:
         async with self._reply_lock:
             if self._socket is None:
                 raise ConnectionError("voice unavailable")
+            if self._speaking:
+                raise RuntimeError("user is speaking")
             self._reply = asyncio.get_running_loop().create_future()
             try:
                 async with asyncio.timeout(30):
@@ -321,6 +324,7 @@ class QwenAudioLiveAdapter:
                 self._reply = None
 
     def _playout_finished(self) -> None:
+        self._end_timer = None
         if self._reply is not None and not self._reply.done():
             self._reply.set_result(None)
 
@@ -366,6 +370,13 @@ class QwenAudioLiveAdapter:
         self._seen_calls.add(call_id)
         self._emit(VoiceEvent("tool_intent", self._scrub(request), tool_name=name))
 
+    def _arm_transcript_timer(self) -> None:
+        if self._transcript_timer is not None:
+            self._transcript_timer.cancel()
+        self._transcript_timer = asyncio.get_running_loop().call_later(
+            0.25, self._finalize_transcript
+        )
+
     def _finalize_transcript(self) -> None:
         if self._transcript_timer is not None:
             self._transcript_timer.cancel()
@@ -389,10 +400,13 @@ class QwenAudioLiveAdapter:
             case "session.output_audio.delta":
                 self._audio(message.get("delta"))
             case "input_audio_buffer.speech_started":
+                if not self._speaking and self._transcript:
+                    self._finalize_transcript()
                 self._speaking = True
                 self._transcript = ""
                 if self._transcript_timer is not None:
                     self._transcript_timer.cancel()
+                    self._transcript_timer = None
                 start_ms = message.get("audio_start_ms", message.get("start_ms"))
                 self._speech_start_ms = _timestamp(start_ms)
                 seq = self._seq
@@ -405,22 +419,40 @@ class QwenAudioLiveAdapter:
                 start, self._speech_start_ms = self._speech_start_ms, None
                 duration = max(0.0, end - start) if start is not None and end is not None else 0.0
                 self._emit(VoiceEvent("speech_stopped", duration_ms=duration))
-                self._finalize_transcript()
+                if self._transcript:
+                    self._arm_transcript_timer()
             case "session.input_transcript.delta":
                 if isinstance(delta := message.get("delta"), str):
                     self._transcript = self._scrub(self._transcript + delta)
                     self._emit(VoiceEvent("partial_transcript", self._transcript))
-                    if not self._speaking:
-                        if self._transcript_timer is not None:
-                            self._transcript_timer.cancel()
-                        self._transcript_timer = asyncio.get_running_loop().call_later(
-                            0.25, self._finalize_transcript
-                        )
-            case "session.input_transcript.done" | "response.done":
+                    if not self._speaking and self._transcript:
+                        self._arm_transcript_timer()
+            case "session.input_transcript.done":
                 self._finalize_transcript()
+            case "response.done":
+                self._finalize_transcript()
+                if self._reply is not None and not self._reply.done():
+                    if self._end_timer is None:
+                        self._playout_finished()
+                    else:
+                        self._end_timer.cancel()
+                        self._end_timer = None
+                        loop = asyncio.get_running_loop()
+                        if self._playout_until > loop.time():
+                            self._end_timer = loop.call_at(
+                                self._playout_until, self._playout_finished
+                            )
+                        else:
+                            self._playout_finished()
             case "session.event":
                 self._tool(message.get("event"))
             case "error":
                 error = message.get("error")
                 detail = error.get("message") if isinstance(error, dict) else None
-                self._emit(VoiceEvent("error", self._scrub(str(detail or "语音服务错误"))))
+                scrubbed = self._scrub(str(detail or "语音服务错误"))
+                if self._end_timer is not None:
+                    self._end_timer.cancel()
+                    self._end_timer = None
+                if self._reply is not None and not self._reply.done():
+                    self._reply.set_exception(RuntimeError(scrubbed))
+                self._emit(VoiceEvent("error", scrubbed))

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from uuid import uuid4
 
+from lingpaw.core.ptc.models import StopAbortedError
 from lingpaw.core.voice.base import NARROW_TOOLS, VoiceEvent, VoiceFrontendAdapter
 from lingpaw.core.voice.cancel_guard import VoiceCancelGuard
 from lingpaw.logging_redaction import redact_text
@@ -130,6 +131,8 @@ class DeliveryCollector:
 
     def _deliver(self) -> None:
         self._timer = None
+        if self._closed or self.user_speaking or not self._pending:
+            return
         now = self._loop.time()
         if now < max(self._pending[0][0], self._quiet_since + self._silence):
             self._schedule()
@@ -220,10 +223,15 @@ class DualDecoupledOrchestrator:
         route = self.router.route(name, request)
         task = self._loop.create_task(self._execute(name, request, route, session))
         self._running[task] = session
-        task.add_done_callback(self._running.pop)
+        task.add_done_callback(self._task_done)
         if route == Route.ACP:
             self._notice("收到，我会在后台处理代码任务。")
         return task
+
+    def _task_done(self, task: asyncio.Task[TaskExecutionReceipt]) -> None:
+        self._running.pop(task, None)
+        if not task.cancelled():
+            task.exception()
 
     async def _execute(
         self, name: str, request: str, route: Route, session: int
@@ -236,6 +244,8 @@ class DualDecoupledOrchestrator:
             raise asyncio.CancelledError
         try:
             summary = await self.router.execute(name, request)
+        except StopAbortedError:
+            raise asyncio.CancelledError from None
         except Exception:
             summary = "执行未完成，请检查任务状态。"
         if self.stop_signal.is_stopped or self.stop_signal.session_counter != session:
@@ -245,6 +255,8 @@ class DualDecoupledOrchestrator:
         return receipt
 
     def _notice(self, text: str) -> None:
+        if self._closed or self.collector.user_speaking:
+            return
         task = self._loop.create_task(self.voice.enqueue_spoken_reply(text))
         self._notices.add(task)
         task.add_done_callback(self._notice_done)
@@ -270,7 +282,7 @@ class DualDecoupledOrchestrator:
 
     def on_final_transcript(self, text: str) -> None:
         if self.collector.user_speaking:
-            self._final_text = text
+            self._final_text = f"{self._final_text}{text}" if self._final_text else text
             return
         duration_ms = self._duration_ms or 0.0
         self._duration_ms = None

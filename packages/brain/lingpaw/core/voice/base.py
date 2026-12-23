@@ -34,6 +34,8 @@ class AudioFrame:
     payload: bytes = field(default=b"", repr=False)
 
     def __post_init__(self) -> None:
+        if isinstance(self.seq, bool) or not 0 <= self.seq <= 0xFFFFFFFF:
+            raise ValueError("seq must be in 0..0xFFFFFFFF")
         if self.frame_type == AudioFrameType.FLUSH_PLAYBACK:
             if self.payload or self.sample_rate_hz or self.channels:
                 raise ValueError("FLUSH_PLAYBACK requires an empty frame with zero rate/channels")
