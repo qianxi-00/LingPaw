@@ -535,6 +535,56 @@ def compute_roi_mae(
     return float(np.mean(diff))
 
 
+def compute_vertical_strip_roi_mae(
+    before_bgr: NDArray[np.uint8] | None,
+    after_bgr: NDArray[np.uint8] | None,
+    norm_xy: NormPoint,
+    *,
+    half_width_px: int | None = None,
+    half_height_px: int = 24,
+    vertical_offsets_norm: Sequence[int] = (0, -55, -110),
+) -> float | None:
+    """Compute max MAE across narrow vertically stacked ROI strips at `norm_xy`.
+
+    Detects vertical shift/highlight of tall selectable items even when the click
+    point itself lands on a uniform lower interior region.
+    """
+    if before_bgr is None or after_bgr is None:
+        return None
+    if before_bgr.shape != after_bgr.shape or before_bgr.size == 0:
+        return None
+    height, width = before_bgr.shape[:2]
+    cx = max(0, min(width - 1, round(max(0, min(1000, norm_xy[0])) * (width - 1) / 1000)))
+    cy = max(0, min(height - 1, round(max(0, min(1000, norm_xy[1])) * (height - 1) / 1000)))
+    hw = (
+        half_width_px
+        if half_width_px is not None
+        else max(6, min(14, round(width * 0.010)))
+    )
+    hh = max(4, min(half_height_px, max(4, round(height * 0.030))))
+    x1 = max(0, cx - hw)
+    x2 = min(width, cx + hw + 1)
+    if x2 <= x1:
+        return None
+    best: float | None = None
+    for dy_norm in vertical_offsets_norm:
+        py = cy + round(dy_norm * (height - 1) / 1000)
+        if py < 0 or py >= height:
+            continue
+        y1 = max(0, py - hh)
+        y2 = min(height, py + hh + 1)
+        if y2 <= y1:
+            continue
+        diff = np.abs(
+            before_bgr[y1:y2, x1:x2].astype(np.float32)
+            - after_bgr[y1:y2, x1:x2].astype(np.float32)
+        )
+        mae = float(np.mean(diff))
+        if best is None or mae > best:
+            best = mae
+    return best
+
+
 def encode_bgr_to_jpeg(frame_bgr: NDArray[np.uint8] | None, *, quality: int = 80) -> bytes:
     """Encode BGR frame to JPEG bytes (empty bytes if frame is None)."""
     if frame_bgr is None or frame_bgr.size == 0:
@@ -610,6 +660,7 @@ class DesktopWindowCapturer:
         hwnd: int,
         *,
         sample_points: Sequence[tuple[int, int]] | None = None,
+        encode_jpeg: bool = True,
     ) -> CaptureFrame:
         """Capture target window ClientRect with before/after geometry epoch verification."""
         now = self._clock()
@@ -676,7 +727,7 @@ class DesktopWindowCapturer:
                 error="window_moved_or_resized",
             )
 
-        jpeg = encode_bgr_to_jpeg(frame)
+        jpeg = encode_bgr_to_jpeg(frame) if encode_jpeg else b""
         return CaptureFrame(
             hwnd=hwnd,
             frame_bgr=frame,
@@ -703,6 +754,7 @@ __all__ = [
     "capture_print_window_gdi",
     "capture_screen_crop_gdi",
     "compute_roi_mae",
+    "compute_vertical_strip_roi_mae",
     "default_occlusion_sample_points",
     "encode_bgr_to_jpeg",
     "norm_to_physical_xy",

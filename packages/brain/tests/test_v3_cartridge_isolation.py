@@ -250,3 +250,26 @@ def test_base_has_no_environment_specific_references() -> None:
     source = Path(base.__file__).read_text(encoding="utf-8").lower()
     for term in ("jcc", "s19", "mumu", "hextech", "satchel", "carousel", "金铲铲", "海克斯"):
         assert term not in source
+
+
+def test_generic_mumu_drivers_are_canonical_and_game_keyword_free() -> None:
+    drivers_dir = Path(__file__).resolve().parents[1] / "lingpaw" / "drivers"
+    for filename in ("mumu_ipc.py", "mumu_probe.py", "mumu_transport.py"):
+        path = drivers_dir / filename
+        assert path.is_file(), f"Missing canonical driver {path}"
+        content = path.read_text(encoding="utf-8").lower()
+        assert "jcc_s19" not in content
+        for term in (
+            "doudizhu",
+            "斗地主",
+            "地主",
+            "王炸",
+            "欢乐豆",
+            "jcc",
+            "hextech",
+            "satchel",
+            "carousel",
+            "金铲铲",
+            "海克斯",
+        ):
+            assert term not in content, f"Forbidden term {term!r} found in {path}"

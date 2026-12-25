@@ -776,7 +776,7 @@ def test_v3_config_defaults_env_example_and_dashscope_secret_redaction(
         root.filters = old_filters
         root.setLevel(old_level)
 
-    # .env.example documents every new v3 variable
+    # .env.example documents every new v3 and v4 variable
     example_text = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
     for env_key in (
         "DASHSCOPE_API_KEY",
@@ -786,6 +786,17 @@ def test_v3_config_defaults_env_example_and_dashscope_secret_redaction(
         "VOICE_ENABLED",
         "ACP_DEFAULT_AGENT",
         "DESKTOP_DEFAULT_TAKEOVER_MODE",
+        "AGENT_MODEL",
+        "AGENT_REASONING_EFFORT",
+        "AGENT_MAX_TOKENS",
+        "AGENT_LLM_TIMEOUT_S",
+        "AGENT_INNER_LOOP_BUDGET_S",
+        "AGENT_VISUAL_HISTORY_FRAMES",
+        "LINGPAW_MEMORY_DIR",
+        "SEARCH_MCP_COMMAND",
+        "ANY_SEARCH_BASE_URL",
+        "ANY_SEARCH_API_KEY",
+        "ESCAPE_HOTKEY",
     ):
         assert env_key in example_text
 

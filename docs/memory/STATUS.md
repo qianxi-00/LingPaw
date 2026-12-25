@@ -2,10 +2,78 @@
 
 > **维护铁律**：每次会话开工第一顺位先读本文件；每完成一个里程碑、新增权威文件或敲定关键决策，必须先更新本文件再结束交接。
 
-- **最后更新**：2026-12-23
-- **当前阶段**：`Phase 2 工程实施与真实百炼云端语音/PTC 实测完成（968 Python + 75 Electron/跨进程 E2E 全绿）→ 待多屏真人实机补验后将 ADR-010 转 Accepted`
+- **最后更新**：2026-12-24
+- **当前阶段**：`v4.1.4 全对局无损上下文账本（board_obs + 48 步免压缩）+ 博弈回合全开自适应 medium + 对手揣牌/多步推演框架 + 浮空状态字样过滤全仓门禁全绿（1258 Python + 80 Electron + ruff 0 + mypy 129 文件 0 错 + 零游戏词 rg 0 命中）→ 待三款游戏真机实战闭环验收（腾讯斗地主 → 天天/腾讯象棋 → 五子棋客户端）与 ADR-013/014 转正`
 - **当前活跃分支**：`dev`（远程：`https://github.com/qianxi-00/LingPaw`）
-- **当前主航道（2026-12-22 `ADR-002` 正式修订）**：Windows 10/11 **通用桌面具身 AI 伙伴**（`core/` + `windows_desktop` + `acp_coding` + 全双工语音与 OpenPet/L2 双窗舞台）。《金铲铲之战》（`com.tencent.jkchess` / S19「棱彩音乐盛典」）已正式重构为可插拔游戏卡带（`cartridges/jcc_s19/`），离线与隔离门禁全绿，M4A 真机跑局待具备模拟器实机条件时随时可复验。
+- **当前主航道（2026-12-24 `ADR-013` + `ADR-014` + `v4.1.1` 校准）**：Windows 10/11 **纯通用零样本神经符号具身 AI 伙伴**（100% 零游戏词通用 OpenCV 网格/重叠条带抬起态/按钮 SoM + Apache-2.0 RapidOCR `roi`/`full` + 竖排角标旋转兜底、常驻 `Win32JobObject` 纯计算沙箱与自测准入 `~/.lingpaw/memory/skills/<slug>/analyzer.{py,json}`、真机校准超低时延快轨 `auto/kimi-k3.2-flash (low, 1 帧, 精简 6 工具)` + 等待窗只读强哈希 `IdlePonderer` `auto/kimi-k3.2-flash (medium)` + `TurnReadyIdleGate` 零空转、`<=6/s (160ms)` 限流与 `Ctrl+F12` `<50ms` 纯按键急停、四层本地记忆与右下角紧凑折叠桌宠）。`ADR-012` 已标记 `Superseded by ADR-013`，`cartridges/jcc_s19/` 冻结归档待通用 Agent 跑通金铲铲后再清理。
+
+---
+
+## 已完成（v4.1 神经符号提智与超低时延升级 Phase 0–4 全量工程落地与门禁验收，2026-12-24）
+
+- [x] **Phase 0 离线真机帧横评探针（`lingpaw/probes/v41_latency_iq_probe.py`，`24/24` 实测、0 物理点击、0 密钥泄漏）**：
+  - 复用 `task-4bc` 6 帧真实 `1400×855` 无损截图完成 `auto/deepseek-v4.1-flash` vs `auto/kimi-k3.2-flash` 矩阵横评（原始脱敏数据 `captures/v41_probe/benchmark.json`，汇总报告归档至 [`docs/research/reports/v41-latency-iq-benchmark.md`](../research/reports/v41-latency-iq-benchmark.md)）；
+  - **关键实证**：`auto/deepseek-v4.1-flash` 在本机网关仅 `reasoning_effort="none"` 稳定关思考（Mean **`1,857 ms`** / P50 **`1,921 ms`** / P90 `2,024 ms` / 决策质量 **`0.883`** / `0` 超时；`low` 档输出 `584–5,783` reasoning tok 且 `2/9` 触发 `45 s` 超时）；`auto/kimi-k3.2-flash` 在 `medium` 档以 `4,316 ms`（`12/12` HTTP 200、缓存命中 `41%–99%`）拿下两道高难局面满分 **`1.000`**；`1 帧 + 5 精简工具 + SoM/OCR` 立省 `38.3%–39.3%` prompt tokens 与 `64.2%` 图像字节，`14/14` 符号 `mark` `100%` 合法命中且彻底根治 `DB-02` 抬起反选（`step_29_raw.png` `4/4` 满分 `1.000`）。
+- [x] **Phase 1 通用视觉 Grounding 三件套（`core/vision_cache/scene_grounding.py` + `rapidocr-onnxruntime==1.4.4` Apache-2.0，零模型权重入库）**：
+  - 落地 `GridLatticeDetector`（`>=5×5` 均匀及分段中隙网格 `A1..O15` + HSV/LAB 2 类占有聚类）、`StripAndControlDetector`（重叠条带安全暴露中心 `S1..SN` + 多数抬起基线 `raised` 判定 + 按钮 `B1..BN` & `action_bar`）、`LocalOcrBridge`（懒加载单例、原子 `_last_cache`、128 项精确像素 ROI 裁剪 LRU 缓存与缺失平滑降级）、`SceneGrounder`（`detect_controls_only`/`control_signature` **`8.5–11.2 ms`**，`ocr_mode="full"|"roi"`）与 `render_som_frame`（`1280` 无留白标号图）；
+  - 5 帧真实 `task-4bc` 截图实测：纯 CV `28–32 ms`，热回合顺序 `ocr_mode="roi"` 总计 **`61.1–92.4 ms`**（较全图 `~450 ms` 提速 5×–14×，且 `step_08`/`step_10` 条带角标 `23/23`、`22/22` 补齐 `Q/J` 漏读）。
+- [x] **Phase 2 常驻 `Win32JobObject` 纯计算沙箱与自沉淀 Skill 算子（`core/compute/*` + `core/memory/{sanitizer,backend,local_store}.py`）**：
+  - 落地静态 AST 白名单 `ast_policy.py`（15 个纯计算 stdlib + `collections.abc`、`<=24,000` 字符、经红队 19 项实测拦截 `__subclasses__`/`getattr`/动态 `str.format`/`operator.methodcaller("format")`/3 参 `type()`/`type(cls)`/`make_dataclass`/`ForwardRef`/超大幂移位）、隔离常驻子进程 `worker_proc.py`（`python -I` 无密钥环境、净化 `__builtins__` + 只读模块代理、有界 stdout/异常/16KB JSON 返回、按 `code_sha256` 缓存编译模块）、`WarmComputeSandbox`（`Win32JobObject` `KILL_ON_JOB_CLOSE` + `256 MB` `JobMemoryLimit`，实测热调用 **P50 `0.183 ms` / P95 `0.334 ms`**、`StopSignal` 急停 **`2.20 ms` 零孤儿**）；
+  - 记忆层保持 `SOUL.md` 严格只读与 Windows 路径/ADS/保留名/symlink/junction 防御不变，扩展 `skills/<slug>/analyzer.{py,json}`（Token 级脱敏保 Python 语法，禁止 `write_doc` 绕过自测门禁直接激活）；`SkillAnalyzerRuntime` 实现 `save_and_verify`（100% 自测通过才落盘）、`<30 ms` 自动预跑注入 `[LOCAL_SKILL_ANALYSIS]`（`<=1200 chars`）、磁盘手工编辑 AST 复检热生效与连续 `>=2` 次错误标 `degraded` 自愈。
+- [x] **Phase 3 超低时延主循环、Turn-Ready 零空转门控、强哈希预思考与高速受控执行**：
+  - `config.py` / `.env.example`：锁定双模型，默认切至 `agent_model="auto/deepseek-v4.1-flash"`、`default_reasoning_effort_for_model()` 分流 `deepseek->"none"` / `kimi->"low"`、`agent_visual_history_frames=1`、`agent_ponder_model="auto/kimi-k3.2-flash"` + `medium`、`agent_ocr_mode="roi"` 及 v4.1 开关；
+  - `core/vision_cache/idle_gate.py` & `core/orchestrator/ponderer.py`：落地 `TurnReadyWaitSpec` / `run_turn_ready_wait`（本地 `<15 ms` 控件签名 + 振荡掩码落定唤醒，对手回合 0 LLM 空转，异常探针安全容错）与严格只读 `IdlePonderer`（仅 `wait_screen` 等待窗触发、强制 `scene_hash` + `15 s` TTL 防陈旧、`StopSignal` `<50 ms` 取消并清空旧便签防跨停机泄漏）；
+  - `core/runtime/transport.py`、`core/orchestrator/general_agent.py` & `cartridges/windows_desktop/live_runner.py`：`RollingActionRateLimiter` 默认修订为 **`<=6 / 1000 ms（>=160 ms）`**；`UnifiedGeneralAgent` 落地 `V41_SLIM_TOOLS`(6) / `V41_FULL_TOOLS`(16) 自动切换、`python_calc` / `skill_analyzer_save` 内环工具、`act(mark/grid/mark2/grid2)` 符号直点（未知标号 fail-closed 绝不落回 `(0,0)`）、移除 `_execute_act_batch_sync` 冗余逐击截屏、紧缩批内时序并输出全链路分阶段耗时（`capture/cv/ocr/skill/llm/exec/idle_wait/total_turn_ms`）；CLI 与 `/v2/control` 双入口完成预热装配与 `finally` `aclose()` 零孤儿回收。
+- [x] **v4.1.4 真机 `task-223` 复盘升级：全对局完整上下文记忆、博弈回合自适应 `medium`、对手揣牌推演与浮空文字章过滤（2026-12-24）**：
+  - **全对局无损上下文与事件流（`general_agent.py` + `ponderer.py`）**：为 `act`/`wait_screen` 新增 `board_obs` 客观局面记录字段写入 `PrefixLockedLedger` 与 `recent_history_tail`（容量 `6→30` 步、慢脑历史 `1400→3200` 字符、压缩阈值 `28→48` 步），确保整把 30–45 步对局从开头到终局完整记录对手动作与剩余计数不断档；
+  - **解除 29-token `low` 思考枷锁并植入对手揣牌/2–3 步推演（`general_agent.py` + `ponderer.py`）**：删去压扁思维链的 `ultra-concise` 限制，所有活跃博弈决策回合统一走自适应 `medium`（简单过牌仍自动仅用 10–30 tok 保持 `~4.6 s`，复杂局面自由展开 250–500 tok 深度推演，大厅/等待/结算维持 `low`），并在主脑与慢脑通用提示词补齐“读记数器 → 揣测对手手牌/威胁 → 向前推演 2–3 步（低余牌对手防直接跑完）”框架；
+  - **过滤浮空状态文字章误判按钮（`scene_grounding.py`）**：`detect_buttons` 增补实心内部填充率检查（`inner_fg_frac >= 0.70`），彻底剔除过牌后弹出的无边框「不出」浮空字样（`task-223` `step_13/15/26/30` 从误检 1 按钮降为 0，单局立省 ~30 秒无效点击并还给 `post_act_settle` 与慢脑完整等待窗口）。
+- [x] **v4.1.3 真机 `task-329` 深度复盘修复：关键步同步慢脑决策 + 条带智能连选防反选守卫（2026-12-24）**：
+  - **关键步同步慢脑升档（`general_agent.py` + `ponderer.py`）**：实测 `kimi medium`（`~5.2 s`）仅比 `low`（`~4.5 s`）慢 `0.7 s`，但开局首手/底牌增牌/残局拐点/报错后由旧滞后慢脑+快脑抢跑极易拆毁核心牌型（如 `444+333` 飞机）；现改为开局首次大结构步、条带数量增加（如拿底牌 `17→20`）、残局阈值（`<=8`/`<=5`）及校验失败后**同步直连 `reasoning_effort="medium"`** 深度定调并直接出招；同时后台 `IdlePonderer` 仅在 `post_act_settle`/`wait_screen` 触发并按 `source_strip_count` 自动淘汰旧手牌数过时战略（消灭 2 回合滞后误导）；
+  - **条带智能连选防反选状态收敛（`scene_grounding.py` + `general_agent.py`）**：`task-329` `step_31/32` 红像素实证（`red_px 3672→0`）锁定应用内置智能连选在点第一张时自动弹起第二张、导致第二击反选按回（`AA` 连败 4 次超时、`王炸` 误拆成单大王）；新增纯 CV `<12 ms` `detect_strip_only` 在同批后续 `S*` 点击前核查目标 `raised` 是否已达预期状态，已达则安全跳过且绝不跳过 `B*` 按钮；同步在 `~/.lingpaw/memory/skills/doudizhu/analyzer.py` 补全飞机/连对客观检测。
+- [x] **v4.1.2 真机胜局复盘升级：多模态战略快慢双脑、动作后自动落定与中文 Windows 沙箱 UTF-8 修复（基于 `task-5ff` 28 步胜局复盘，2026-12-24）**：
+  - **激活真战略慢脑（`ponderer.py` + `general_agent.py`）**：修复 `task-5ff` 慢脑 `0/28` 命中的两大根因（每步开头误调 `cancel_current()` 提前掐断在途慢脑 + 仅 `wait_screen` 触发且纯文本盲态），升级为带单帧高清图的多模态只读战略慢脑（`kimi medium`，`max_tokens=1600`），通过 `start_if_idle` 在里程碑/大变动/动作后等待窗非阻塞推演，并通过 `consume_or_reuse_strategy` 跨回合复用 `45 s` 战略定调（`tactical_hint` 仍严守 `scene_hash`、`StopSignal` `<50 ms` 全清）；
+  - **动作后自动落定与工具模式修正（`idle_gate.py` + `general_agent.py`）**：新增 `post_act_settle` + `static_fallback_s` 消灭出牌/炸弹动画过渡帧误判与盲猜坐标；`_select_tool_mode` 改为需同时存在操作栏与条带（或网格）才切 `slim`，解锁结算/大厅页记忆写入；收紧 `slim` 输出冗长并禁未验证 `SPACE`/同批重复点同一 `mark`；
+  - **修复中文 Windows 隔离沙箱 IPC 乱码（`worker_proc.py`）**：`python -I` 下 `sys.stdin/stdout` 改走 `buffer` 二进制 UTF-8 管道，彻底修复含中文场景/技能在 Windows GBK 控制台下 `JSONDecodeError` 故障；并在用户记忆目录 `~/.lingpaw/memory/skills/doudizhu/analyzer.py`（核心仓库外）落盘轻量事实核验辅助算子（`<1 ms`，仅盘点手牌/抬起态/合法性红线，战略仍交由快慢双脑自主发挥）及精简 `doudizhu-notes.md`。
+- [x] **v4.1.1 真机复盘热修（基于 `task-388` 49 步实机尸检的 6 项根因修复，2026-12-24）**：
+  - **快轨模型实证回切**：`task-388` 实证 `auto/deepseek-v4.1-flash (none)`（`0` reasoning tok）在动态博弈中会出现手牌张数幻觉、违规组合与误点非动作控件，故将默认前台快轨切回 `auto/kimi-k3.2-flash (low)`（热步 `~3.3 s`、`50–100` reasoning tok；保留 `deepseek-v4.1-flash` 显式切换自动分流 `none`），并收紧 `max_inner_tool_rounds=2`；
+  - **视觉 Grounding 三处加固（`scene_grounding.py`）**：① `_estimate_fundamental_pitch` 改为强峰整数约数步降 + 主下带优先 + 相位对齐缺口桥接，根治 `step_16`（5→20 项）与 `step_29/30` 次谐波碎切并保住 `4bc/step_29` 抬起态 `['S1','S2']`；② `detect_buttons` 绑定条带上沿范围过滤，彻底剔除上部状态气泡（`y≈380`）误判 `action_bar=True` 及底缘（`y≈907`）伪按钮；③ 新增 `_extract_vertical_strip_fallback_crops` 对低置信/空角标作 90° 逆时针旋转 ROI OCR，修复竖排角标截断为单字 `'J'`；
+  - **编排三处加固（`general_agent.py`）**：移除 `_FULL_MODE_GOAL_PATTERN` 解除 49/49 步锁死 `full` 工具集、新增连续 2 次 `target_occluded` 自动熔断（`stop_reason="target_window_occluded"`）消灭 13 步空转、并在 `inner_notes` 透出脱敏工具报错摘要；
+  - **全仓回归门禁全绿**：新增 4 条 `task-388` 真机帧/编排回归单测，Python `uv run --no-sync pytest -q` **`1253 passed, 1 warning in 72.87s`**、`ruff check .` 0 错、`mypy --strict lingpaw` **129 文件 0 错**、Electron `pnpm test` **`80 passed`**、零游戏词 `rg` **`RG_EXIT=1`（0 命中）**、`git diff --check` **exit 0**；同步修订 `ADR-014`。
+
+---
+
+## 已完成（v4.0-final Phase A.0 + Phase A + Phase B 全量工程落地与门禁验收，2026-12-24）
+
+- [x] **Owner 4 轮 `/grill-me` 对齐 + Claude Code `max` 独立复审闭环（6 P0 / 11 P1 / 9 P2）**：定稿 [`docs/plans/phase3-v4-general-agent-memory-stage-plan.md`](../plans/phase3-v4-general-agent-memory-stage-plan.md)（`v4.0-final`）、归档 [`handoffs/2026-12-24-v4.0-claude-review-and-final.md`](handoffs/2026-12-24-v4.0-claude-review-and-final.md)，并在 [`docs/adr/DECISIONS.md`](../adr/DECISIONS.md) 登记 `ADR-013 (Proposed)`（`Supersedes ADR-012; Amends ADR-007 / ADR-010 clause 4 / ADR-011 clause 1 & 4`）。
+- [x] **Phase A.0 真实网关实测探针（`lingpaw/probes/v4_gateway_probe.py`，6/6 HTTP 200 OK，0 物理点击）**：
+  - 实测锁定 `auto/kimi-k3.2-flash`（R2 缓存命中 **`84.85%`**、`3525 ms`）与 `auto/deepseek-v4.1-flash`（R2 缓存命中 **`92.62%`**、`2120 ms`）在 3 帧 + 14 tools + `reasoning_effort="medium"` + `max_tokens=4096` + 纯文本 `role:"tool"` + 临时 `user` `zoom_inspect` 高清图（全局 `0..1000` 刻度）下均 `200 OK`、无 `finish_reason="length"` 截断，且双模型均准确读出裁剪小字 `SYNC-32`；脱敏报告落盘 `captures/v4_probe/gateway_probe.json`。
+- [x] **Phase A 核心智力、四层伙伴记忆、联网/隔离浏览器、`Ctrl+F12` 纯按键急停与纯传输层**：
+  - **清理与纯传输层**：删除 `cartridges/doudizhu/`；将 `Win32JobObject` 抽至共享 `core/runtime/win32_job.py`（`acp_coding/job_object.py` 留垫片）；将 `mumu_probe`/`mumu_ipc` 迁回零游戏词权威路径 `drivers/mumu_{probe,ipc}.py`（`jcc_s19` 留 `sys.modules` 垫片）；新增 `core/runtime/transport.py`（`ScreenTransport` / `TransportFrame` / `RollingActionRateLimiter`）、`drivers/mumu_transport.py`（`MuMuEmulatorTransport`）与 `cartridges/windows_desktop/transport.py`（`WindowsDesktopTransport` + `SmartCursorSession` 智能光标礼让 + 拖拽急停直接回退起点 + UTF-16 `type_text`）。
+  - **四层本地伙伴记忆与自主联网**：落地 `core/memory/{backend,sanitizer,index,local_store}.py`（默认 `~/.lingpaw/memory/`、支持 `LINGPAW_MEMORY_DIR`、`SOUL.md` 严格只读防尾随空格/ADS/保留名/symlink/junction、SQLite WAL FTS5 `trigram` 短语转义 + 1–2 字 `LIKE` 兜底 + 损库重建、预留 `ExternalMemoryProxyAdapter`）与 `core/tools/web_research.py`（`MagpieMcpSearchClient` `2MiB` limit + `<50ms` JobObject 急停 + 可选 `AnySearchHttpClient` + `UntrustedWebSanitizer`）；落地 `cartridges/windows_desktop/browser_tool.py`（每会话临时隔离 Edge/Chrome `--user-data-dir` + 命令行校验 + `TaskScopeGrantManager` 会话级辅助 `(hwnd, pid)` 白名单 + 非阻塞 `<50ms` 急停清理）。
+  - **`Ctrl+F12` 急停与真钱硬停收窄**：`native_input_guard.py` 主热键切换为 `Ctrl+F12`（回退 `Ctrl+Alt+Pause`，双失败 fail-closed）；`PhysicalInputLeaseManager` 默认 `escalate_to_strict=False`（`manual` 不创建 `strict_guard` 线程与 `0.30s` 尾窗，彻底取消物理鼠标移动中断）；`safety_rules.py` 定义统一 `REAL_MONEY_PAYMENT_HARD_STOP_PATTERN` + `NEGATED_PAYMENT_MENTION_PATTERN` 并接入 `DesktopSafetyGuard.evaluate()` 与 `UnifiedGeneralAgent` 硬停（放行游戏内虚拟币“购买经验”，严拦 `立即购买`/`确认付款`/`收银台`/`¥`/`元`）。
+  - **统一强推理主脑、账本与配置**：`config.py`/`.env.example` 锁定 `ALLOWED_AGENT_MODELS`、`AliasChoices`、硬禁 `max`/`auto`、`any_search_api_key` 脱敏；`ledger.py` 放宽 `1200/1500` 字符、支持 2–3 最近帧与 `compact_strict`；新增 `core/orchestrator/general_agent.py`（`UnifiedGeneralAgent` 双层工具环 + `zoom_inspect` 全局刻度 + 4 轮外环收敛 + Pre-Compaction Flush + `<50ms` 跨线程取消在途 LLM）并接入 `live_runner.py`（`--transport desktop|mumu`、`try...finally` 完整资源回收）。
+- [x] **Phase B 右下角紧凑折叠桌宠与 `/v2/control` 非阻塞端到端联动**：
+  - `server/ws_server.py` & `core/runtime/v3_bootstrap.py`：v3 强制单一共享 `StopSignal` + 单一 `NativeInputGuard`（消除双守卫抢热键），`ws_server.main()` 切换至 `create_v3_app(..., manage_runtime_lifecycle=True)`；新增单任务槽 `GeneralAgentRunner`（非阻塞 `create_task` 保 `2.5s` 心跳与 `<50ms` STOP、`agent_busy` 并发拒入、`thought_pill<=80` / `cancel_reason<=120` 严格协议夹紧）。
+  - `apps/desktop-stage/`：默认锚定主屏工作区右下角（`148×164` 紧凑折叠、`no-drag` 点击展开区 + 独立拖拽柄），按所在屏 `workArea` 钉住右下角向左上展开至 `540×236` / `540×340` 并原子持久化 `~/.lingpaw/stage-prefs.json`；默认热键更新为 `Ctrl+F12`，新增 `grantTaskScope` IPC 并清除 `"jcc_standard"` 硬编码；保留双重 `setContentProtection(true)` 与沙箱红线。
+- [x] **全仓离线/隔离门禁 100% 通过（独立只读 Verifier 复核）**：
+  - `packages/brain` `uv run pytest -q` 连续双跑：**`1148 passed, 1 warning in 66.56s`** / **`1148 passed, 1 warning in 67.02s`**（零失败零抖动）；
+  - `uv run ruff check .`：**`All checks passed!`**；`uv run mypy --strict lingpaw`：**`Success: no issues found in 121 source files`**；
+  - 扩展零游戏词 `rg` 门禁（5 路径全存在校验通过）：**`RG_EXIT=1`（0 命中）**；`cartridges/doudizhu` 已删除（`False`）；源码密钥扫描 **`0 命中`**；
+  - `apps/desktop-stage` `pnpm test` 连续双跑：**`80 passed, 0 failed`**（`3.17s` / `3.06s`）+ hidden Electron smoke **`PASS`**；`git diff --check` **exit 0**。
+
+---
+
+## 已完成（v3.3-final · 通用桌面快慢双脑 Stage 0 实测校准与 Stage 1 落地，2026-12-24）
+
+闭环 Claude Code `max` 独立复核（4 P0 / 8 P1 / 6 P2，见 [`handoffs/2026-12-24-v3.2-claude-review-and-v3.3-final.md`](handoffs/2026-12-24-v3.2-claude-review-and-v3.3-final.md)）并升级实施方案至 [`docs/plans/phase2-v3-dual-brain-desktop-loop-plan.md`](../plans/phase2-v3-dual-brain-desktop-loop-plan.md)（`v3.3-final`），以 `ADR-010 (Proposed)` 为底座登记 [`ADR-011 (Proposed)`](../adr/DECISIONS.md)。
+
+- [x] **Stage 0 干净无损 PNG 实测校准（真实本地 Magpie `auto/kimi-k3.2-flash`，0 物理点击）**：
+  - 干净样本：`captures/v32_stage0/clean_live/`（`腾讯斗地主` `1400×855` 无红点 PNG 4 帧，离线往返 `0 px`、`oob=0`、缓存命中 `65.1%–70.0%`）与 `clean_synthetic/`（8 帧多宽高比精确真值 PNG）；
+  - 三档对比（32 次 VLM 调用 `32/32 200 OK`）：`1000_letterbox` `px_mean=112.38 px` / `954.0 tok`、`1280_letterbox` `px_mean=67.96 px` / `1339.0 tok`、**`1280_unpadded` 胜出锁定默认**（`desktop_canvas_size=1280`、`desktop_pad_to_square=False`：`l2_mean=0.98`、`px_mean=1.06 px`、`p95=2.24 px`、`small_text=100%`、`mean_tok=1011.5`，比 `1280_letterbox` 省 `24.5%` token；保留 `pad_to_square=True` 兼容选项）；
+  - 8 轮 `PrefixLockedLedger(auto_compact_header=False)` 实测结论 **`prefix_cache_active`**（T2–T8 命中 **`58.8%–68.8%`**，缓存块 `1536`→`1792`，`all_alternating_ok=True`、`all_prefix_unchanged=True`、`all_history_image_free=True`、`zero_cache_degraded=False`）。
+- [x] **Stage 1 核心实现与全仓门禁全绿**：完成 `ledger.py`（严格交替合并末尾 `user` + `extract_cached_tokens` 区分 `None`/`0`）、`idle_gate.py`（纯内存 `64×36` 双通道门控 + 5 类互斥双段差分）、`dual_brain.py`（严格只读 `AsyncStrategicAdvisor` + `TriggerSnapshot` + `20s`/`12s` TTL 丢弃 + 优先级 `3>2>1`）、`coord_canvas.py`、`capture.py`（`encode_jpeg=False`）、`pointer_fallback.py`（`stop_event` 可中断按压）、`live_runner.py`（`capture_lock`、`batch_state`+`abort_writes`、fail-closed 门禁+`dismiss_modal` 单击上限、`wait_until_change` 安全 deadline、选项 A `--takeover-mode manual|strict` 默认 `manual` + `heartbeat_timeout_s=35.0`、实时标题白名单、`blocked_duplicate_noop_batch`、`redact_text`）、`v32_stage0_eval.py`、`test_v3_dual_brain_loop.py`（54 条单测）及 `test_v3_windows_desktop.py` 1 个废弃 `pixel` 用例适配。
+  - **门禁实测**：`uv run pytest -q` 连续双跑 **`1026 passed, 1 warning in 66.17s`** / **`1026 passed, 1 warning in 63.54s`**；`uv run ruff check .` **`All checks passed!`**；`uv run mypy --strict lingpaw` **`Success: no issues found in 107 source files`**；扩展零游戏词扫描 **`RG_EXIT=1`（0 命中）**；`apps/desktop-stage` `pnpm test` **`75 passed, 0 failed in 3.59s`**；`git diff --check` **exit 0**。
 
 ---
 
@@ -113,7 +181,11 @@ Python + Electron 跨进程实连与双端门禁 100% 通过（Python `pytest` *
 
 ---
 
-## 下一步执行计划（多屏桌面真人实机补验与 `ADR-010` 转正）
+## 下一步执行计划（`v4.1` 全仓门禁已全绿 → 三款游戏真机渐进实战验收与 `ADR-013`/`ADR-014` 转正）
 
-1. **多屏异构 DPI 与真实桌面端到端验收**：在双屏异构 DPI（如 150%+100%）下开启 Edge / VS Code / Electron `overlay-l2` 复跑 `uv run python -m lingpaw.probes.uia_probe --live --iterations 15`，并由真人实测 L0–L3 预览确认卡、物理 `Esc`/键鼠接管与 L2 叠加层对齐；全部通过后将 `ADR-010` 升格为 `Accepted` 并清理 Wave 1C 兼容垫片。
-2. **（可选 / 待具备模拟器真机条件）金铲铲 `jcc_s19` 补验**：按既有 `m4_mechanics_smoke.py` 补跑 Step 2 物理冒烟与 Step 3 完整首局闭环。
+1. **三款游戏真机渐进实战闭环验收（零代码改动横向验证，审阅 `captures/live_desktop/<run_id>/review.md` 分阶段耗时与失误清单）**：
+   - **第一关（优先攻克）— 微信小程序《腾讯斗地主》**：实战 `>= 2` 局，验证常规步 `total_turn_ms <= 1.5 ~ 2.5 s`、`S*`/`B*` 符号直点与 `raised=True` 零反选、对手回合 `wait_screen` 空转 LLM 下降 `>= 80%`（目标 0）、自主自测沉淀 `~/.lingpaw/memory/skills/<slug>/analyzer.py` 及 `Ctrl+F12` `<50 ms` 无残留急停；
+   - **第二关（零改动横向验证）— 《天天象棋 / 腾讯象棋》**：验证 `GridLatticeDetector` `9×10` 交点、`LocalOcrBridge` 棋子识别与 `act(grid=...)` 0 偏移落子、`python_calc`/自建 `analyzer.py` 规则遵从；
+   - **第三关（零改动横向验证）— 五子棋客户端**：验证 `15×15` 交点与黑白子聚类、`act(grid="H8")` 0 偏移落子、自建 `analyzer.py` 攻防并在 `<= 1.5 ~ 2.5 s` 响应；
+   - 验收通过后归档脱敏报告并将 `ADR-013` / `ADR-014` 升格为 `Accepted`，按计划在通用 Agent 跑通金铲铲后清理冻结的 `cartridges/jcc_s19/`。
+2. **`V3-03` 独立微任务（可选并行）**：实测阿里云北京单 Key `/api-ws/v1/realtime` 对 `session.update` 携带 `tools` 的兼容性，补齐 `qwen_live.py` / `qwen_live_probe.py`。

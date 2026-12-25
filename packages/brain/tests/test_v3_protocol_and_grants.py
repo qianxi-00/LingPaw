@@ -355,7 +355,9 @@ def test_overlapping_leases_hold_strict_until_last_tail_expires() -> None:
         if mode == "manual":
             restored.set()
 
-    manager = PhysicalInputLeaseManager(StopSignal(), on_mode_change=transition)
+    manager = PhysicalInputLeaseManager(
+        StopSignal(), on_mode_change=transition, escalate_to_strict=True
+    )
     outer = manager.acquire()
     with manager.acquire() as inner:
         outer.release()
@@ -376,7 +378,9 @@ def test_overlapping_leases_hold_strict_until_last_tail_expires() -> None:
 def test_stop_preempts_lease_and_stale_release_cannot_disarm_new_lease() -> None:
     stop = StopSignal()
     transitions: list[str] = []
-    manager = PhysicalInputLeaseManager(stop, on_mode_change=transitions.append)
+    manager = PhysicalInputLeaseManager(
+        stop, on_mode_change=transitions.append, escalate_to_strict=True
+    )
     old = manager.acquire()
     stop.trigger_stop("key")
     assert not old.active and manager.effective_mode == "manual"
@@ -394,7 +398,9 @@ def test_stop_preempts_lease_and_stale_release_cannot_disarm_new_lease() -> None
 def test_lease_handle_cannot_be_entered_twice() -> None:
     stop = StopSignal()
     transitions: list[str] = []
-    manager = PhysicalInputLeaseManager(stop, on_mode_change=transitions.append)
+    manager = PhysicalInputLeaseManager(
+        stop, on_mode_change=transitions.append, escalate_to_strict=True
+    )
     with manager.acquire() as lease:
         with pytest.raises(RuntimeError, match="already entered"), lease:
             pytest.fail("Re-entering the same handle must not release the outer lease")
@@ -423,7 +429,9 @@ def test_strict_base_and_interruption_during_guard_activation() -> None:
         if mode == "strict":
             stop.trigger_stop("key")
 
-    manager = PhysicalInputLeaseManager(stop, on_mode_change=interrupt)
+    manager = PhysicalInputLeaseManager(
+        stop, on_mode_change=interrupt, escalate_to_strict=True
+    )
     with pytest.raises(InterruptedError):
         manager.acquire()
     assert manager.effective_mode == "manual"
@@ -534,7 +542,7 @@ async def test_cancelled_caller_leaves_no_approvable_request() -> None:
 async def test_stop_cleanup_serializes_with_reauthorization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    runtime = CoreSafetyRuntime()
+    runtime = CoreSafetyRuntime(escalate_to_strict=True)
     await runtime.start()
     paused = threading.Barrier(2, timeout=3)
     resume = threading.Barrier(2, timeout=3)
@@ -561,14 +569,14 @@ async def test_stop_cleanup_serializes_with_reauthorization(
                 assert stopped.result(timeout=3) < grant.session_counter
                 assert runtime.grant_manager.validate(grant.grant_id) and lease.active
                 assert runtime.heartbeat_watchdog.is_armed and runtime.input_guard.is_armed
-                assert runtime.strict_guard.is_armed
+                assert runtime.strict_guard is not None and runtime.strict_guard.is_armed
     finally:
         await runtime.stop()
 
 
 @pytest.mark.parametrize("mode", ["manual", "strict"])
 async def test_late_native_cleanup_cannot_disarm_next_lease(mode: str) -> None:
-    runtime = CoreSafetyRuntime(takeover_mode=mode)
+    runtime = CoreSafetyRuntime(takeover_mode=mode, escalate_to_strict=(mode == "manual"))
     await runtime.start()
     barrier = threading.Barrier(2, timeout=3)
 
@@ -577,21 +585,23 @@ async def test_late_native_cleanup_cannot_disarm_next_lease(mode: str) -> None:
         barrier.wait()
 
     try:
+        guard = runtime.strict_guard
+        assert guard is not None
         old = runtime.authorize("window_allowlist", "old", allowed_windows=("Editor",))
         old_lease = runtime.physical_input(old.grant_id, "Editor")
         runtime.stop_signal.register_callback(pause_before_native_return)
         with ThreadPoolExecutor(max_workers=1) as pool:
-            stopped = pool.submit(runtime.strict_guard.dispatch_key_down, 65, 1)
+            stopped = pool.submit(guard.dispatch_key_down, 65, 1)
             barrier.wait()
             runtime.stop_signal.unregister_callback(pause_before_native_return)
-            assert not old_lease.active and not runtime.strict_guard.is_armed
+            assert not old_lease.active and not guard.is_armed
             fresh = runtime.authorize("window_allowlist", "new", allowed_windows=("Editor",))
             with runtime.physical_input(fresh.grant_id, "Editor") as lease:
                 barrier.wait()
                 assert stopped.result(timeout=3) == "physical_key:0x41"
                 assert runtime.grant_manager.validate(fresh.grant_id) and lease.active
                 assert runtime.heartbeat_watchdog.is_armed and runtime.input_guard.is_armed
-                takeover = runtime.strict_guard.dispatch_mouse_relative(7, 0, 1)
+                takeover = guard.dispatch_mouse_relative(7, 0, 1)
                 assert takeover == "physical_mouse_move"
                 assert not lease.active
     finally:
@@ -600,12 +610,13 @@ async def test_late_native_cleanup_cannot_disarm_next_lease(mode: str) -> None:
 
 
 async def test_runtime_mouse_and_key_takeover_including_tail() -> None:
-    runtime = CoreSafetyRuntime()
+    runtime = CoreSafetyRuntime(escalate_to_strict=True)
     with pytest.raises(RuntimeError):
         runtime.authorize("single_match", "not started")
     await runtime.start()
     try:
         guard = runtime.strict_guard
+        assert guard is not None
         grant = runtime.authorize("window_allowlist", "work", allowed_windows=("Editor",))
         assert runtime.heartbeat_watchdog.is_armed and runtime.input_guard.is_armed
         assert guard.dispatch_key_down(65, 1) is None
@@ -628,7 +639,8 @@ async def test_runtime_mouse_and_key_takeover_including_tail() -> None:
         assert runtime.stop_signal.is_stopped and not guard.is_armed
     finally:
         await runtime.stop()
-    assert not runtime.input_guard.is_running and not runtime.strict_guard.is_running
+    assert not runtime.input_guard.is_running
+    assert runtime.strict_guard is not None and not runtime.strict_guard.is_running
 
 
 async def test_runtime_watchdog_revokes_scope_and_cancels_confirmations() -> None:
@@ -688,7 +700,10 @@ async def test_runtime_existing_executor_uses_session_and_single_match_scope() -
 
 def test_core_has_no_cartridge_specific_vocabulary() -> None:
     core = Path(__file__).resolve().parents[1] / "lingpaw" / "core"
-    forbidden = re.compile("jcc|hextech|satchel|carousel|金铲铲|海克斯", re.IGNORECASE)
+    forbidden = re.compile(
+        r"doudizhu|斗地主|地主|王炸|欢乐豆|jcc|hextech|satchel|carousel|金铲铲|海克斯",
+        re.IGNORECASE,
+    )
     sources = list(core.rglob("*.py"))
     assert sources
     assert not [path for path in sources if forbidden.search(path.read_text(encoding="utf-8"))]

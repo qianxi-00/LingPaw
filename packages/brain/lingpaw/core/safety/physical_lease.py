@@ -39,14 +39,22 @@ class PhysicalInputLease:
 
 
 class PhysicalInputLeaseManager:
-    """Serialize guard transitions. The hook must arm strict monitoring before returning."""
+    """Serialize physical input leases with session fencing and optional strict escalation.
+
+    In v4.0 manual mode (`takeover_mode="manual"`, `escalate_to_strict=False`), leases
+    enforce single-owner serialization, session/grant fencing, and instant stop
+    invalidation without flipping to strict mouse-move takeover or starting a tail timer.
+    When `takeover_mode="strict"` or `escalate_to_strict=True`, full strict takeover
+    escalation and the `>= 0.30s` settle tail remain active.
+    """
 
     def __init__(
         self,
         stop_signal: StopSignal,
         *,
-        on_mode_change: Callable[[TakeoverMode], None],
+        on_mode_change: Callable[[TakeoverMode], None] | None = None,
         takeover_mode: TakeoverMode = "manual",
+        escalate_to_strict: bool = False,
         tail_settle_s: float = MIN_TAIL_SETTLE_S,
         lifecycle_lock: threading.RLock | None = None,
     ) -> None:
@@ -57,6 +65,7 @@ class PhysicalInputLeaseManager:
         self._stop = stop_signal
         self._base = takeover_mode
         self._mode = takeover_mode
+        self._escalate_to_strict = bool(escalate_to_strict)
         self._change = on_mode_change
         self._tail_settle_s = tail_settle_s
         self._lock = lifecycle_lock if lifecycle_lock is not None else threading.RLock()
@@ -69,6 +78,11 @@ class PhysicalInputLeaseManager:
     def effective_mode(self) -> TakeoverMode:
         with self._lock:
             return self._mode
+
+    @property
+    def escalates_to_strict(self) -> bool:
+        """True when physical leases enforce strict takeover mode."""
+        return self._base == "strict" or self._escalate_to_strict
 
     def is_active(self, lease: PhysicalInputLease) -> bool:
         with self._lock:
@@ -87,8 +101,9 @@ class PhysicalInputLeaseManager:
                 self._leases.clear()
                 self._session = session
             self._cancel_timer()
-            if self._mode != "strict":
-                self._change("strict")
+            if self.escalates_to_strict and self._mode != "strict":
+                if self._change is not None:
+                    self._change("strict")
                 self._mode = "strict"
             if self._stop.is_stopped or session != self._stop.session_counter:
                 self._restore()
@@ -102,7 +117,7 @@ class PhysicalInputLeaseManager:
             if lease not in self._leases:
                 return
             self._leases.remove(lease)
-            if self._leases or self._base == "strict":
+            if self._leases or self._base == "strict" or not self._escalate_to_strict:
                 return
             self._timer = threading.Timer(self._tail_settle_s, self._finish_tail)
             self._timer.daemon = True
@@ -121,7 +136,8 @@ class PhysicalInputLeaseManager:
 
     def _restore(self) -> None:
         if self._mode != self._base:
-            self._change(self._base)
+            if self._change is not None:
+                self._change(self._base)
             self._mode = self._base
 
     def _on_stop(self, _reason: str, session: int) -> None:

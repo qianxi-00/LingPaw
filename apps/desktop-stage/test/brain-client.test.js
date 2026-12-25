@@ -16,6 +16,12 @@ const {
 } = require("../src/protocol");
 const { BrainClient, assertLoopbackWsUrl } = require("../src/brain-client");
 const {
+  COMPACT_WIDTH,
+  COMPACT_HEIGHT,
+  EXPANDED_WIDTH,
+  EXPANDED_HEIGHT,
+  CONFIRM_HEIGHT,
+  BOTTOM_RIGHT_MARGIN,
   BAR_WIDTH,
   BAR_HEIGHT,
   ALERT_HEIGHT,
@@ -399,17 +405,23 @@ test("BrainClient rejects state_update with unknown extra property", async () =>
   }
 });
 
-test("src/main.js enforces 640x108 bar, setContentProtection(true), and sandboxed webPreferences", () => {
-  assert.equal(BAR_WIDTH, 640);
-  assert.equal(BAR_HEIGHT, 108);
-  assert.equal(ALERT_HEIGHT, 200);
+test("src/main.js enforces 148x164 compact default, expanded aliases, setContentProtection(true), and sandboxed webPreferences", () => {
+  assert.equal(COMPACT_WIDTH, 148);
+  assert.equal(COMPACT_HEIGHT, 164);
+  assert.equal(EXPANDED_WIDTH, 540);
+  assert.equal(EXPANDED_HEIGHT, 236);
+  assert.equal(CONFIRM_HEIGHT, 340);
+  assert.equal(BOTTOM_RIGHT_MARGIN, 16);
+  assert.equal(BAR_WIDTH, EXPANDED_WIDTH);
+  assert.equal(BAR_HEIGHT, EXPANDED_HEIGHT);
+  assert.equal(ALERT_HEIGHT, CONFIRM_HEIGHT);
   assert.equal(WINDOW_WEB_PREFERENCES.contextIsolation, true);
   assert.equal(WINDOW_WEB_PREFERENCES.nodeIntegration, false);
   assert.equal(WINDOW_WEB_PREFERENCES.sandbox, true);
 
   const opts = buildWindowOptions();
-  assert.equal(opts.width, 640);
-  assert.equal(opts.height, 108);
+  assert.equal(opts.width, COMPACT_WIDTH);
+  assert.equal(opts.height, COMPACT_HEIGHT);
   assert.equal(opts.frame, false);
   assert.equal(opts.alwaysOnTop, true);
   assert.equal(opts.webPreferences.contextIsolation, true);
@@ -430,6 +442,8 @@ test("src/main.js enforces 640x108 bar, setContentProtection(true), and sandboxe
   createControlBarWindow(MockBrowserWindow);
   assert.ok(receivedOptions);
   assert.deepEqual(protectionCalls, [true]);
+  assert.equal(receivedOptions.width, COMPACT_WIDTH);
+  assert.equal(receivedOptions.height, COMPACT_HEIGHT);
   assert.equal(receivedOptions.webPreferences.contextIsolation, true);
   assert.equal(receivedOptions.webPreferences.nodeIntegration, false);
   assert.equal(receivedOptions.webPreferences.sandbox, true);
@@ -451,7 +465,8 @@ test("src/renderer.js normalizes hard_stopped/HardStopped and formats takeover m
   assert.equal(isHardStoppedPhase("Stopped"), false);
   assert.equal(isHardStoppedPhase(null), false);
 
-  assert.equal(formatTakeoverMode("manual").text, "MANUAL [Ctrl+Shift+F12]");
+  assert.equal(formatTakeoverMode("manual").text, "MANUAL [Ctrl+F12]");
+  assert.equal(formatTakeoverMode("manual", null).text, "MANUAL [Ctrl+F12]");
   assert.equal(
     formatTakeoverMode("manual", "Ctrl+Alt+Pause").text,
     "MANUAL [Ctrl+Alt+Pause]"

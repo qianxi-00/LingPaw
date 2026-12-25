@@ -8,89 +8,358 @@
   <style>
     * { box-sizing: border-box; margin: 0; }
     [hidden] { display: none !important; }
-    body { color: #f1f5ff; font: 12px "Segoe UI", "Microsoft YaHei", sans-serif; overflow: hidden; user-select: none; }
-    .bar, dialog { border: 1px solid #40516a; border-radius: 15px; background: linear-gradient(125deg,#1b2c42,#101822 72%); }
-    .bar { display: flex; align-items: center; gap: 8px; height: 108px; padding: 8px 10px; -webkit-app-region: drag; }
-    .pet { width: 82px; height: 89px; flex: none; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: transparent; }
+    body {
+      color: #f1f5ff;
+      font: 12px "Segoe UI", "Microsoft YaHei", sans-serif;
+      user-select: none;
+      display: flex;
+      flex-direction: column;
+    }
+    .stage-frame, dialog {
+      border: 1px solid #40516a;
+      border-radius: 15px;
+      background: linear-gradient(135deg, #1b2c42f2, #101822f5 72%);
+    }
+    .stage-frame {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .main-row {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      align-items: stretch;
+    }
+    body.has-alert .main-row {
+      flex: none;
+      height: 234px;
+    }
+    .control-panel {
+      display: none;
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      padding: 8px 10px 8px 12px;
+      border-right: 1px solid #2a3c54;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    body.mode-expanded .control-panel,
+    body.has-alert .control-panel {
+      display: flex;
+    }
+    @media (max-width: 260px) {
+      .control-panel { display: none !important; }
+      .pet-dock { width: 100% !important; }
+    }
+    .pet-dock {
+      width: 148px;
+      flex: none;
+      display: flex;
+      flex-direction: column;
+      padding: 6px 8px 7px;
+      gap: 4px;
+      min-height: 0;
+    }
+    body.mode-compact .pet-dock {
+      width: 100%;
+    }
+    .drag-handle {
+      -webkit-app-region: drag;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      height: 20px;
+      flex: none;
+      cursor: move;
+    }
+    .drag-grip {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 700;
+      color: #c9def8;
+      letter-spacing: 0.2px;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+    .drag-grip::after {
+      content: "⋮⋮";
+      margin-left: auto;
+      color: #6b819e;
+      font-size: 10px;
+      letter-spacing: -1px;
+    }
+    .panel-header {
+      -webkit-app-region: drag;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      height: 24px;
+    }
+    .compact-bubble {
+      -webkit-app-region: no-drag;
+      background: #0c121dcc;
+      border: 1px solid #354561;
+      border-radius: 10px;
+      height: 22px;
+      padding: 0 7px;
+      display: flex;
+      align-items: center;
+      cursor: pointer;
+      flex: none;
+    }
+    body.mode-expanded .compact-bubble,
+    body.has-alert .compact-bubble {
+      display: none;
+    }
+    .compact-bubble.bubble-error,
+    .compact-bubble.bubble-stopped {
+      border-color: #a64154;
+      color: #ffabae;
+    }
+    .compact-thought {
+      font-size: 10.5px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      width: 100%;
+    }
+    .pet-trigger {
+      -webkit-app-region: no-drag;
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 10px;
+      cursor: pointer;
+      transition: background 140ms ease, transform 140ms ease;
+      padding: 2px;
+    }
+    .pet-trigger:hover {
+      background: #24375066;
+    }
+    .pet-trigger:active {
+      transform: scale(0.97);
+    }
+    .pet-trigger:focus-visible {
+      outline: 2px solid #72e9c3;
+      outline-offset: -2px;
+    }
+    .pet {
+      width: 78px;
+      height: 78px;
+      flex: none;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    body.mode-expanded .pet,
+    body.has-alert .pet {
+      width: 96px;
+      height: 104px;
+    }
     .pet > * { width: 100%; height: 100%; object-fit: contain; }
-    main { flex: 1; display: grid; gap: 5px; min-width: 0; }
-    header, form, .pill-row, .actions, .alert-banner.visible { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .pet-actions {
+      -webkit-app-region: no-drag;
+      display: flex;
+      gap: 4px;
+      flex: none;
+    }
+    .icon-btn {
+      -webkit-app-region: no-drag;
+      padding: 1px 6px;
+      font-size: 11px;
+      line-height: 16px;
+      border-radius: 6px;
+      background: #22344d;
+      border: 1px solid #415875;
+    }
+    .row, .pill-row, .actions, .alert-banner.visible {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .command-form {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-width: 0;
+    }
     .dot { width: 8px; height: 8px; background: #778699; border-radius: 50%; flex: none; }
     .connected { background: #55e5ac; box-shadow: 0 0 9px #34d39999; }
-    .stopped { background: #ff5166; }
-    .badge, #batch-badge { font-size: 11px; padding: 3px 6px; border-radius: 6px; color: #a7c5e7; background: #24344b; }
+    .stopped { background: #ff5166; box-shadow: 0 0 8px #ff516699; }
+    .badge, #batch-badge { font-size: 11px; padding: 2px 6px; border-radius: 6px; color: #a7c5e7; background: #24344b; }
     .badge-mode-manual { color: #ffc177; }
     .badge-grant-on, .badge-mode-strict { color: #72e9c3; }
     .badge, .thought-text, #batch-badge { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
-    #mode-badge { flex: none; max-width: 185px; }
-    #phase-badge { max-width: 102px; }
-    .pill-row { background: #0c121dbb; border: 1px solid #354561; border-radius: 15px; height: 25px; padding: 0 10px; }
-    #batch-badge { color: #bcadff; max-width: 40%; }
+    #mode-badge { flex: none; max-width: 150px; }
+    #phase-badge { max-width: 92px; }
+    .pill-row {
+      background: #0c121dbb;
+      border: 1px solid #354561;
+      border-radius: 12px;
+      height: 26px;
+      padding: 0 9px;
+      -webkit-app-region: no-drag;
+    }
+    #batch-badge { color: #bcadff; max-width: 42%; }
     .thought-text { flex: 1; }
     .muted { color: #9caec5; }
     .danger, .pill-error, .pill-stopped { color: #ffabae; border-color: #a64154; }
-    button, input, select { -webkit-app-region: no-drag; color: inherit; font: inherit; border: 1px solid #455a76; padding: 4px 9px; border-radius: 7px; background: #273953; }
+    button, input, select {
+      -webkit-app-region: no-drag;
+      color: inherit;
+      font: inherit;
+      border: 1px solid #455a76;
+      padding: 4px 8px;
+      border-radius: 7px;
+      background: #273953;
+    }
     button, select { cursor: pointer; flex: none; font-weight: 600; }
-    button:disabled, select:disabled { opacity: .55; cursor: default; }
-    button:hover:enabled { filter: brightness(1.25); }
-    .stop { margin-left: auto; font-weight: 800; background: #c62039; border-color: #ff7182; padding: 5px 13px; }
+    button:disabled, select:disabled, input:disabled { opacity: .55; cursor: default; }
+    button:hover:enabled { filter: brightness(1.22); }
+    .stop {
+      -webkit-app-region: no-drag;
+      font-weight: 800;
+      background: #c62039;
+      border-color: #ff7182;
+      padding: 4px 10px;
+      letter-spacing: 0.6px;
+    }
+    .pet-actions .stop,
+    .pet-actions .restart {
+      width: 100%;
+      border-radius: 999px;
+      padding: 3px 10px;
+      font-size: 11px;
+    }
+    .restart,
+    .btn-resume-grant {
+      -webkit-app-region: no-drag;
+      font-weight: 800;
+      background: #0d7a5f;
+      border-color: #4ee3b5;
+      color: #ecfff8;
+    }
+    #btn-capture-protect[aria-pressed="false"] {
+      background: #1a4b6e;
+      border-color: #63b8f2;
+    }
     input { flex: 1; background: #111c2a; min-width: 0; user-select: text; }
     #mic[aria-pressed="true"], #allow { background: #036c5c; border-color: #37c49c; }
-    .alert-banner { background: #372a14; border-radius: 10px; height: 92px; display: none; padding: 10px 14px; justify-content: space-between; }
-    .hard-stopped { background: #461820; }
+    #btn-collapse { margin-left: auto; }
+    .alert-banner {
+      -webkit-app-region: no-drag;
+      background: #372a14;
+      border-top: 1px solid #6b5224;
+      height: 104px;
+      flex: none;
+      display: none;
+      padding: 10px 12px;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .hard-stopped { background: #461820; border-top-color: #a64154; }
     .alert-copy, .details { overflow: auto; max-height: 100%; overflow-wrap: anywhere; }
-    #manual-reset-tag { flex: none; }
-    dialog { color: inherit; width: 100%; max-width: 100%; height: 100%; max-height: 100%; padding: 18px; }
-    dialog[open] { display: flex; flex-direction: column; gap: 12px; }
+    #manual-reset-tag { flex: none; font-weight: 600; color: #ffabae; }
+    dialog { color: inherit; width: 100%; max-width: 100%; height: 100%; max-height: 100%; padding: 16px; }
+    dialog[open] { display: flex; flex-direction: column; gap: 10px; }
     dialog::backdrop { background: #0e1926; }
-    h2 { display: flex; justify-content: space-between; font-size: 16px; color: #ffce8e; }
-    .details { flex: 1; line-height: 1.6; font-size: 13px; user-select: text; }
-    .details p { margin-bottom: 7px; white-space: pre-wrap; }
+    h2 { display: flex; justify-content: space-between; font-size: 15px; color: #ffce8e; }
+    .details { flex: 1; line-height: 1.55; font-size: 12.5px; user-select: text; }
+    .details p { margin-bottom: 6px; white-space: pre-wrap; }
     #risk { color: #ffabae; }
     #roi { color: #a7c5e7; }
-    .actions button { padding: 7px 14px; }
+    .actions { -webkit-app-region: no-drag; }
+    .actions button { padding: 6px 12px; }
+    .actions .stop { margin-left: auto; }
   </style>
 </head>
-<body>
-  <div class="bar">
-    <div class="pet">
-      <div id="pet-placeholder">
-        <svg viewBox="0 0 82 89" role="img" aria-label="灵爪">
-          <ellipse cx="41" cy="77" rx="30" ry="5" fill="#0d1522" />
-          <path fill="#8adacc" d="M13 41 15 12Q17 8 21 11L34 21H50L65 10Q70 9 70 17L69 43Q76 70 43 76Q6 74 13 41Z" />
-          <path fill="#20324b" d="M18 45Q18 30 42 30T66 45Q66 60 42 60T18 45" />
-          <path stroke="#e4fff8" stroke-width="4" stroke-linecap="round" d="M31 42V47M52 42V47" />
-          <path fill="none" stroke="#fcc883" stroke-width="2" stroke-linecap="round" d="M38 49Q41 53 45 49" />
-          <ellipse cx="29" cy="72" rx="9" ry="6" fill="#cff8eb" /><ellipse cx="54" cy="72" rx="9" ry="6" fill="#cff8eb" />
-        </svg>
-      </div>
-      <img id="pet-sprite" alt="灵爪" hidden />
-      <canvas id="pet-gaze" width="192" height="208" hidden></canvas>
+<body class="mode-compact">
+  <div class="stage-frame">
+    <div class="main-row">
+      <section class="control-panel" id="control-panel" aria-label="控制面板">
+        <header class="panel-header">
+          <strong>LingPaw</strong>
+          <span class="badge" id="phase-badge">离线</span>
+          <span class="badge" id="grant-badge">未授权</span>
+          <span class="badge" id="mode-badge">MODE --</span>
+        </header>
+        <div class="pill-row" id="pill-row" role="status">
+          <span id="batch-badge" hidden></span>
+          <span class="thought-text muted" id="thought-text">等待连接 Brain</span>
+        </div>
+        <div class="row grant-row">
+          <input id="scope-window" aria-label="目标窗口白名单" placeholder="窗口标题白名单（留空为通用会话授权）" maxlength="512" autocomplete="off" disabled />
+          <button type="button" id="btn-grant" disabled>授权会话</button>
+        </div>
+        <form id="command" class="command-form">
+          <div class="row">
+            <input id="text" aria-label="文字指令" placeholder="输入任务目标，回车发送" maxlength="4096" autocomplete="off" disabled />
+            <button id="submit-text" disabled>发送</button>
+          </div>
+          <div class="row">
+            <select id="level" aria-label="具身等级" disabled>
+              <option value="L0">L0 休眠</option>
+              <option value="L1">L1 观察</option>
+              <option value="L2">L2 标注</option>
+              <option value="L3">L3 执行</option>
+            </select>
+            <button type="button" id="mic" aria-pressed="false" disabled>麦克风关</button>
+            <button type="button" id="btn-capture-protect" aria-pressed="true" title="切换是否允许截屏软件拍摄桌宠">防截屏开</button>
+            <button type="button" id="btn-collapse">收起</button>
+          </div>
+        </form>
+      </section>
+      <aside class="pet-dock" aria-label="灵爪桌宠">
+        <div class="drag-handle" id="drag-handle" title="按住此处拖拽位置">
+          <span class="dot" id="conn-dot"></span>
+          <span class="drag-grip">灵爪</span>
+          <button type="button" class="icon-btn" id="btn-toggle" aria-expanded="false" aria-label="展开控制面板" title="展开/收起">◀</button>
+        </div>
+        <div class="compact-bubble" id="compact-bubble" role="status" title="点击展开详情">
+          <span class="compact-thought muted" id="compact-thought">等待连接</span>
+        </div>
+        <div id="pet-toggle" class="pet-trigger" role="button" tabindex="0" aria-expanded="false" aria-label="点击灵爪展开或收起控制面板">
+          <div class="pet">
+            <div id="pet-placeholder">
+              <svg viewBox="0 0 82 89" role="img" aria-label="灵爪">
+                <ellipse cx="41" cy="77" rx="30" ry="5" fill="#0d1522" />
+                <path fill="#8adacc" d="M13 41 15 12Q17 8 21 11L34 21H50L65 10Q70 9 70 17L69 43Q76 70 43 76Q6 74 13 41Z" />
+                <path fill="#20324b" d="M18 45Q18 30 42 30T66 45Q66 60 42 60T18 45" />
+                <path stroke="#e4fff8" stroke-width="4" stroke-linecap="round" d="M31 42V47M52 42V47" />
+                <path fill="none" stroke="#fcc883" stroke-width="2" stroke-linecap="round" d="M38 49Q41 53 45 49" />
+                <ellipse cx="29" cy="72" rx="9" ry="6" fill="#cff8eb" /><ellipse cx="54" cy="72" rx="9" ry="6" fill="#cff8eb" />
+              </svg>
+            </div>
+            <img id="pet-sprite" alt="灵爪" hidden />
+            <canvas id="pet-gaze" width="192" height="208" hidden></canvas>
+          </div>
+        </div>
+        <div class="pet-actions">
+          <button type="button" class="stop" id="btn-stop">STOP</button>
+          <button type="button" class="restart" id="btn-restart" hidden>重新启动</button>
+        </div>
+      </aside>
     </div>
-    <main>
-      <header>
-        <span class="dot" id="conn-dot"></span><strong>LingPaw</strong>
-        <span class="badge" id="phase-badge">离线</span><span class="badge" id="grant-badge">未授权</span>
-        <span class="badge" id="mode-badge">MODE --</span>
-        <button id="btn-grant" disabled>授权一局</button><button class="stop" id="btn-stop">STOP</button>
-      </header>
-      <div class="pill-row" id="pill-row" role="status">
-        <span id="batch-badge" hidden></span><span class="thought-text muted" id="thought-text">等待连接 Brain</span>
-      </div>
-      <form id="command">
-        <select id="level" aria-label="具身等级" disabled>
-          <option value="L0">L0 休眠</option><option value="L1">L1 观察</option>
-          <option value="L2">L2 标注</option><option value="L3">L3 执行</option>
-        </select>
-        <input id="text" aria-label="文字指令" placeholder="输入指令，回车发送" maxlength="4096" autocomplete="off" disabled />
-        <button id="submit-text" disabled>发送</button>
-        <button type="button" id="mic" aria-pressed="false" disabled>麦克风关</button>
-      </form>
-    </main>
-  </div>
-  <div class="alert-banner" id="alert-banner" role="alert">
-    <div class="alert-copy"><strong id="alert-title"></strong><div id="alert-desc"></div></div>
-    <button id="btn-resume">恢复继续</button><span id="manual-reset-tag" hidden>需人工复核重置</span>
+    <div class="alert-banner" id="alert-banner" role="alert">
+      <div class="alert-copy"><strong id="alert-title"></strong><div id="alert-desc"></div></div>
+      <button type="button" id="btn-resume">恢复继续</button>
+      <span id="manual-reset-tag" hidden>需人工复核重置</span>
+    </div>
   </div>
   <dialog id="preview" aria-labelledby="preview-title">
     <h2 id="preview-title">高风险操作 · 请核对后确认 <span id="countdown"></span></h2>
@@ -99,9 +368,9 @@
       <strong>风险原因</strong><p id="risk"></p><p id="roi"></p>
     </div>
     <div class="actions">
-      <button id="deny" autofocus>拒绝 · Ctrl + Backspace</button>
-      <button id="allow">允许本次 · Ctrl + Enter</button>
-      <button class="stop" id="preview-stop">STOP</button>
+      <button type="button" id="deny" autofocus>拒绝 · Ctrl + Backspace</button>
+      <button type="button" id="allow">允许本次 · Ctrl + Enter</button>
+      <button type="button" class="stop" id="preview-stop">STOP</button>
     </div>
   </dialog>
   <script src="./audio-bridge.js"></script>

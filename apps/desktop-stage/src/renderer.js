@@ -1,5 +1,8 @@
 "use strict";
 
+const DEFAULT_ESCAPE_HOTKEY = "Ctrl+F12";
+const DEFAULT_SESSION_GRANT_LABEL = "session_authorized";
+
 function isHardStoppedPhase(value) {
   if (typeof value !== "string") return false;
   return value.trim().toLowerCase().replace(/[\s_-]+/g, "") === "hardstopped";
@@ -7,7 +10,7 @@ function isHardStoppedPhase(value) {
 
 function formatTakeoverMode(mode, escapeHotkey) {
   if (mode === "manual") {
-    let label = "Ctrl+Shift+F12";
+    let label = DEFAULT_ESCAPE_HOTKEY;
     if (typeof escapeHotkey === "string") {
       const trimmed = escapeHotkey.trim();
       label = trimmed ? trimmed : "STOP BTN";
@@ -44,6 +47,7 @@ function formatPillState(state, lastActionText = "") {
     return {
       rowClass: "pill-row pill-error",
       textClass: "thought-text danger",
+      bubbleClass: "compact-bubble bubble-error",
       batchText: "",
       text: `状态异常: ${state.error}`,
     };
@@ -53,6 +57,7 @@ function formatPillState(state, lastActionText = "") {
     return {
       rowClass: "pill-row pill-stopped",
       textClass: "thought-text danger",
+      bubbleClass: "compact-bubble bubble-stopped",
       batchText: "",
       text: `已急停 (${reason}) · Session #${state.session_counter || 0}`,
     };
@@ -61,6 +66,7 @@ function formatPillState(state, lastActionText = "") {
     return {
       rowClass: "pill-row",
       textClass: "thought-text",
+      bubbleClass: "compact-bubble",
       batchText,
       text: thoughtText || "执行批次中...",
     };
@@ -69,6 +75,7 @@ function formatPillState(state, lastActionText = "") {
     return {
       rowClass: "pill-row",
       textClass: "thought-text muted",
+      bubbleClass: "compact-bubble",
       batchText: "",
       text: `Session #${(state && state.session_counter) || 0} · ${lastActionText}`,
     };
@@ -77,13 +84,15 @@ function formatPillState(state, lastActionText = "") {
     return {
       rowClass: "pill-row",
       textClass: "thought-text muted",
+      bubbleClass: "compact-bubble",
       batchText: "",
-      text: `已连接 Brain · Session #${state.session_counter || 0} · 等待回合观测`,
+      text: `已连接 Brain · Session #${state.session_counter || 0} · 等待任务指令`,
     };
   }
   return {
     rowClass: "pill-row",
     textClass: "thought-text muted",
+    bubbleClass: "compact-bubble",
     batchText: "",
     text: "等待连接 Brain (127.0.0.1:8765)",
   };
@@ -101,8 +110,16 @@ function initStageRenderer() {
   const pillRow = document.getElementById("pill-row");
   const batchBadge = document.getElementById("batch-badge");
   const thoughtText = document.getElementById("thought-text");
+  const compactBubble = document.getElementById("compact-bubble");
+  const compactThought = document.getElementById("compact-thought");
+  const petToggle = document.getElementById("pet-toggle");
+  const btnToggle = document.getElementById("btn-toggle");
+  const btnCollapse = document.getElementById("btn-collapse");
+  const scopeWindow = document.getElementById("scope-window");
   const btnGrant = document.getElementById("btn-grant");
   const btnStop = document.getElementById("btn-stop");
+  const btnRestart = document.getElementById("btn-restart");
+  const btnCaptureProtect = document.getElementById("btn-capture-protect");
   const alertBanner = document.getElementById("alert-banner");
   const alertTitle = document.getElementById("alert-title");
   const alertDesc = document.getElementById("alert-desc");
@@ -118,6 +135,34 @@ function initStageRenderer() {
   let lastActionText = "";
   let countdown;
   let startingMic = false;
+  let stageExpanded = false;
+  let hasActiveAlert = false;
+  let hasActiveConfirm = false;
+
+  function syncStageMode() {
+    const panelOpen = stageExpanded || hasActiveAlert;
+    document.body.classList.toggle("mode-expanded", panelOpen);
+    document.body.classList.toggle("mode-compact", !panelOpen);
+    document.body.classList.toggle("has-alert", hasActiveAlert);
+    document.body.classList.toggle("has-confirm", hasActiveConfirm);
+    if (petToggle) petToggle.setAttribute("aria-expanded", String(panelOpen));
+    if (btnToggle) {
+      btnToggle.setAttribute("aria-expanded", String(panelOpen));
+      btnToggle.textContent = panelOpen ? "▶" : "◀";
+      btnToggle.setAttribute("aria-label", panelOpen ? "收起控制面板" : "展开控制面板");
+    }
+  }
+
+  async function setExpanded(nextExpanded) {
+    const normalized = Boolean(nextExpanded);
+    if (normalized === stageExpanded) return;
+    stageExpanded = normalized;
+    syncStageMode();
+    if (typeof api.setStageExpanded === "function") {
+      const res = await api.setStageExpanded(stageExpanded);
+      if (res && !res.ok) reportError(res.error);
+    }
+  }
 
   function applyPill(pill) {
     pillRow.className = pill.rowClass;
@@ -130,7 +175,14 @@ function initStageRenderer() {
     }
     thoughtText.className = pill.textClass;
     thoughtText.textContent = pill.text;
-    thoughtText.title = pill.batchText ? `${pill.batchText} ${pill.text}` : pill.text;
+    const fullText = pill.batchText ? `${pill.batchText} ${pill.text}` : pill.text;
+    thoughtText.title = fullText;
+    if (compactBubble && compactThought) {
+      compactBubble.className = pill.bubbleClass || "compact-bubble";
+      compactThought.className = pill.textClass.includes("muted") ? "compact-thought muted" : "compact-thought";
+      compactThought.textContent = fullText;
+      compactThought.title = fullText;
+    }
   }
 
   function renderState(state) {
@@ -163,8 +215,28 @@ function initStageRenderer() {
     modeBadge.textContent = modeInfo.text;
     modeBadge.className = modeInfo.className;
 
-    btnGrant.disabled =
-      !state.connected || Boolean(state.grant_active) || state.is_stopped || hardStopped;
+    const isStopped = Boolean(state.is_stopped || hardStopped);
+    const grantDisabled = !state.connected || Boolean(state.grant_active);
+    btnGrant.disabled = grantDisabled;
+    if (scopeWindow) scopeWindow.disabled = grantDisabled;
+    btnGrant.classList.toggle("btn-resume-grant", !grantDisabled && isStopped);
+    btnGrant.textContent = hardStopped
+      ? "复核重置并授权"
+      : state.is_stopped
+        ? "重新授权"
+        : "授权会话";
+
+    if (btnRestart) {
+      const showRestart = Boolean(state.connected && isStopped);
+      btnRestart.hidden = !showRestart;
+      btnStop.hidden = showRestart;
+    }
+
+    if (btnCaptureProtect && typeof state.captureProtected === "boolean") {
+      btnCaptureProtect.setAttribute("aria-pressed", String(state.captureProtected));
+      btnCaptureProtect.textContent = state.captureProtected ? "防截屏开" : "可截图";
+    }
+
     level.value = state.embodiment_level;
     level.disabled = text.disabled = document.getElementById("submit-text").disabled = !state.connected;
     mic.disabled = !state.connected || !state.audioReady || startingMic;
@@ -174,6 +246,8 @@ function initStageRenderer() {
   }
 
   function renderAlert(alert) {
+    hasActiveAlert = Boolean(alert);
+    syncStageMode();
     if (!alert) {
       alertBanner.className = "alert-banner";
       return;
@@ -197,23 +271,86 @@ function initStageRenderer() {
     manualResetTag.hidden = !isHardStopped;
   }
 
-  btnGrant.addEventListener("click", async () => {
+  if (petToggle) {
+    petToggle.addEventListener("click", () => setExpanded(!stageExpanded));
+    petToggle.addEventListener("keydown", event => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        setExpanded(!stageExpanded);
+      }
+    });
+  }
+  if (btnToggle) {
+    btnToggle.addEventListener("click", () => setExpanded(!stageExpanded));
+  }
+  if (btnCollapse) {
+    btnCollapse.addEventListener("click", () => setExpanded(false));
+  }
+  if (compactBubble) {
+    compactBubble.addEventListener("click", () => setExpanded(true));
+  }
+
+  async function requestAuthorization() {
     btnGrant.disabled = true;
-    const res = await api.grantSingleMatch("jcc_standard");
+    const rawWindows = scopeWindow ? scopeWindow.value : "";
+    const allowedWindows = rawWindows
+      .split(/[,;\r\n]+/)
+      .map(item => item.trim())
+      .filter(Boolean);
+    const res =
+      allowedWindows.length > 0 && typeof api.grantTaskScope === "function"
+        ? await api.grantTaskScope({
+            policy: "window_allowlist",
+            label: DEFAULT_SESSION_GRANT_LABEL,
+            allowed_windows: [...new Set(allowedWindows)],
+          })
+        : await api.grantSingleMatch(DEFAULT_SESSION_GRANT_LABEL);
     if (!res || !res.ok) {
       applyPill({
         rowClass: "pill-row pill-error",
         textClass: "thought-text danger",
+        bubbleClass: "compact-bubble bubble-error",
         batchText: "",
         text: `授权失败: ${(res && res.error) || "unknown"}`,
       });
       btnGrant.disabled = false;
+      return false;
     }
+    return true;
+  }
+
+  btnGrant.addEventListener("click", () => {
+    void requestAuthorization();
   });
 
   btnStop.addEventListener("click", () => {
     api.emergencyStop("stage_stop_button");
   });
+
+  if (btnRestart) {
+    btnRestart.addEventListener("click", async () => {
+      const hardStopped = Boolean(latestState && isHardStoppedPhase(latestState.phase));
+      const hasWindowScope = Boolean(scopeWindow && scopeWindow.value.trim());
+      await setExpanded(true);
+      if (!hardStopped && hasWindowScope && latestState && latestState.connected && !latestState.grant_active) {
+        await requestAuthorization();
+        text.focus();
+      } else if (scopeWindow && !scopeWindow.disabled) {
+        scopeWindow.focus();
+      } else if (!btnGrant.disabled) {
+        btnGrant.focus();
+      }
+    });
+  }
+
+  if (btnCaptureProtect) {
+    btnCaptureProtect.addEventListener("click", async () => {
+      if (typeof api.setCaptureProtection !== "function") return;
+      const current = btnCaptureProtect.getAttribute("aria-pressed") !== "false";
+      const res = await api.setCaptureProtection(!current);
+      if (res && !res.ok) reportError(res.error);
+    });
+  }
 
   btnResume.addEventListener("click", async () => {
     const res = await api.resumeFromPause("operator_confirmed");
@@ -221,6 +358,7 @@ function initStageRenderer() {
       applyPill({
         rowClass: "pill-row pill-error",
         textClass: "thought-text danger",
+        bubbleClass: "compact-bubble bubble-error",
         batchText: "",
         text: `恢复失败: ${(res && res.error) || "unknown"}`,
       });
@@ -293,9 +431,13 @@ function initStageRenderer() {
     clearInterval(countdown);
     delete dialog.dataset.confirmId;
     if (!request) {
+      hasActiveConfirm = false;
+      syncStageMode();
       dialog.close();
       return;
     }
+    hasActiveConfirm = true;
+    syncStageMode();
     document.getElementById("cartridge").textContent = "操作预览 · " + request.cartridge_id;
     document.getElementById("summary").textContent = request.action_summary;
     document.getElementById("risk").textContent = request.risk_reason;
@@ -309,6 +451,8 @@ function initStageRenderer() {
       if (!remaining) {
         clearInterval(countdown);
         delete dialog.dataset.confirmId;
+        hasActiveConfirm = false;
+        syncStageMode();
         dialog.close();
       }
     }
@@ -317,6 +461,7 @@ function initStageRenderer() {
     tick();
   });
 
+  syncStageMode();
   api.onState(renderState);
   api.onAlert(renderAlert);
   api.onAction((action) => {
@@ -336,6 +481,8 @@ function initStageRenderer() {
 
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    DEFAULT_ESCAPE_HOTKEY,
+    DEFAULT_SESSION_GRANT_LABEL,
     isHardStoppedPhase,
     formatTakeoverMode,
     formatPillState,

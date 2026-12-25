@@ -28,14 +28,81 @@ WM_SYSKEYDOWN: Final[int] = 0x0104
 WM_TIMER: Final[int] = 0x0113
 WM_HOTKEY: Final[int] = 0x0312
 
-# Global escape hotkey constants (ADR-007, R-V2-11)
+# Global escape hotkey constants (ADR-007, ADR-013, R-V2-11)
 MOD_ALT: Final[int] = 0x0001
 MOD_CONTROL: Final[int] = 0x0002
 MOD_SHIFT: Final[int] = 0x0004
+MOD_WIN: Final[int] = 0x0008
 MOD_NOREPEAT: Final[int] = 0x4000
 VK_PAUSE: Final[int] = 0x13
 VK_F12: Final[int] = 0x7B
 ESCAPE_HOTKEY_ID: Final[int] = 1
+DEFAULT_ESCAPE_HOTKEY: Final[str] = "Ctrl+F12"
+FALLBACK_ESCAPE_HOTKEY: Final[str] = "Ctrl+Alt+Pause"
+
+_MODIFIER_MAP: Final[dict[str, tuple[int, str]]] = {
+    "ctrl": (MOD_CONTROL, "Ctrl"),
+    "control": (MOD_CONTROL, "Ctrl"),
+    "shift": (MOD_SHIFT, "Shift"),
+    "alt": (MOD_ALT, "Alt"),
+    "win": (MOD_WIN, "Win"),
+    "super": (MOD_WIN, "Win"),
+}
+
+_MODIFIER_ORDER: Final[tuple[str, ...]] = ("Ctrl", "Shift", "Alt", "Win")
+
+_SPECIAL_VK_MAP: Final[dict[str, tuple[int, str]]] = {
+    "pause": (VK_PAUSE, "Pause"),
+    "esc": (0x1B, "Esc"),
+    "escape": (0x1B, "Esc"),
+    "space": (0x20, "Space"),
+    "end": (0x23, "End"),
+    "home": (0x24, "Home"),
+    "insert": (0x2D, "Insert"),
+    "delete": (0x2E, "Delete"),
+    **{f"f{i}": (0x6F + i, f"F{i}") for i in range(1, 25)},
+}
+
+
+def parse_hotkey_spec(spec: str) -> tuple[int, int, str]:
+    """Parse a global hotkey string like ``Ctrl+F12`` into ``(modifiers, vk, canonical_label)``."""
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError(f"escape_hotkey must be a non-empty string, got {spec!r}")
+    parts = [part.strip() for part in spec.split("+")]
+    if len(parts) < 2 or any(not part for part in parts):
+        raise ValueError(f"Invalid escape_hotkey specification: {spec!r}")
+
+    mod_flags = MOD_NOREPEAT
+    seen_mods: set[str] = set()
+    key_vk: int | None = None
+    key_label: str | None = None
+
+    for raw_token in parts:
+        token = raw_token.lower()
+        if token in _MODIFIER_MAP:
+            flag, canon = _MODIFIER_MAP[token]
+            if canon in seen_mods:
+                raise ValueError(f"Duplicate modifier {raw_token!r} in escape_hotkey {spec!r}")
+            seen_mods.add(canon)
+            mod_flags |= flag
+            continue
+
+        if key_vk is not None:
+            raise ValueError(f"Multiple non-modifier keys in escape_hotkey {spec!r}")
+        if token in _SPECIAL_VK_MAP:
+            key_vk, key_label = _SPECIAL_VK_MAP[token]
+        elif len(token) == 1 and token.isascii() and token.isalnum():
+            key_label = token.upper()
+            key_vk = ord(key_label)
+        else:
+            raise ValueError(f"Unsupported key {raw_token!r} in escape_hotkey {spec!r}")
+
+    if not seen_mods or key_vk is None or key_label is None:
+        raise ValueError(f"escape_hotkey requires at least one modifier and one key: {spec!r}")
+
+    ordered_mods = [m for m in _MODIFIER_ORDER if m in seen_mods]
+    canonical = "+".join((*ordered_mods, key_label))
+    return (mod_flags, key_vk, canonical)
 
 # Raw Input constants
 RID_INPUT: Final[int] = 0x10000003
@@ -437,13 +504,18 @@ class NativeInputGuard:
         poll_interval_ms: int = 15,
         cursor_pos_getter: Callable[[], tuple[int, int] | None] | None = None,
         takeover_mode: TakeoverMode = "strict",
+        escape_hotkey: str = DEFAULT_ESCAPE_HOTKEY,
     ) -> None:
         if poll_interval_ms <= 0:
             raise ValueError(f"poll_interval_ms must be > 0, got {poll_interval_ms}")
         if takeover_mode not in ("manual", "strict"):
             raise ValueError(f"takeover_mode must be 'manual' or 'strict', got {takeover_mode!r}")
+        hotkey_mods, hotkey_vk, hotkey_label = parse_hotkey_spec(escape_hotkey)
         self._stop_signal = stop_signal
         self._takeover_mode: TakeoverMode = takeover_mode
+        self._escape_hotkey_mods = hotkey_mods
+        self._escape_hotkey_vk = hotkey_vk
+        self._escape_hotkey_label = hotkey_label
         self._detector = PhysicalInputDetector(mouse_threshold_px=mouse_threshold_px)
         self._poll_interval_ms = poll_interval_ms
         self._win32 = _Win32Api()
@@ -473,6 +545,10 @@ class NativeInputGuard:
     def active_escape_hotkey(self) -> str | None:
         with self._lifecycle_lock:
             return self._active_escape_hotkey
+
+    @property
+    def configured_escape_hotkey(self) -> str:
+        return self._escape_hotkey_label
 
     @property
     def detector(self) -> PhysicalInputDetector:
@@ -656,33 +732,40 @@ class NativeInputGuard:
         self.dispatch_raw_input(self._raw_view)
 
     def _register_escape_hotkey(self, hwnd: int) -> str | None:
-        """Register global manual-mode escape hotkey (`Ctrl+Shift+F12` -> `Ctrl+Alt+Pause`)."""
+        """Register global manual-mode escape hotkey (default `Ctrl+F12` -> `Ctrl+Alt+Pause`)."""
         u32 = self._win32.user32
-        if u32.RegisterHotKey(
-            hwnd,
-            ESCAPE_HOTKEY_ID,
-            MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-            VK_F12,
-        ):
-            return "Ctrl+Shift+F12"
+        primary_mods = self._escape_hotkey_mods
+        primary_vk = self._escape_hotkey_vk
+        primary_label = self._escape_hotkey_label
+        if u32.RegisterHotKey(hwnd, ESCAPE_HOTKEY_ID, primary_mods, primary_vk):
+            return primary_label
         primary_err = ctypes.get_last_error()
+        fallback_mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT
+        fallback_vk = VK_PAUSE
+        if (primary_mods, primary_vk) != (fallback_mods, fallback_vk):
+            logger.warning(
+                "NativeInputGuard failed to register primary escape hotkey %s (err=%s); "
+                "falling back to %s",
+                primary_label,
+                primary_err,
+                FALLBACK_ESCAPE_HOTKEY,
+            )
+            if u32.RegisterHotKey(hwnd, ESCAPE_HOTKEY_ID, fallback_mods, fallback_vk):
+                return FALLBACK_ESCAPE_HOTKEY
+            fallback_err = ctypes.get_last_error()
+            logger.warning(
+                "NativeInputGuard failed to register fallback escape hotkey %s (err=%s); "
+                "continuing without global hotkey "
+                "(UI Stop button & heartbeat watchdog remain active)",
+                FALLBACK_ESCAPE_HOTKEY,
+                fallback_err,
+            )
+            return None
         logger.warning(
-            "NativeInputGuard failed to register primary escape hotkey Ctrl+Shift+F12 (err=%s); "
-            "falling back to Ctrl+Alt+Pause",
-            primary_err,
-        )
-        if u32.RegisterHotKey(
-            hwnd,
-            ESCAPE_HOTKEY_ID,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            VK_PAUSE,
-        ):
-            return "Ctrl+Alt+Pause"
-        fallback_err = ctypes.get_last_error()
-        logger.warning(
-            "NativeInputGuard failed to register fallback escape hotkey Ctrl+Alt+Pause (err=%s); "
+            "NativeInputGuard failed to register escape hotkey %s (err=%s); "
             "continuing without global hotkey (UI Stop button & heartbeat watchdog remain active)",
-            fallback_err,
+            primary_label,
+            primary_err,
         )
         return None
 
@@ -821,7 +904,9 @@ class NativeInputGuard:
 
 
 __all__ = [
+    "DEFAULT_ESCAPE_HOTKEY",
     "ESCAPE_HOTKEY_ID",
+    "FALLBACK_ESCAPE_HOTKEY",
     "HID_USAGE_GENERIC_KEYBOARD",
     "HID_USAGE_GENERIC_MOUSE",
     "HID_USAGE_PAGE_GENERIC",
@@ -830,6 +915,7 @@ __all__ = [
     "MOD_CONTROL",
     "MOD_NOREPEAT",
     "MOD_SHIFT",
+    "MOD_WIN",
     "MOUSE_MOVE_ABSOLUTE",
     "MOUSE_MOVE_RELATIVE",
     "NativeInputGuard",
@@ -858,5 +944,6 @@ __all__ = [
     "WM_KEYDOWN",
     "WM_SYSKEYDOWN",
     "WNDCLASSEXW",
+    "parse_hotkey_spec",
     "verify_win32_struct_layout",
 ]

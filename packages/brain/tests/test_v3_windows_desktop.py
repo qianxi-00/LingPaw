@@ -617,7 +617,11 @@ def test_idempotent_nav_uia_no_effect_single_leased_fallback_and_prefer_pointer_
     stop = StopSignal()
     modes: list[TakeoverMode] = []
     lease_mgr = PhysicalInputLeaseManager(
-        stop, on_mode_change=modes.append, takeover_mode="manual", tail_settle_s=0.30
+        stop,
+        on_mode_change=modes.append,
+        takeover_mode="manual",
+        escalate_to_strict=True,
+        tail_settle_s=0.30,
     )
     driver = RecordingDriver(lease_mgr)
     executor = DualTierEffectExecutor(
@@ -761,17 +765,11 @@ def test_side_effect_mutating_uia_no_effect_returns_uncertain_with_zero_fallback
         "清空",
         "卸载",
         "格式化",
-        "支付",
-        "付款",
-        "购买",
         "转账",
-        "提交订单",
         "确认删除",
         "Delete",
         "remove",
         "Send",
-        "Pay",
-        "purchase",
         "Uninstall",
         "format",
     ],
@@ -819,7 +817,11 @@ async def test_safety_guard_password_voice_rejected_and_denied_executes_zero_os_
     guard = DesktopSafetyGuard(grants, confirm)
 
     lease_mgr = PhysicalInputLeaseManager(
-        stop, on_mode_change=lambda _m: None, takeover_mode="manual", tail_settle_s=0.30
+        stop,
+        on_mode_change=lambda _m: None,
+        takeover_mode="manual",
+        escalate_to_strict=True,
+        tail_settle_s=0.30,
     )
     driver = RecordingDriver(lease_mgr)
     executor = DualTierEffectExecutor(
@@ -983,8 +985,8 @@ def test_focus_window_enforces_target_title_allowlist() -> None:
     ("x", "y", "expected_match"),
     [
         (150, 150, "password"),
-        (350, 350, "确认删除"),
-        (550, 550, "支付"),
+        (350, 350, "删除"),
+        (550, 550, "转账"),
         (750, 750, "发送"),
     ],
 )
@@ -1023,8 +1025,8 @@ async def test_pointer_click_and_drag_hittest_sensitive_or_password_controls(
             norm_box=(300, 300, 400, 400),
         ),
         UiaControl(
-            aid="btn_pay",
-            name="支付",
+            aid="btn_transfer",
+            name="转账",
             role="Button",
             norm_xy=(550, 550),
             norm_box=(500, 500, 600, 600),
@@ -1280,12 +1282,12 @@ async def test_live_runner_roi_changed_ptc_handles_smart_auto_select(
     try:
         grant = runtime.authorize("window_allowlist", "smart", allowed_windows=("SmartApp",))
         ptc = (
-            "ctx.pointer_click(985, 560)\n"
+            "ctx.pointer_click(770, 718)\n"
             "ctx.wait_ms(10)\n"
-            "if not ctx.roi_changed(1024, 546):\n"
-            "    ctx.pointer_click(1024, 546)\n"
+            "if not ctx.roi_changed(800, 700):\n"
+            "    ctx.pointer_click(800, 700)\n"
             "    ctx.wait_ms(10)\n"
-            "ctx.pointer_click(881, 438)\n"
+            "ctx.pointer_click(689, 562)\n"
             'result = {"ok": True}\n'
         )
         clicks, status, err = _execute_step_ptc(
@@ -1300,8 +1302,8 @@ async def test_live_runner_roi_changed_ptc_handles_smart_auto_select(
             driver=_SimpleDriver(),  # type: ignore[arg-type]
             dry_run=False,
             click_gap_ms=0,
-            coord_mode="pixel",
-            encoded_size=(1280, 781),
+            coord_mode="norm",
+            encoded_size=(1000, 1000),
         )
         assert status == "ok" and err is None
         if auto_select_companion:

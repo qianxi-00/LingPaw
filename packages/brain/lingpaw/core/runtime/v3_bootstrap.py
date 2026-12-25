@@ -10,7 +10,8 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+from uuid import uuid4
 
 from lingpaw.cartridges.base import CartridgeRegistry, EnvironmentCartridge
 from lingpaw.core.orchestrator.events import UnifiedEnvEvent, UnifiedEnvEventBus
@@ -23,6 +24,7 @@ from lingpaw.core.safety import ConfirmRequest, TakeoverMode
 from lingpaw.core.vision_cache.hot_frame_ring import HotFrameRing
 from lingpaw.core.voice.base import VoiceFrontendAdapter
 from lingpaw.core.voice.cancel_guard import VoiceCancelGuard
+from lingpaw.safety.native_input_guard import DEFAULT_ESCAPE_HOTKEY
 
 if TYPE_CHECKING:
     from lingpaw.runtime.five_unit_runtime import BrainRuntime
@@ -30,6 +32,30 @@ if TYPE_CHECKING:
 
 
 TextCommandCallback = Callable[[str], Awaitable[None] | None]
+RunnerState = Literal["idle", "running", "cancelling"]
+ThoughtPillCallback = Callable[[str], Awaitable[None] | None]
+TaskProgressCallback = Callable[[str, str, str], Awaitable[None] | None]
+ActionEventCallback = Callable[[str, str, str, str, str | None], Awaitable[None] | None]
+
+
+class AgentBusyError(RuntimeError):
+    """Raised when a concurrent user_text_command arrives while an agent task is active."""
+
+
+@runtime_checkable
+class GeneralAgentRunner(Protocol):
+    """Single-slot background command runner attached to ``V3RuntimeBundle``."""
+
+    async def run_command(
+        self,
+        command_text: str,
+        *,
+        task_id: str,
+        on_thought_pill: Callable[[str], Awaitable[None] | None] | None = None,
+        on_task_progress: Callable[[str, str], Awaitable[None] | None] | None = None,
+        on_action_event: Callable[[str, str, str, str | None], Awaitable[None] | None]
+        | None = None,
+    ) -> Mapping[str, Any]: ...
 
 
 class AudioHubLike(Protocol):
@@ -117,7 +143,7 @@ def adapt_cartridge_toolbox(
 
 @dataclass(slots=True)
 class V3RuntimeBundle:
-    """Composable v3 Brain runtime tying safety, registry, vision ring, ledger, and voice."""
+    """Composable v3/v4 Brain runtime tying safety, registry, vision ring, ledger, voice & agent."""
 
     core_runtime: CoreSafetyRuntime
     registry: CartridgeRegistry
@@ -128,10 +154,75 @@ class V3RuntimeBundle:
     voice_adapter: VoiceFrontendAdapter | None = None
     audio_hub: AudioHubLike | None = None
     voice_enabled: bool = False
+    general_agent_runner: GeneralAgentRunner | None = None
     _text_command_handler: TextCommandCallback | None = field(default=None, repr=False)
+    _runner_state: RunnerState = field(default="idle", init=False)
+    _active_runner_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
+    _active_runner_task_id: str | None = field(default=None, init=False)
+    _runner_loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False)
+    _runner_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _on_thought_pill: ThoughtPillCallback | None = field(default=None, init=False, repr=False)
+    _on_task_progress: TaskProgressCallback | None = field(default=None, init=False, repr=False)
+    _on_action_event: ActionEventCallback | None = field(default=None, init=False, repr=False)
+    _stop_cb_registered: bool = field(default=False, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.core_runtime.stop_signal.register_callback(self._on_stop_signal)
+        self._stop_cb_registered = True
+
+    @property
+    def runner_state(self) -> RunnerState:
+        with self._runner_lock:
+            return self._runner_state
+
+    @property
+    def active_runner_task_id(self) -> str | None:
+        with self._runner_lock:
+            return self._active_runner_task_id
+
+    @property
+    def active_runner_task(self) -> asyncio.Task[None] | None:
+        with self._runner_lock:
+            return self._active_runner_task
+
+    def _cancel_runner_task(self) -> None:
+        with self._runner_lock:
+            task = self._active_runner_task
+            loop = self._runner_loop
+            if task is not None and not task.done():
+                self._runner_state = "cancelling"
+        if task is not None and not task.done():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is not None and (loop is None or running is loop):
+                task.cancel()
+            elif loop is not None and not loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(task.cancel)
+
+    def _on_stop_signal(self, _reason: str, _session: int) -> None:
+        """Cancel any active GeneralAgentRunner task in <50ms on StopSignal from any thread."""
+        # DualDecoupledOrchestrator handles its own thread-safe stop_signal callback.
+        self._cancel_runner_task()
 
     def bind_audio_hub(self, audio_hub: AudioHubLike | None) -> None:
         self.audio_hub = audio_hub
+
+    def bind_stage_callbacks(
+        self,
+        *,
+        on_thought_pill: ThoughtPillCallback | None = None,
+        on_task_progress: TaskProgressCallback | None = None,
+        on_action_event: ActionEventCallback | None = None,
+    ) -> None:
+        self._on_thought_pill = on_thought_pill
+        self._on_task_progress = on_task_progress
+        self._on_action_event = on_action_event
+
+    def attach_general_agent_runner(self, runner: GeneralAgentRunner | None) -> None:
+        self.general_agent_runner = runner
 
     def attach_orchestrator(self, orchestrator: DualDecoupledOrchestrator) -> None:
         self.orchestrator = orchestrator
@@ -149,15 +240,108 @@ class V3RuntimeBundle:
     def stop_active_task(self) -> None:
         if self.orchestrator is not None:
             self.orchestrator.cancel_active_task()
+        self._cancel_runner_task()
 
-    async def user_text_command(self, text: str) -> None:
+    async def _run_agent_slot(
+        self,
+        runner: GeneralAgentRunner,
+        task_id: str,
+        command_text: str,
+    ) -> None:
+        async def _emit_pill(text: str) -> None:
+            if self._on_thought_pill is not None:
+                await _maybe_await(self._on_thought_pill(text[:80]))
+
+        async def _emit_progress(status: str, summary: str) -> None:
+            if self._on_task_progress is not None:
+                await _maybe_await(self._on_task_progress(task_id, status, summary[:512]))
+
+        async def _emit_action(
+            action_id: str,
+            action_name: str,
+            verify_status: str,
+            cancel_reason: str | None = None,
+        ) -> None:
+            if self._on_action_event is not None:
+                await _maybe_await(
+                    self._on_action_event(
+                        task_id, action_id, action_name, verify_status, cancel_reason
+                    )
+                )
+
+        try:
+            await _emit_pill(command_text[:80])
+            await _emit_progress("running", f"Running: {command_text}"[:512])
+            result = await runner.run_command(
+                command_text,
+                task_id=task_id,
+                on_thought_pill=_emit_pill,
+                on_task_progress=_emit_progress,
+                on_action_event=_emit_action,
+            )
+            ok = bool(result.get("ok", True)) if isinstance(result, Mapping) else True
+            summary = (
+                str(result.get("summary") or result.get("stop_reason") or "completed")
+                if isinstance(result, Mapping)
+                else "completed"
+            )
+            if self.core_runtime.stop_signal.is_stopped:
+                await _emit_progress("cancelled", summary[:512])
+            else:
+                await _emit_progress("completed" if ok else "failed", summary[:512])
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                await _emit_progress("cancelled", "Task cancelled")
+            raise
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                await _emit_progress("failed", f"Task failed: {type(exc).__name__}"[:512])
+        finally:
+            with self._runner_lock:
+                if self._active_runner_task_id == task_id:
+                    self._active_runner_task = None
+                    self._active_runner_task_id = None
+                    self._runner_loop = None
+                    self._runner_state = "idle"
+
+    async def user_text_command(self, text: str) -> str | None:
         cleaned = text.strip()
         if not cleaned:
-            return
+            return None
         if self._text_command_handler is not None:
             await _maybe_await(self._text_command_handler(cleaned))
-        if self.orchestrator is not None and VoiceCancelGuard.should_cancel(cleaned, 1000.0):
+        if VoiceCancelGuard.should_cancel(cleaned, 1000.0):
             self.stop_active_task()
+            await self.event_bus.publish(
+                UnifiedEnvEvent(
+                    source="stage_text",
+                    kind="user_text_command",
+                    payload={"text": cleaned},
+                )
+            )
+            return None
+
+        task_id: str | None = None
+        runner = self.general_agent_runner
+        if runner is not None:
+            loop = asyncio.get_running_loop()
+            with self._runner_lock:
+                if self._runner_state != "idle" or (
+                    self._active_runner_task is not None and not self._active_runner_task.done()
+                ):
+                    raise AgentBusyError(
+                        "An agent task is already active; stop or wait for it to finish first"
+                    )
+                task_id = f"task-{uuid4().hex[:8]}"
+                self._runner_state = "running"
+                self._active_runner_task_id = task_id
+                self._runner_loop = loop
+                # Schedule without awaiting so /v2/control heartbeat & STOP remain non-blocking.
+                self._active_runner_task = asyncio.create_task(
+                    self._run_agent_slot(runner, task_id, cleaned),
+                    name=f"lingpaw-agent-{task_id}",
+                )
+
         await self.event_bus.publish(
             UnifiedEnvEvent(
                 source="stage_text",
@@ -165,6 +349,7 @@ class V3RuntimeBundle:
                 payload={"text": cleaned},
             )
         )
+        return task_id
 
     async def voice_control(self, enabled: bool, *, flush_audio: bool = True) -> None:
         self.voice_enabled = enabled
@@ -205,11 +390,21 @@ class V3RuntimeBundle:
             window_title = str(
                 latest_meta.get("window_title") or latest_meta.get("title") or ""
             ).strip()
-            if not window_title:
+            raw_hwnd = latest_meta.get("hwnd")
+            raw_pid = latest_meta.get("pid")
+            hwnd = raw_hwnd if type(raw_hwnd) is int and raw_hwnd > 0 else None
+            pid = raw_pid if type(raw_pid) is int and raw_pid > 0 else None
+            if not window_title and not (hwnd is not None and pid is not None):
                 raise PermissionError(
-                    "window_title required for window_allowlist physical input"
+                    "window_title or auxiliary (hwnd, pid) required for "
+                    "window_allowlist physical input"
                 )
-            return self.core_runtime.physical_input(grant.grant_id, window_title)
+            return self.core_runtime.physical_input(
+                grant.grant_id,
+                window_title or None,
+                hwnd=hwnd,
+                pid=pid,
+            )
         if not self.core_runtime.grant_manager.validate(grant.grant_id):
             raise PermissionError("grant is no longer active for physical input")
         return self.core_runtime.physical_leases.acquire()
@@ -318,15 +513,25 @@ class V3RuntimeBundle:
         )
 
     async def start(self) -> None:
+        if not self._stop_cb_registered:
+            self.core_runtime.stop_signal.register_callback(self._on_stop_signal)
+            self._stop_cb_registered = True
         await self.core_runtime.start()
 
     async def stop(self) -> None:
         try:
+            self.stop_active_task()
+            task = self.active_runner_task
+            if task is not None and not task.done():
+                await asyncio.gather(task, return_exceptions=True)
             if self.orchestrator is not None:
                 await self.orchestrator.close()
             elif self.voice_adapter is not None:
                 await self.voice_adapter.close()
         finally:
+            if self._stop_cb_registered:
+                self.core_runtime.stop_signal.unregister_callback(self._on_stop_signal)
+                self._stop_cb_registered = False
             await self.core_runtime.stop()
 
 
@@ -336,6 +541,9 @@ def build_v3_runtime(
     cartridges: Sequence[EnvironmentCartridge] = (),
     initial_cartridge_id: str | None = None,
     takeover_mode: TakeoverMode = "manual",
+    escalate_to_strict: bool = False,
+    escape_hotkey: str = DEFAULT_ESCAPE_HOTKEY,
+    allow_stop_button_only: bool = False,
     heartbeat_timeout_s: float = 2.5,
     hot_frame_ring: HotFrameRing | None = None,
     event_bus: UnifiedEnvEventBus | None = None,
@@ -344,13 +552,17 @@ def build_v3_runtime(
     orchestrator: DualDecoupledOrchestrator | None = None,
     router: ThreeWayMixedRouter | None = None,
     text_command_handler: TextCommandCallback | None = None,
+    general_agent_runner: GeneralAgentRunner | None = None,
 ) -> V3RuntimeBundle:
-    """Build a cartridge-agnostic v3 runtime bundle ready for ws_server wiring."""
+    """Build a cartridge-agnostic v3/v4 runtime bundle ready for ws_server wiring."""
     effective_core = (
         core_runtime
         if core_runtime is not None
         else CoreSafetyRuntime(
             takeover_mode=takeover_mode,
+            escalate_to_strict=escalate_to_strict,
+            escape_hotkey=escape_hotkey,
+            allow_stop_button_only=allow_stop_button_only,
             heartbeat_timeout_s=heartbeat_timeout_s,
         )
     )
@@ -388,6 +600,7 @@ def build_v3_runtime(
             if voice_adapter is not None
             else (effective_orchestrator.voice if effective_orchestrator is not None else None)
         ),
+        general_agent_runner=general_agent_runner,
         _text_command_handler=text_command_handler,
     )
     if initial_cartridge_id is not None:
@@ -420,8 +633,14 @@ def create_v3_app(
 
 
 __all__ = [
+    "ActionEventCallback",
+    "AgentBusyError",
     "AudioHubLike",
+    "GeneralAgentRunner",
+    "RunnerState",
+    "TaskProgressCallback",
     "TextCommandCallback",
+    "ThoughtPillCallback",
     "UplinkFrameLike",
     "V3RuntimeBundle",
     "adapt_cartridge_toolbox",

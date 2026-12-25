@@ -95,6 +95,7 @@ test("authenticated v2 control JSON, heartbeat and typed callbacks use independe
     ["switch_cartridge", () => client.sendSwitchCartridge("windows_desktop")],
     ["user_text_command", () => client.sendTextCommand("show preview")],
     ["voice_control", () => client.sendVoiceControl(true)],
+    ["grant_task_scope", () => client.grantTaskScope(payloads.grant_task_scope)],
     ["grant_single_match", () => client.grantSingleMatch()],
     ["resume_from_pause", () => client.resumeFromPause()],
     ["emergency_stop", () => client.sendEmergencyStop("stop")],
@@ -103,6 +104,9 @@ test("authenticated v2 control JSON, heartbeat and typed callbacks use independe
     send();
     assert.deepEqual((await received)[0], payloads[type]);
   }
+  const customGrant = once(peer, "grant_single_match");
+  client.grantSingleMatch("custom_scope");
+  assert.deepEqual((await customGrant)[0], { match_label: "custom_scope" });
   const disconnected = once(client, "audio_disconnected");
   peer.control.close();
   await disconnected;

@@ -25,7 +25,7 @@ const payloads = {
   set_embodiment_level: { level: "L2" },
   switch_cartridge: { cartridge_id: "windows_desktop" },
   grant_task_scope: { policy: "window_allowlist", label: "app", allowed_windows: ["Untitled"] },
-  grant_single_match: { match_label: "jcc_standard" },
+  grant_single_match: { match_label: "session_authorized" },
   confirm_request: { confirm_id: confirmId, cartridge_id: "windows_desktop", expires_at_mono_ms: 123456,
     action_summary: "保存文档", risk_reason: "覆盖已有内容", roi_norm_box: box },
   confirm_decision: { confirm_id: confirmId, approved: true, source: "ui_click" },

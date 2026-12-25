@@ -199,7 +199,7 @@ class BrainClientV2 extends EventEmitter {
   sendTextCommand(text) { this._send("user_text_command", { text }); }
   sendVoiceControl(enabled) { this._send("voice_control", { enabled }); }
   grantTaskScope(scope) { this._send("grant_task_scope", scope); }
-  grantSingleMatch(label = "jcc_standard") { this._send("grant_single_match", { match_label: label }); }
+  grantSingleMatch(label = "session_authorized") { this._send("grant_single_match", { match_label: label }); }
   resumeFromPause(note = "") { this._send("resume_from_pause", { note }); }
 
   sendUplinkPcm(pcmBuf, sampleRateHz = 16000) {

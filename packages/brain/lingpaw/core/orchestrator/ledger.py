@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Sequence
+import re
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -86,12 +87,83 @@ def _estimate(text: str) -> int:
     return (len(text.encode("utf-8")) + 3) // 4
 
 
+def extract_cached_tokens(usage: Mapping[str, Any] | None) -> int | None:
+    """Return non-negative cached prompt token count when explicitly reported, else None."""
+    if not isinstance(usage, Mapping):
+        return None
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, Mapping):
+        val = details.get("cached_tokens")
+        if type(val) is int and val >= 0:
+            return val
+    val = usage.get("prompt_cache_hit_tokens")
+    if type(val) is int and val >= 0:
+        return val
+    return None
+
+
+_FACT_KEYWORDS: tuple[tuple[str, str], ...] = (
+    ("ok", "ok"),
+    ("err", "error"),
+    ("block", "blocked"),
+    ("denied", "blocked"),
+    ("reject", "blocked"),
+    ("oob", "oob"),
+    ("out_of_bounds", "oob"),
+    ("timeout", "timeout"),
+    ("stop", "stopped"),
+    ("unchanged", "unchanged"),
+    ("no_click", "no_click"),
+    ("local_change", "local"),
+    ("major_change", "major"),
+)
+
+
+def _summarize_turns(turns: Sequence[tuple[str, str]], *, max_chars: int = 700) -> str:
+    """Build a deterministic compact single-paragraph summary of earlier turns."""
+    counts: dict[str, int] = {}
+    for _, receipt in turns:
+        low = receipt.lower()
+        seen: set[str] = set()
+        for needle, label in _FACT_KEYWORDS:
+            if needle in low and label not in seen:
+                counts[label] = counts.get(label, 0) + 1
+                seen.add(label)
+    count_parts = ", ".join(f"{k}={v}" for k, v in counts.items()) or "none"
+    recent_intents = " | ".join(
+        " ".join(intent.split())[:48] for intent, _ in turns[-3:]
+    )
+    text = f"steps={len(turns)}; stats: {count_parts}; recent_intents: {recent_intents}"
+    return text[:max_chars]
+
+
+def _clamp_utf8_text(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    if max_bytes <= 3:
+        return raw[:max_bytes].decode("utf-8", errors="ignore")
+    return raw[: max_bytes - 3].decode("utf-8", errors="ignore") + "..."
+
+
+_IMAGE_REF_SANITIZE_PATTERN = re.compile(r"image_url|data:image/", re.IGNORECASE)
+
+
 def _receipt(text: str) -> str:
     if not isinstance(text, str) or not text.strip():
         raise ValueError("Expected a nonempty text receipt")
     if "image_url" in text.lower() or "data:image/" in text.lower():
         raise ValueError("Images are transient and cannot enter history")
     return text
+
+
+def _sanitize_strict_text(text: str) -> str:
+    """Validate nonempty text and escape literal image references in untrusted content."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Expected a nonempty text receipt")
+    return _IMAGE_REF_SANITIZE_PATTERN.sub("[redacted-image-ref]", text)
 
 
 class PrefixLockedLedger:
@@ -102,25 +174,138 @@ class PrefixLockedLedger:
         cartridge_signatures: Sequence[str] = _SIGNATURES,
         *,
         usage_path: Path | None = None,
+        system_prompt_override: str | None = None,
+        user_anchor: str | None = None,
+        auto_compact_header: bool = True,
+        zero_cache_fallback_after: int = 3,
+        recent_turn_window: int = 10,
     ) -> None:
-        signatures = "\n".join(_receipt(item) for item in cartridge_signatures)
-        self._compact_header = _COMPACT + "\n\nSignatures (only if active):\n" + signatures
-        self._full_header = self._compact_header + "\n\n" + _DETAIL
+        if zero_cache_fallback_after < 0:
+            raise ValueError("zero_cache_fallback_after must be non-negative")
+        if recent_turn_window < 1:
+            raise ValueError("recent_turn_window must be positive")
+        if system_prompt_override is not None:
+            override = _receipt(system_prompt_override)
+            self._compact_header = override
+            self._full_header = override
+        else:
+            signatures = "\n".join(_receipt(item) for item in cartridge_signatures)
+            self._compact_header = _COMPACT + "\n\nSignatures (only if active):\n" + signatures
+            self._full_header = self._compact_header + "\n\n" + _DETAIL
+        self._strict_alternating = user_anchor is not None
+        self._user_anchor = _sanitize_strict_text(user_anchor) if user_anchor is not None else None
+        self._turns: list[tuple[str, str]] = []
         self._history: list[str] = []
+        self._compacted_turn_count = 0
+        self._compacted_summary: str | None = None
         self._text_tokens = 0
         self._usage_path = usage_path
         self._prompt_tokens = 0
         self._cached_tokens = 0
         self._low_hits = 0
         self._compact = False
+        self._auto_compact_header = auto_compact_header
+        self._zero_cache_fallback_after = zero_cache_fallback_after
+        self._recent_turn_window = recent_turn_window
+        self._zero_cache_streak = 0
+        self._zero_cache_degraded = False
+
+    def _compacted_block(self) -> str:
+        if self._compacted_summary is None or self._compacted_turn_count <= 0:
+            return ""
+        return f"[CompactedTurns 1..{self._compacted_turn_count}] {self._compacted_summary}"
+
+    def _recalc_strict_text_tokens(self) -> None:
+        compacted = self._compacted_block()
+        compacted_tokens = _estimate(compacted) if compacted else 0
+        self._text_tokens = compacted_tokens + sum(
+            _estimate(intent) + _estimate(receipt) for intent, receipt in self._turns
+        )
+
+    def _fit_degraded_window(
+        self, cut: int, recent: Sequence[tuple[str, str]]
+    ) -> tuple[str, list[tuple[str, str]]]:
+        summary = _summarize_turns(self._turns[:cut], max_chars=700)
+        total_cut = self._compacted_turn_count + cut
+        if self._compacted_summary:
+            prefix = f"[EarlierFacts 1..{total_cut}] "
+            earlier_line = f"{prefix}{self._compacted_summary[:240]} | {summary}"
+        else:
+            prefix = f"[EarlierFacts 1..{cut}] "
+            earlier_line = f"{prefix}{summary}"
+        pairs = list(recent)
+        total_tokens = _estimate(earlier_line) + sum(_estimate(a) + _estimate(r) for a, r in pairs)
+        if total_tokens <= 600:
+            return earlier_line, pairs
+
+        # Reserve 3 bytes per message for _estimate ceiling rounding so total stays <= 600 tokens.
+        max_bytes = 600 * 4 - 4 * (2 * len(pairs) + 1)
+        summary_cap_bytes = min(len(earlier_line.encode("utf-8")), 480)
+        earlier_line = _clamp_utf8_text(earlier_line, summary_cap_bytes)
+        remaining_bytes = max(0, max_bytes - _estimate(earlier_line) * 4)
+        per_pair_budget = remaining_bytes // max(1, len(pairs))
+        fitted: list[tuple[str, str]] = []
+        for intent, receipt in pairs:
+            cur_bytes = len(intent.encode("utf-8")) + len(receipt.encode("utf-8"))
+            if cur_bytes <= per_pair_budget:
+                fitted.append((intent, receipt))
+                continue
+            intent_cap = max(4, per_pair_budget // 4)
+            receipt_cap = max(4, per_pair_budget - intent_cap)
+            fitted.append(
+                (_clamp_utf8_text(intent, intent_cap), _clamp_utf8_text(receipt, receipt_cap))
+            )
+        return earlier_line, fitted
 
     @property
     def messages(self) -> list[dict[str, Any]]:
         header = self._compact_header if self._compact else self._full_header
-        return [
+        if not self._strict_alternating:
+            return [
+                {"role": "system", "content": header},
+                *({"role": "assistant", "content": text} for text in self._history),
+            ]
+        anchor = self._user_anchor or ""
+        compacted_block = self._compacted_block()
+        if self._zero_cache_degraded and len(self._turns) > self._recent_turn_window:
+            cut = len(self._turns) - self._recent_turn_window
+            earlier_line, pairs = self._fit_degraded_window(cut, self._turns[cut:])
+            first_user = f"{anchor}\n{earlier_line}"
+        else:
+            pairs = self._turns
+            first_user = f"{anchor}\n{compacted_block}" if compacted_block else anchor
+        result: list[dict[str, Any]] = [
             {"role": "system", "content": header},
-            *({"role": "assistant", "content": text} for text in self._history),
+            {"role": "user", "content": first_user},
         ]
+        for intent, receipt in pairs:
+            result.append({"role": "assistant", "content": intent})
+            result.append({"role": "user", "content": receipt})
+        return result
+
+    @property
+    def strict_alternating(self) -> bool:
+        return self._strict_alternating
+
+    @property
+    def zero_cache_degraded(self) -> bool:
+        return self._zero_cache_degraded
+
+    @property
+    def turn_count(self) -> int:
+        return len(self._turns) if self._strict_alternating else len(self._history)
+
+    @property
+    def compacted_turn_count(self) -> int:
+        return self._compacted_turn_count
+
+    @property
+    def total_turn_count(self) -> int:
+        return (
+            self._compacted_turn_count + len(self._turns)
+            if self._strict_alternating
+            else len(self._history)
+        )
 
     @property
     def using_compact_header(self) -> bool:
@@ -130,16 +315,71 @@ class PrefixLockedLedger:
     def estimated_text_tokens(self) -> int:
         return self._text_tokens
 
+    def estimate_base_overhead_tokens(self) -> int:
+        """Return estimated token count of the locked system header and initial user anchor."""
+        header = self._compact_header if self._compact else self._full_header
+        anchor_tokens = _estimate(self._user_anchor) if self._user_anchor else 0
+        return _estimate(header) + anchor_tokens
+
+    def append_turn(self, assistant_summary: str, env_receipt: str) -> None:
+        if not self._strict_alternating:
+            raise RuntimeError("append_turn requires strict_alternating mode")
+        intent = _sanitize_strict_text(assistant_summary)[:1200]
+        receipt = _sanitize_strict_text(env_receipt)[:1500]
+        self._turns.append((intent, receipt))
+        self._text_tokens += _estimate(intent) + _estimate(receipt)
+
+    def should_flush_before_compact(
+        self,
+        fixed_overhead_tokens: int = 0,
+        soft_token_limit: int = 24000,
+        max_turns: int = 28,
+    ) -> bool:
+        """Return True when active prompt overhead + ledger text or active turns hit soft caps."""
+        if fixed_overhead_tokens < 0:
+            raise ValueError("fixed_overhead_tokens must be non-negative")
+        if soft_token_limit < 1 or max_turns < 1:
+            raise ValueError("soft_token_limit and max_turns must be positive")
+        return (
+            fixed_overhead_tokens + self._text_tokens >= soft_token_limit
+            or self.turn_count >= max_turns
+        )
+
+    def compact_strict(self, summary: str, keep_recent: int = 10) -> bool:
+        """Compact older strict-alternating turns into a single `[CompactedTurns 1..N]` anchor."""
+        if not self._strict_alternating:
+            raise RuntimeError("compact_strict requires strict_alternating mode")
+        if keep_recent < 1:
+            raise ValueError("keep_recent must be positive")
+        if len(self._turns) <= keep_recent:
+            return False
+        cleaned = _sanitize_strict_text(summary)[:2400]
+        cut = len(self._turns) - keep_recent
+        self._compacted_turn_count += cut
+        self._compacted_summary = cleaned
+        self._turns = self._turns[cut:]
+        # Reset zero-cache degraded window state cleanly so both mechanisms never stack awkwardly.
+        self._zero_cache_degraded = False
+        self._zero_cache_streak = 0
+        self._recalc_strict_text_tokens()
+        return True
+
     def append_receipt(self, text: str) -> None:
+        if self._strict_alternating:
+            raise RuntimeError("Legacy ledger mutation not allowed in strict_alternating mode")
         text = _receipt(text)
         self._text_tokens += _estimate(text)
         self._history.append(text)
 
     def record_cartridge_switch(self, cartridge: str) -> None:
+        if self._strict_alternating:
+            raise RuntimeError("Legacy ledger mutation not allowed in strict_alternating mode")
         self.append_receipt(f"[CartridgeSwitched: {_receipt(cartridge)}]")
 
     def compact_if_idle(self, *, idle: bool, summarize: Callable[[tuple[str, ...]], str]) -> bool:
         """Replace a whole old block only after a smaller text checkpoint is available."""
+        if self._strict_alternating:
+            raise RuntimeError("Legacy ledger mutation not allowed in strict_alternating mode")
         if not idle or self._text_tokens <= 12000:
             return False
         tail_tokens = self._text_tokens
@@ -157,15 +397,110 @@ class PrefixLockedLedger:
         return True
 
     def build_request_messages(
-        self, current_frame_b64: str | None, current_prompt: str
+        self,
+        current_frame_b64: str | None = None,
+        current_prompt: str = "",
+        *,
+        prev_frame_b64: str | None = None,
+        prev_frame_label: str = (
+            "Frame 1 (PREVIOUS state, ungridded — compare against Frame 2 to see what "
+            "changed most recently):"
+        ),
+        recent_frames_b64: Sequence[tuple[str, str]] | None = None,
     ) -> list[dict[str, Any]]:
+        """Build a disposable message snapshot with transient frame(s) only on the tail user turn.
+
+        `recent_frames_b64` accepts `(label, jpeg_b64)` tuples ordered oldest-to-newest.
+        """
         messages = self.messages
-        content: list[dict[str, Any]] = [{"type": "text", "text": current_prompt}]
-        if current_frame_b64:
-            url = "data:image/jpeg;base64," + current_frame_b64
-            content.append({"type": "image_url", "image_url": {"url": url}})
-        messages.append({"role": "user", "content": content})
+
+        def _make_user_blocks(prefix_text: str) -> list[dict[str, Any]]:
+            blocks: list[dict[str, Any]] = []
+            valid_recent = [
+                (label, b64) for label, b64 in (recent_frames_b64 or ()) if b64
+            ]
+            if valid_recent:
+                first = True
+                for label, b64 in valid_recent:
+                    lead = f"{prefix_text}\n\n{label}" if (first and prefix_text) else label
+                    first = False
+                    if lead:
+                        blocks.append({"type": "text", "text": lead})
+                    blocks.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/jpeg;base64," + b64},
+                        }
+                    )
+                if current_prompt:
+                    blocks.append({"type": "text", "text": current_prompt})
+            elif prev_frame_b64:
+                lead = f"{prefix_text}\n\n{prev_frame_label}" if prefix_text else prev_frame_label
+                blocks.append({"type": "text", "text": lead})
+                blocks.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/jpeg;base64," + prev_frame_b64},
+                    }
+                )
+                blocks.append({"type": "text", "text": current_prompt})
+            else:
+                merged = f"{prefix_text}\n\n{current_prompt}" if prefix_text else current_prompt
+                blocks.append({"type": "text", "text": merged})
+            if current_frame_b64:
+                blocks.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/jpeg;base64," + current_frame_b64},
+                    }
+                )
+            return blocks
+
+        if self._strict_alternating:
+            if messages[-1]["role"] == "user":
+                messages[-1] = {
+                    "role": "user",
+                    "content": _make_user_blocks(str(messages[-1]["content"])),
+                }
+            else:
+                messages.append({"role": "user", "content": _make_user_blocks("")})
+            return messages
+        messages.append({"role": "user", "content": _make_user_blocks("")})
         return messages
+
+    def objective_history_text(self, *, max_recent: int = 12) -> str:
+        """Render a compact plain-text trajectory summary for asynchronous review."""
+        limit = max(1, max_recent)
+        if self._strict_alternating:
+            total = self.total_turn_count
+            if total == 0:
+                return "total_steps=0 (none)"
+            cut = max(0, len(self._turns) - limit)
+            lines = [f"total_steps={total}"]
+            compacted_block = self._compacted_block()
+            if compacted_block:
+                lines.append(compacted_block)
+            if cut > 0:
+                start_idx = self._compacted_turn_count + 1
+                end_idx = self._compacted_turn_count + cut
+                lines.append(
+                    f"[EarlierFacts {start_idx}..{end_idx}] {_summarize_turns(self._turns[:cut])}"
+                )
+            for idx, (intent, receipt) in enumerate(
+                self._turns[cut:], start=self._compacted_turn_count + cut + 1
+            ):
+                lines.append(f"step_{idx}: {intent} | {receipt}")
+            return "\n".join(lines)
+        total = len(self._history)
+        if total == 0:
+            return "total_steps=0 (none)"
+        cut = max(0, total - limit)
+        lines = [f"total_steps={total}"]
+        if cut > 0:
+            lines.append(f"[EarlierSteps 1..{cut}] count={cut}")
+        for idx, item in enumerate(self._history[cut:], start=cut + 1):
+            lines.append(f"step_{idx}: {item[:240]}")
+        return "\n".join(lines)
 
     @property
     def cache_hit_rate(self) -> float:
@@ -183,11 +518,53 @@ class PrefixLockedLedger:
         self._prompt_tokens += prompt_tokens
         self._cached_tokens += cached_tokens
         self._low_hits = self._low_hits + 1 if rate < 0.4 else 0
-        if self._low_hits >= 5:
+        if self._low_hits >= 5 and self._auto_compact_header:
             self._compact = True
+        if cached_tokens == 0:
+            self._zero_cache_streak += 1
+            if (
+                self._zero_cache_fallback_after > 0
+                and self._zero_cache_streak >= self._zero_cache_fallback_after
+            ):
+                self._zero_cache_degraded = True
+        else:
+            self._zero_cache_streak = 0
         sample = {"prompt_tokens": prompt_tokens, "cached_tokens": cached_tokens, "hit_rate": rate}
         _LOG.info("PTC cache usage: %s", sample)
         if self._usage_path is not None:
             with self._usage_path.open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(sample) + "\n")
         return rate
+
+    def record_gateway_usage(self, usage: Mapping[str, Any] | None) -> dict[str, Any]:
+        """Record gateway usage payload; missing cached_tokens never advances zero-cache streak."""
+        if not isinstance(usage, Mapping):
+            return {
+                "prompt_tokens": None,
+                "cached_tokens": None,
+                "hit_rate": None,
+                "zero_cache_degraded": self._zero_cache_degraded,
+            }
+        raw_prompt = usage.get("prompt_tokens")
+        prompt_tokens = raw_prompt if type(raw_prompt) is int and raw_prompt > 0 else None
+        cached_tokens = extract_cached_tokens(usage)
+        if (
+            prompt_tokens is not None
+            and cached_tokens is not None
+            and cached_tokens <= prompt_tokens
+        ):
+            hit_rate = self.record_usage(prompt_tokens, cached_tokens)
+            return {
+                "prompt_tokens": prompt_tokens,
+                "cached_tokens": cached_tokens,
+                "hit_rate": hit_rate,
+                "zero_cache_degraded": self._zero_cache_degraded,
+            }
+        if prompt_tokens is not None and cached_tokens is None:
+            self._prompt_tokens += prompt_tokens
+        return {
+            "prompt_tokens": prompt_tokens,
+            "cached_tokens": cached_tokens,
+            "hit_rate": None,
+            "zero_cache_degraded": self._zero_cache_degraded,
+        }

@@ -378,12 +378,13 @@ async def test_v3_ptc_runner_desktop_readonly_lease_and_ui_only_confirm_gate() -
         confirm_id = confirm_msg["payload"]["confirm_id"]
         assert not ptc_task.done()
 
-        # Verify read-only return is sanitized primitives & pointer_click ran under strict lease
+        # Verify read-only return is sanitized primitives & pointer_click ran under manual lease
+        # (v4.0 default escalate_to_strict=False keeps mouse movement free of false interrupts).
         assert sanitize_tool_return(desktop.get_ptc_toolbox()["list_controls"].handler()) == [
             c.to_primitive_dict() for c in controls
         ]
         assert len(driver.clicks) == 1
-        assert driver.clicks[0] == (300, 300, "strict")
+        assert driver.clicks[0] == (300, 300, "manual")
 
         # Voice confirmation MUST be rejected while PTC script stays paused
         await ws.send(
@@ -799,7 +800,7 @@ async def test_v3_ptc_pointer_click_on_sensitive_or_password_control_requires_ui
         assert deny_res.aborted_reason == "confirmation_denied"
         assert driver.clicks == []
 
-        # 3) Explicit ui_click approval -> executes click under strict PhysicalInputLease
+        # 3) Explicit ui_click approval -> executes click under active PhysicalInputLease
         ptc_ok_task = asyncio.create_task(runner.run_async(click_script))
         confirm_msg2 = v2.validate_message(
             json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0)),
@@ -821,7 +822,7 @@ async def test_v3_ptc_pointer_click_on_sensitive_or_password_control_requires_ui
         await asyncio.gather(*pushed_tasks)
         assert ok_res.ok is True
         assert ok_res.done_summary == "clicked"
-        assert driver.clicks == [(300, 300, "strict")]
+        assert driver.clicks == [(300, 300, "manual")]
 
 
 @pytest.mark.asyncio
@@ -965,3 +966,58 @@ async def test_v3_non_ws_stop_signal_interrupts_voice_adapter_and_flushes_audio(
                     await asyncio.wait_for(adapter.next_playback_frame(), timeout=1.0)
                 )
                 assert adapter_flush.frame_type is AudioFrameType.FLUSH_PLAYBACK
+
+
+@pytest.mark.asyncio
+async def test_v3_explicit_escalate_to_strict_still_elevates_physical_lease() -> None:
+    """Opting into escalate_to_strict=True preserves strict takeover escalation on dispatch."""
+    bundle = build_v3_runtime(takeover_mode="manual", escalate_to_strict=True)
+    geom = WindowGeometry(
+        hwnd=0x2015,
+        title="Calculator",
+        class_name="ApplicationFrameWindow",
+        client_rect=(100, 100, 500, 500),
+        window_rect=(92, 68, 508, 508),
+        per_monitor_v2=True,
+    )
+    backend = _FakeCaptureBackend(geom)
+    capturer = DesktopWindowCapturer(backend)
+    driver = _RecordingPhysicalDriver(bundle.core_runtime)
+    executor = DualTierEffectExecutor(
+        driver=driver,
+        lease_manager=bundle.core_runtime.physical_leases,
+        stop_signal=bundle.core_runtime.stop_signal,
+        default_settle_ms=0,
+        async_button_settle_ms=0,
+        wait_fn=lambda _s: False,
+    )
+    desktop = WindowsDesktopCartridge(
+        safety_guard=DesktopSafetyGuard(
+            bundle.core_runtime.grant_manager,
+            bundle.core_runtime.confirm_gate,
+        ),
+        capturer=capturer,
+        executor=executor,
+        stop_signal=bundle.core_runtime.stop_signal,
+        target_hwnd=geom.hwnd,
+    )
+    bundle.register_cartridge(desktop)
+    bundle.switch_cartridge("windows_desktop")
+
+    await bundle.start()
+    try:
+        bundle.core_runtime.authorize(
+            "window_allowlist",
+            "strict_opt_in",
+            allowed_windows=("Calculator",),
+        )
+        _jpeg, latest_meta, _events = await desktop.capture_and_extract()
+        runner = bundle.build_ptc_runner(
+            cartridge_id="windows_desktop",
+            latest_meta=latest_meta,
+        )
+        report = await runner.run_async('ctx.pointer_click(500, 500)\nctx.done("ok")\n')
+        assert report.ok is True
+        assert driver.clicks == [(300, 300, "strict")]
+    finally:
+        await bundle.stop()

@@ -356,3 +356,112 @@ def test_usage_fallback_requires_five_consecutive_low_turns_and_persists(tmp_pat
     for prompt, cached in ((0, 0), (10, -1), (100, 101)):
         with pytest.raises(ValueError):
             ledger.record_usage(prompt, cached)
+
+
+def test_strict_ledger_relaxed_bounds_and_image_ref_sanitization() -> None:
+    ledger = PrefixLockedLedger(
+        system_prompt_override="Unified general agent prompt",
+        user_anchor="Window: Browser\nDoc mentions image_url and data:image/png",
+        auto_compact_header=False,
+    )
+    long_summary = "A" * 1300
+    long_receipt = "Web snippet about image_url and data:image/jpeg;base64,xyz " + ("B" * 1600)
+    ledger.append_turn(long_summary, long_receipt)
+
+    msgs = ledger.messages
+    assert len(msgs) == 4
+    assert len(msgs[2]["content"]) == 1200
+    assert len(msgs[3]["content"]) == 1500
+    for msg in msgs:
+        low = str(msg["content"]).lower()
+        assert "image_url" not in low
+        assert "data:image/" not in low
+    assert "[redacted-image-ref]" in msgs[1]["content"]
+    assert "[redacted-image-ref]" in msgs[3]["content"]
+
+
+def test_strict_ledger_recent_frames_b64_only_in_transient_tail() -> None:
+    ledger = PrefixLockedLedger(
+        system_prompt_override="Unified prompt",
+        user_anchor="Window: Demo\nGoal: Test multi-frame",
+        auto_compact_header=False,
+    )
+    ledger.append_turn("Observed initial state", "step=1 status=ok")
+
+    req = ledger.build_request_messages(
+        "CURR_B64",
+        "Frame 3 (NOW, 0..1000 grid):",
+        recent_frames_b64=[
+            ("Frame 1 (t-2, clean):", "OLD_B64_1"),
+            ("Frame 2 (t-1, clean):", "OLD_B64_2"),
+        ],
+    )
+    assert [m["role"] for m in req] == ["system", "user", "assistant", "user"]
+    tail = req[-1]["content"]
+    assert isinstance(tail, list)
+    img_urls = [b["image_url"]["url"] for b in tail if b.get("type") == "image_url"]
+    assert img_urls == [
+        "data:image/jpeg;base64,OLD_B64_1",
+        "data:image/jpeg;base64,OLD_B64_2",
+        "data:image/jpeg;base64,CURR_B64",
+    ]
+    # Also supports calling without positional current_frame_b64
+    req2 = ledger.build_request_messages(
+        recent_frames_b64=[("Frame 1:", "AAA"), ("Frame 2:", "BBB")],
+        current_prompt="Decide now",
+    )
+    tail2 = req2[-1]["content"]
+    assert [b["type"] for b in tail2] == ["text", "image_url", "text", "image_url", "text"]
+    # Stored history stays 100% pure text
+    assert all(type(m["content"]) is str for m in ledger.messages)
+    assert "OLD_B64_1" not in json.dumps(ledger.messages)
+
+
+def test_strict_ledger_compact_strict_and_flush_threshold() -> None:
+    ledger = PrefixLockedLedger(
+        system_prompt_override="Unified prompt",
+        user_anchor="Window: Demo\nGoal: Long session",
+        auto_compact_header=False,
+        zero_cache_fallback_after=2,
+        recent_turn_window=10,
+    )
+    for step in range(1, 29):
+        ledger.append_turn(f"intent_{step}_" + ("x" * 160), f"receipt_{step}_" + ("y" * 240))
+
+    assert ledger.turn_count == 28
+    assert ledger.total_turn_count == 28
+    assert ledger.should_flush_before_compact(fixed_overhead_tokens=2000) is True
+    assert ledger.should_flush_before_compact(
+        fixed_overhead_tokens=23500, soft_token_limit=24000, max_turns=99
+    ) is True
+
+    # Simulate zero-cache degradation before compaction
+    ledger.record_usage(2000, 0)
+    ledger.record_usage(2000, 0)
+    assert ledger.zero_cache_degraded is True
+
+    tokens_before = ledger.estimated_text_tokens
+    assert ledger.compact_strict("Consolidated turns 1..18 with key facts.", keep_recent=10)
+    assert ledger.turn_count == 10
+    assert ledger.compacted_turn_count == 18
+    assert ledger.total_turn_count == 28
+    assert ledger.estimated_text_tokens < tokens_before
+    assert ledger.zero_cache_degraded is False
+    assert ledger.should_flush_before_compact(fixed_overhead_tokens=2000) is False
+
+    msgs = ledger.messages
+    roles = [str(m["role"]) for m in msgs]
+    assert roles[0] == "system"
+    assert roles[1] == "user"
+    assert all(roles[i] != roles[i + 1] for i in range(len(roles) - 1))
+    assert "[CompactedTurns 1..18] Consolidated turns 1..18 with key facts." in msgs[1]["content"]
+    assert "intent_19_" in msgs[2]["content"]
+    assert "receipt_28_" in msgs[-1]["content"]
+
+    # Too few active turns to compact again -> deterministic False
+    assert ledger.compact_strict("Another summary", keep_recent=10) is False
+
+    # Legacy mode rejects compact_strict
+    legacy = PrefixLockedLedger()
+    with pytest.raises(RuntimeError):
+        legacy.compact_strict("nope")

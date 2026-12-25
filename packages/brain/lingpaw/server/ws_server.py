@@ -19,7 +19,11 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from lingpaw.cartridges.base import EnvironmentCartridge
 from lingpaw.config import LingPawSettings, get_settings
 from lingpaw.core.runtime.core_runtime import CoreSafetyRuntime
-from lingpaw.core.runtime.v3_bootstrap import V3RuntimeBundle, build_v3_runtime
+from lingpaw.core.runtime.v3_bootstrap import (
+    AgentBusyError,
+    V3RuntimeBundle,
+    build_v3_runtime,
+)
 from lingpaw.core.safety import (
     ConfirmGate,
     ConfirmRequest,
@@ -358,8 +362,11 @@ class _V2ControlHub:
             return (
                 self.core_runtime.grant_manager.current_grant() is not None
                 or self.core_runtime.heartbeat_watchdog.is_armed
-                or self.core_runtime.input_guard.is_armed
-                or self.core_runtime.strict_guard.is_armed
+                or self.core_runtime.strict_guard_armed
+                or (
+                    self.core_runtime.input_guard.is_armed
+                    and self.core_runtime.input_guard is not self.runtime.input_guard
+                )
             )
         return self.task_grant_manager.current_grant() is not None
 
@@ -367,11 +374,21 @@ class _V2ControlHub:
         return (
             self.runtime.grant_manager.current_grant() is not None
             or self.runtime.heartbeat_watchdog.is_armed
-            or self.runtime.input_guard.is_armed
+            or (
+                self.runtime.input_guard.is_armed
+                and (
+                    self.core_runtime is None
+                    or self.runtime.input_guard is not self.core_runtime.input_guard
+                )
+            )
         )
 
     def has_active_session(self) -> bool:
-        return self.has_active_core_or_task_session() or self.has_active_runtime_session()
+        return (
+            self.has_active_core_or_task_session()
+            or self.has_active_runtime_session()
+            or self.runtime.input_guard.is_armed
+        )
 
     def record_heartbeat(self) -> None:
         self.runtime.record_heartbeat()
@@ -390,7 +407,10 @@ class _V2ControlHub:
             self._flush_local.suppress = True
         try:
             session = self.runtime.trigger_emergency_stop(reason)
-            if self.core_runtime is not None:
+            if (
+                self.core_runtime is not None
+                and self.core_runtime.stop_signal is not self.runtime.stop_signal
+            ):
                 session = self.core_runtime.trigger_emergency_stop(reason)
             return session
         finally:
@@ -896,6 +916,45 @@ def create_brain_app(
         initial_cartridge_id=effective_initial_cartridge,
         initial_embodiment_level=initial_embodiment_level,
     )
+    if v3_bundle is not None:
+
+        async def _bridge_thought_pill(pill: str) -> None:
+            clamped = pill[:80]
+            runtime.set_live_status(thought_pill=clamped, active_batch=runtime.active_batch)
+            await v2_hub.broadcast_state(thought_pill=clamped)
+
+        async def _bridge_task_progress(task_id: str, status: str, summary: str) -> None:
+            valid_status: v2.TaskStatus = (
+                status  # type: ignore[assignment]
+                if status in ("pending", "running", "paused", "completed", "failed", "cancelled")
+                else "running"
+            )
+            await v2_hub.broadcast_task_progress(
+                task_id=task_id[:128],
+                status=valid_status,
+                summary=summary[:512],
+            )
+
+        async def _bridge_action_event(
+            task_id: str,
+            action_id: str,
+            action_name: str,
+            verify_status: str,
+            cancel_reason: str | None,
+        ) -> None:
+            await v2_hub.broadcast_action_event(
+                task_id=task_id[:128],
+                action_id=action_id[:128],
+                action_name=action_name[:128],
+                verify_status=verify_status,
+                cancel_reason=cancel_reason[:120] if cancel_reason is not None else None,
+            )
+
+        v3_bundle.bind_stage_callbacks(
+            on_thought_pill=_bridge_thought_pill,
+            on_task_progress=_bridge_task_progress,
+            on_action_event=_bridge_action_event,
+        )
     audio_hub.set_error_callback(v2_hub.send_error_to_session)
     event_loop_ref: list[asyncio.AbstractEventLoop | None] = [None]
 
@@ -959,6 +1018,10 @@ def create_brain_app(
                 if manage_runtime_lifecycle:
                     try:
                         if v3_bundle is not None:
+                            v3_bundle.stop_active_task()
+                            runner_task = v3_bundle.active_runner_task
+                            if runner_task is not None and not runner_task.done():
+                                await asyncio.gather(runner_task, return_exceptions=True)
                             if v3_bundle.orchestrator is not None:
                                 await v3_bundle.orchestrator.close()
                             elif v3_bundle.voice_adapter is not None:
@@ -1478,7 +1541,14 @@ def create_brain_app(
                 elif msg_type == "user_text_command":
                     text: str = msg_payload["text"]
                     if v3_bundle is not None:
-                        await v3_bundle.user_text_command(text)
+                        try:
+                            await v3_bundle.user_text_command(text)
+                        except AgentBusyError as exc:
+                            await v2_hub.send_json(
+                                websocket,
+                                _safe_v2_error(v2_hub.next_seq(), "agent_busy", str(exc)),
+                            )
+                            continue
                     if on_user_text_command is not None:
                         await _maybe_await(on_user_text_command(text))
                 elif msg_type == "voice_control":
@@ -1585,7 +1655,9 @@ def create_v3_app(
         else BrainRuntime(
             driver=_IdleNoopDriver(),
             snapshot_producer=_idle_snapshot_producer,
-            takeover_mode="manual",
+            takeover_mode=effective_bundle.core_runtime.takeover_mode,
+            stop_signal=effective_bundle.core_runtime.stop_signal,
+            input_guard=effective_bundle.core_runtime.input_guard,
         )
     )
     return create_brain_app(
@@ -1622,13 +1694,21 @@ def main() -> None:
         runs_dir=settings.resolved_runs_dir(),
         secrets=[*settings.all_secrets(), owner_token],
     )
-    runtime = BrainRuntime(
-        driver=_IdleNoopDriver(),
-        snapshot_producer=_idle_snapshot_producer,
+    from lingpaw.cartridges.windows_desktop.live_runner import LiveGeneralAgentRunner
+
+    bundle = build_v3_runtime(
+        takeover_mode=settings.desktop_default_takeover_mode,
+        escape_hotkey=settings.escape_hotkey,
     )
-    app = create_brain_app(
-        runtime,
+    bundle.attach_general_agent_runner(
+        LiveGeneralAgentRunner(
+            settings=settings,
+            core_runtime=bundle.core_runtime,
+        )
+    )
+    app = create_v3_app(
         owner_token,
+        v3_bundle=bundle,
         six_clocks=six_clocks,
         manage_runtime_lifecycle=True,
     )

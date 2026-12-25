@@ -4,13 +4,35 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[3]
 DEFAULT_ENV_FILE: Path = REPO_ROOT / ".env"
+ALLOWED_AGENT_MODELS: Final[tuple[str, ...]] = (
+    "auto/kimi-k3.2-flash",
+    "auto/deepseek-v4.1-flash",
+)
+AgentReasoningEffort = Literal["none", "low", "medium", "high"]
+AgentOcrMode = Literal["roi", "full"]
+DEFAULT_AGENT_REASONING_EFFORT_BY_MODEL: Final[dict[str, AgentReasoningEffort]] = {
+    "auto/kimi-k3.2-flash": "low",
+    "auto/deepseek-v4.1-flash": "none",
+}
+
+
+def default_reasoning_effort_for_model(model: str) -> AgentReasoningEffort:
+    """Return data-driven default reasoning effort (deepseek -> none, kimi -> low)."""
+    normalized = model.strip().lower()
+    if normalized in DEFAULT_AGENT_REASONING_EFFORT_BY_MODEL:
+        return DEFAULT_AGENT_REASONING_EFFORT_BY_MODEL[normalized]
+    if "deepseek" in normalized:
+        return "none"
+    if "kimi" in normalized:
+        return "low"
+    return "medium"
 DEFAULT_QWEN_REALTIME_WSS_TEMPLATE: str = (
     "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model={session_model}"
 )
@@ -27,6 +49,7 @@ class LingPawSettings(BaseSettings):
         env_file=DEFAULT_ENV_FILE,
         env_file_encoding="utf-8",
         extra="ignore",
+        populate_by_name=True,
     )
 
     # MuMu Emulator 12
@@ -66,9 +89,44 @@ class LingPawSettings(BaseSettings):
     qwen_audio_model: str = "qwen-audio-3.1-realtime-flash"
     voice_enabled: bool = False
 
-    # ACP & Desktop Runtime Defaults (v3)
+    # Unified General Agent, Layered Memory & Neuro-Symbolic Runtime (v4.1)
+    agent_model: str = Field(
+        default="auto/kimi-k3.2-flash",
+        validation_alias=AliasChoices("AGENT_MODEL", "DESKTOP_ACTOR_MODEL"),
+    )
+    allow_custom_agent_model: bool = False
+    agent_reasoning_effort: AgentReasoningEffort = "low"
+    agent_max_tokens: int = Field(default=4096, ge=512, le=16384)
+    agent_llm_timeout_s: float = Field(default=45.0, gt=0)
+    agent_inner_loop_budget_s: float = Field(default=60.0, gt=0)
+    agent_visual_history_frames: int = Field(default=1, ge=1, le=4)
+    agent_ponder_model: str = "auto/kimi-k3.2-flash"
+    agent_ponder_effort: AgentReasoningEffort = "medium"
+    agent_enable_grounding: bool = True
+    agent_enable_ocr: bool = True
+    agent_ocr_mode: AgentOcrMode = "roi"
+    agent_enable_skill_sandbox: bool = True
+    agent_enable_idle_ponder: bool = True
+    agent_memory_dir: Path = Field(
+        default_factory=lambda: Path.home() / ".lingpaw" / "memory",
+        validation_alias=AliasChoices("LINGPAW_MEMORY_DIR", "AGENT_MEMORY_DIR"),
+    )
+    search_mcp_command: str = ""
+    any_search_base_url: str = ""
+    any_search_api_key: SecretStr | None = None
+    escape_hotkey: str = "Ctrl+F12"
+
+    # ACP & Desktop Runtime Defaults (v3; desktop_advisor_* deprecated in v4.0)
     acp_default_agent: str = "codex"
     desktop_default_takeover_mode: Literal["manual", "strict"] = "manual"
+    # Deprecated in v4.0: superseded by `agent_model` (kept for backward .env/probe compat).
+    desktop_actor_model: str = "auto/kimi-k3.2-flash"
+    # Deprecated in v4.0: AsyncStrategicAdvisor retired from main loop (kept for .env compat).
+    desktop_advisor_model: str = "auto/kimi-k3.2-flash"
+    # Deprecated in v4.0: AsyncStrategicAdvisor retired from main loop (kept for .env compat).
+    desktop_advisor_effort: Literal["adaptive", "high", "medium", "off"] = "adaptive"
+    desktop_canvas_size: Literal[1000, 1280] = 1280
+    desktop_pad_to_square: bool = False
 
     @field_validator(
         "mumu_ipc_dll_path",
@@ -80,6 +138,7 @@ class LingPawSettings(BaseSettings):
         "dashscope_api_key",
         "dashscope_workspace_id",
         "qwen_audio_wss_url",
+        "any_search_api_key",
         mode="before",
     )
     @classmethod
@@ -93,6 +152,37 @@ class LingPawSettings(BaseSettings):
     def _normalize_log_level(cls, value: str) -> str:
         return value.strip().upper() or "INFO"
 
+    @model_validator(mode="after")
+    def _validate_agent_settings(self) -> LingPawSettings:
+        cleaned_model = self.agent_model.strip()
+        if not cleaned_model:
+            raise ValueError("agent_model must not be empty")
+        self.agent_model = cleaned_model
+        if not self.allow_custom_agent_model and cleaned_model not in ALLOWED_AGENT_MODELS:
+            raise ValueError(
+                f"agent_model {cleaned_model!r} is not in ALLOWED_AGENT_MODELS "
+                f"{ALLOWED_AGENT_MODELS}; set ALLOW_CUSTOM_AGENT_MODEL=true to opt in"
+            )
+        if "agent_reasoning_effort" not in self.model_fields_set:
+            self.agent_reasoning_effort = default_reasoning_effort_for_model(cleaned_model)
+        cleaned_ponder_model = self.agent_ponder_model.strip()
+        if not cleaned_ponder_model:
+            raise ValueError("agent_ponder_model must not be empty")
+        self.agent_ponder_model = cleaned_ponder_model
+        if (
+            not self.allow_custom_agent_model
+            and cleaned_ponder_model not in ALLOWED_AGENT_MODELS
+        ):
+            raise ValueError(
+                f"agent_ponder_model {cleaned_ponder_model!r} is not in ALLOWED_AGENT_MODELS "
+                f"{ALLOWED_AGENT_MODELS}; set ALLOW_CUSTOM_AGENT_MODEL=true to opt in"
+            )
+        cleaned_hotkey = self.escape_hotkey.strip()
+        if not cleaned_hotkey:
+            raise ValueError("escape_hotkey must not be empty")
+        self.escape_hotkey = cleaned_hotkey
+        return self
+
     def secret_values(self) -> list[str]:
         """Return non-empty raw secret strings sorted longest-first for redaction."""
         candidates = (
@@ -101,6 +191,7 @@ class LingPawSettings(BaseSettings):
             self.paddle_ocr_api_token,
             self.lingpaw_owner_token,
             self.dashscope_api_key,
+            self.any_search_api_key,
         )
         raw = {
             secret.get_secret_value()
@@ -112,6 +203,10 @@ class LingPawSettings(BaseSettings):
     def all_secrets(self) -> list[str]:
         """Return all configured raw secret strings sorted longest-first for redaction."""
         return self.secret_values()
+
+    def resolved_agent_memory_dir(self) -> Path:
+        """Return expanded absolute path for the local layered companion memory directory."""
+        return self.agent_memory_dir.expanduser().resolve()
 
     def resolved_captures_dir(self) -> Path:
         """Resolve captures directory relative to repository root when not absolute."""

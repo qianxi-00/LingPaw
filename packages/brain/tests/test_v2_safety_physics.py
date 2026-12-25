@@ -30,7 +30,6 @@ from lingpaw.safety.native_input_guard import (
     MOD_ALT,
     MOD_CONTROL,
     MOD_NOREPEAT,
-    MOD_SHIFT,
     MOUSE_MOVE_RELATIVE,
     RAWINPUT,
     RI_MOUSE_LEFT_BUTTON_DOWN,
@@ -438,7 +437,7 @@ def test_manual_mode_ignores_mouse_keys_and_wm_hotkey_triggers_escape_stop() -> 
     try:
         assert guard.is_running
         assert guard.takeover_mode == "manual"
-        assert guard.active_escape_hotkey in {"Ctrl+Shift+F12", "Ctrl+Alt+Pause"}
+        assert guard.active_escape_hotkey in {"Ctrl+F12", "Ctrl+Alt+Pause"}
 
         guard.arm()
         assert guard.is_armed
@@ -491,7 +490,7 @@ def test_manual_mode_ignores_mouse_keys_and_wm_hotkey_triggers_escape_stop() -> 
 def test_manual_mode_hotkey_fallback_and_no_crash_when_all_occupied(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """When Ctrl+Shift+F12 fails, fallback to Ctrl+Alt+Pause; if both fail, warn & never crash."""
+    """When Ctrl+F12 fails, fallback to Ctrl+Alt+Pause; if both fail, warn & never crash."""
     caplog.set_level(logging.WARNING, logger="lingpaw.safety.native_input_guard")
 
     # Case 1: primary fails (returns 0), fallback succeeds (returns 1)
@@ -519,7 +518,7 @@ def test_manual_mode_hotkey_fallback_and_no_crash_when_all_occupied(
     try:
         assert guard.active_escape_hotkey == "Ctrl+Alt+Pause"
         assert reg_calls == [
-            (ESCAPE_HOTKEY_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F12),
+            (ESCAPE_HOTKEY_ID, MOD_CONTROL | MOD_NOREPEAT, VK_F12),
             (ESCAPE_HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_PAUSE),
         ]
         assert any("falling back to Ctrl+Alt+Pause" in rec.message for rec in caplog.records)
