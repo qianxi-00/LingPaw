@@ -24,7 +24,15 @@ from lingpaw.core.safety import ConfirmRequest, TakeoverMode
 from lingpaw.core.vision_cache.hot_frame_ring import HotFrameRing
 from lingpaw.core.voice.base import VoiceFrontendAdapter
 from lingpaw.core.voice.cancel_guard import VoiceCancelGuard
+from lingpaw.logging_redaction import redact_text
 from lingpaw.safety.native_input_guard import DEFAULT_ESCAPE_HOTKEY
+
+_TERMINAL_PROGRESS_STATUSES: frozenset[str] = frozenset(
+    {"completed", "failed", "cancelled", "paused"}
+)
+_PRECHECK_SKIP_SETTLE_REASONS: frozenset[str] = frozenset(
+    {"window_not_found", "missing_llm_config", "missing_grant"}
+)
 
 if TYPE_CHECKING:
     from lingpaw.runtime.five_unit_runtime import BrainRuntime
@@ -159,6 +167,7 @@ class V3RuntimeBundle:
     _runner_state: RunnerState = field(default="idle", init=False)
     _active_runner_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _active_runner_task_id: str | None = field(default=None, init=False)
+    _active_runner_session: int | None = field(default=None, init=False, repr=False)
     _runner_loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False)
     _runner_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _on_thought_pill: ThoughtPillCallback | None = field(default=None, init=False, repr=False)
@@ -185,27 +194,35 @@ class V3RuntimeBundle:
         with self._runner_lock:
             return self._active_runner_task
 
-    def _cancel_runner_task(self) -> None:
+    def _cancel_runner_task(self, *, session: int | None = None) -> None:
         with self._runner_lock:
             task = self._active_runner_task
             loop = self._runner_loop
-            if task is not None and not task.done():
-                self._runner_state = "cancelling"
-        if task is not None and not task.done():
-            try:
-                running = asyncio.get_running_loop()
-            except RuntimeError:
-                running = None
-            if running is not None and (loop is None or running is loop):
-                task.cancel()
-            elif loop is not None and not loop.is_closed():
-                with contextlib.suppress(RuntimeError):
-                    loop.call_soon_threadsafe(task.cancel)
+            if task is None or task.done():
+                return
+            if self._runner_state == "cancelling":
+                return
+            if (
+                session is not None
+                and self._active_runner_session is not None
+                and session < self._active_runner_session
+            ):
+                return
+            self._runner_state = "cancelling"
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not None and (loop is None or running is loop):
+            task.cancel()
+        elif loop is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(task.cancel)
 
-    def _on_stop_signal(self, _reason: str, _session: int) -> None:
+    def _on_stop_signal(self, _reason: str, session: int) -> None:
         """Cancel any active GeneralAgentRunner task in <50ms on StopSignal from any thread."""
         # DualDecoupledOrchestrator handles its own thread-safe stop_signal callback.
-        self._cancel_runner_task()
+        self._cancel_runner_task(session=session)
 
     def bind_audio_hub(self, audio_hub: AudioHubLike | None) -> None:
         self.audio_hub = audio_hub
@@ -237,7 +254,14 @@ class V3RuntimeBundle:
         self.ledger.record_cartridge_switch(cartridge_id)
         return cartridge
 
-    def stop_active_task(self) -> None:
+    def stop_active_task(self, reason: str = "task_cancelled") -> None:
+        with self._runner_lock:
+            has_runner = (
+                self._active_runner_task is not None and not self._active_runner_task.done()
+            )
+        has_orch = self.orchestrator is not None and self.orchestrator.has_active_tasks
+        if (has_runner or has_orch) and not self.core_runtime.stop_signal.is_stopped:
+            self.core_runtime.trigger_emergency_stop(reason)
         if self.orchestrator is not None:
             self.orchestrator.cancel_active_task()
         self._cancel_runner_task()
@@ -247,14 +271,33 @@ class V3RuntimeBundle:
         runner: GeneralAgentRunner,
         task_id: str,
         command_text: str,
+        started: list[bool] | None = None,
     ) -> None:
+        if started is not None:
+            started[0] = True
+        cur_grant = self.core_runtime.grant_manager.current_grant()
+        bound_grant_id: str | None = cur_grant.grant_id if cur_grant is not None else None
+        cached_terminal: tuple[str, str] | None = None
+        stop_reason = "failed"
+        final_status = "failed"
+        final_summary = "Task failed"
+
         async def _emit_pill(text: str) -> None:
             if self._on_thought_pill is not None:
-                await _maybe_await(self._on_thought_pill(text[:80]))
+                await _maybe_await(self._on_thought_pill(redact_text(text)[:80]))
 
         async def _emit_progress(status: str, summary: str) -> None:
             if self._on_task_progress is not None:
-                await _maybe_await(self._on_task_progress(task_id, status, summary[:512]))
+                await _maybe_await(
+                    self._on_task_progress(task_id, status, redact_text(summary)[:512])
+                )
+
+        async def _intercept_progress(status: str, summary: str) -> None:
+            nonlocal cached_terminal
+            if status in _TERMINAL_PROGRESS_STATUSES:
+                cached_terminal = (status, summary)
+                return
+            await _emit_progress(status, summary)
 
         async def _emit_action(
             action_id: str,
@@ -271,38 +314,79 @@ class V3RuntimeBundle:
 
         try:
             await _emit_pill(command_text[:80])
-            await _emit_progress("running", f"Running: {command_text}"[:512])
+            await _emit_progress("running", f"Running: {command_text}")
             result = await runner.run_command(
                 command_text,
                 task_id=task_id,
                 on_thought_pill=_emit_pill,
-                on_task_progress=_emit_progress,
+                on_task_progress=_intercept_progress,
                 on_action_event=_emit_action,
             )
             ok = bool(result.get("ok", True)) if isinstance(result, Mapping) else True
-            summary = (
-                str(result.get("summary") or result.get("stop_reason") or "completed")
+            raw_stop = (
+                str(result.get("stop_reason") or "").strip()
+                if isinstance(result, Mapping)
+                else ""
+            )
+            stop_reason = raw_stop or ("completed" if ok else "failed")
+            raw_summary = (
+                str(result.get("summary") or raw_stop or ("completed" if ok else "failed"))
                 if isinstance(result, Mapping)
                 else "completed"
             )
             if self.core_runtime.stop_signal.is_stopped:
-                await _emit_progress("cancelled", summary[:512])
+                final_status = "cancelled"
+                final_summary = (
+                    cached_terminal[1]
+                    if (cached_terminal is not None and cached_terminal[0] == "cancelled")
+                    else raw_summary
+                )
+            elif stop_reason in ("finish:paused", "target_window_occluded"):
+                final_status = "paused"
+                final_summary = raw_summary
+            elif stop_reason == "goal_completed" or ok:
+                final_status = "completed"
+                final_summary = raw_summary
+            elif cached_terminal is not None and cached_terminal[0] == "paused":
+                final_status = "paused"
+                final_summary = raw_summary
             else:
-                await _emit_progress("completed" if ok else "failed", summary[:512])
+                final_status = "failed"
+                final_summary = raw_summary
         except asyncio.CancelledError:
-            with contextlib.suppress(Exception):
-                await _emit_progress("cancelled", "Task cancelled")
+            stop_reason = "task_cancelled"
+            final_status = "cancelled"
+            final_summary = (
+                cached_terminal[1]
+                if (cached_terminal is not None and cached_terminal[0] == "cancelled")
+                else "Task cancelled"
+            )
             raise
         except Exception as exc:
-            with contextlib.suppress(Exception):
-                await _emit_progress("failed", f"Task failed: {type(exc).__name__}"[:512])
+            stop_reason = f"exception:{type(exc).__name__}"
+            final_status = "cancelled" if self.core_runtime.stop_signal.is_stopped else "failed"
+            final_summary = (
+                "Task cancelled"
+                if final_status == "cancelled"
+                else f"Task failed: {type(exc).__name__}"
+            )
         finally:
-            with self._runner_lock:
-                if self._active_runner_task_id == task_id:
-                    self._active_runner_task = None
-                    self._active_runner_task_id = None
-                    self._runner_loop = None
-                    self._runner_state = "idle"
+            try:
+                if bound_grant_id is not None and stop_reason not in _PRECHECK_SKIP_SETTLE_REASONS:
+                    with contextlib.suppress(Exception):
+                        self.core_runtime.complete_grant_session(
+                            bound_grant_id, f"task_terminal:{stop_reason}"
+                        )
+                with contextlib.suppress(Exception):
+                    await _emit_progress(final_status, final_summary)
+            finally:
+                with self._runner_lock:
+                    if self._active_runner_task_id == task_id:
+                        self._active_runner_task = None
+                        self._active_runner_task_id = None
+                        self._active_runner_session = None
+                        self._runner_loop = None
+                        self._runner_state = "idle"
 
     async def user_text_command(self, text: str) -> str | None:
         cleaned = text.strip()
@@ -333,14 +417,50 @@ class V3RuntimeBundle:
                         "An agent task is already active; stop or wait for it to finish first"
                     )
                 task_id = f"task-{uuid4().hex[:8]}"
+                started = [False]
                 self._runner_state = "running"
                 self._active_runner_task_id = task_id
+                self._active_runner_session = self.core_runtime.stop_signal.session_counter
                 self._runner_loop = loop
                 # Schedule without awaiting so /v2/control heartbeat & STOP remain non-blocking.
-                self._active_runner_task = asyncio.create_task(
-                    self._run_agent_slot(runner, task_id, cleaned),
+                created_task = asyncio.create_task(
+                    self._run_agent_slot(runner, task_id, cleaned, started),
                     name=f"lingpaw-agent-{task_id}",
                 )
+                self._active_runner_task = created_task
+                bound_task_id = task_id
+
+                def _on_runner_done(finished: asyncio.Task[None]) -> None:
+                    with self._runner_lock:
+                        if self._active_runner_task is finished:
+                            self._active_runner_task = None
+                            self._active_runner_task_id = None
+                            self._active_runner_session = None
+                            self._runner_loop = None
+                            self._runner_state = "idle"
+                    if not finished.cancelled():
+                        with contextlib.suppress(Exception):
+                            finished.exception()
+                    if (
+                        finished.cancelled()
+                        and not started[0]
+                        and self._on_task_progress is not None
+                        and not loop.is_closed()
+                    ):
+                        cb = self._on_task_progress
+                        safe_summary = redact_text("Task cancelled before start")[:512]
+
+                        async def _emit_prestart_cancel() -> None:
+                            with contextlib.suppress(Exception):
+                                await _maybe_await(cb(bound_task_id, "cancelled", safe_summary))
+
+                        with contextlib.suppress(RuntimeError):
+                            notify_task = loop.create_task(_emit_prestart_cancel())
+                            notify_task.add_done_callback(
+                                lambda t: t.exception() if not t.cancelled() else None
+                            )
+
+                created_task.add_done_callback(_on_runner_done)
 
         await self.event_bus.publish(
             UnifiedEnvEvent(
@@ -366,7 +486,7 @@ class V3RuntimeBundle:
 
     async def emergency_stop(self, reason: str = "emergency_stop") -> int:
         session = self.core_runtime.trigger_emergency_stop(reason)
-        self.stop_active_task()
+        self.stop_active_task(reason)
         if self.voice_adapter is not None:
             self.voice_adapter.interrupt_playback()
         if self.audio_hub is not None:

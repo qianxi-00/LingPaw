@@ -138,41 +138,61 @@ class RollingActionRateLimiter:
     def min_interval_s(self) -> float:
         return self._min_interval_s
 
-    def acquire_slot(self, stop_signal: StopSignal) -> bool:
-        """Reserve one write-action slot, waiting interruptibly on ``stop_signal``.
+    def _compute_wait_locked(self, now: float) -> float:
+        cutoff = now - self._window_s
+        while self._timestamps and self._timestamps[0] <= cutoff:
+            self._timestamps.popleft()
+        wait_s = 0.0
+        if self._timestamps and self._min_interval_s > 0.0:
+            gap_remaining = (self._timestamps[-1] + self._min_interval_s) - now
+            if gap_remaining > wait_s:
+                wait_s = gap_remaining
+        if len(self._timestamps) >= self._max_actions:
+            window_remaining = (self._timestamps[0] + self._window_s) - now
+            if window_remaining > wait_s:
+                wait_s = window_remaining
+        return wait_s
 
-        Returns ``True`` when the slot is granted, or ``False`` if ``stop_signal`` fires.
-        """
+    def wait_until_ready(self, stop_signal: StopSignal) -> bool:
+        """Wait interruptibly until a rate-limit slot is ready without reserving it."""
         while True:
             if stop_signal.is_stopped:
                 return False
             with self._lock:
                 if stop_signal.is_stopped:
                     return False
-                now = self._clock()
-                cutoff = now - self._window_s
-                while self._timestamps and self._timestamps[0] <= cutoff:
-                    self._timestamps.popleft()
-
-                wait_s = 0.0
-                if self._timestamps and self._min_interval_s > 0.0:
-                    gap_remaining = (self._timestamps[-1] + self._min_interval_s) - now
-                    if gap_remaining > wait_s:
-                        wait_s = gap_remaining
-                if len(self._timestamps) >= self._max_actions:
-                    window_remaining = (self._timestamps[0] + self._window_s) - now
-                    if window_remaining > wait_s:
-                        wait_s = window_remaining
-
+                wait_s = self._compute_wait_locked(self._clock())
                 if wait_s <= 0.0:
-                    self._timestamps.append(now)
                     return True
-
             if self._wait_fn is not None:
                 if self._wait_fn(stop_signal, wait_s) or stop_signal.is_stopped:
                     return False
             elif stop_signal.event.wait(wait_s):
                 return False
+
+    def try_commit_slot(self, stop_signal: StopSignal) -> bool:
+        """Atomically verify window & min interval and commit a write timestamp."""
+        if stop_signal.is_stopped:
+            return False
+        with self._lock:
+            if stop_signal.is_stopped:
+                return False
+            now = self._clock()
+            if self._compute_wait_locked(now) > 0.0:
+                return False
+            self._timestamps.append(now)
+            return True
+
+    def acquire_slot(self, stop_signal: StopSignal) -> bool:
+        """Reserve one write-action slot, waiting interruptibly on ``stop_signal``.
+
+        Returns ``True`` when the slot is granted, or ``False`` if ``stop_signal`` fires.
+        """
+        while True:
+            if not self.wait_until_ready(stop_signal):
+                return False
+            if self.try_commit_slot(stop_signal):
+                return True
 
     def reset(self) -> None:
         with self._lock:

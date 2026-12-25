@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -704,7 +706,7 @@ async def test_python_calc_skill_analyzer_save_and_prerun_injection(tmp_path: Pa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("post_wait_hash", "expected_reason", "expect_tactical"),
+    ("post_wait_hash", "expected_reason", "expect_used"),
     [
         ("hash_wait", "matched", True),
         ("hash_changed", "hash_mismatch_tactical_dropped", False),
@@ -713,7 +715,7 @@ async def test_python_calc_skill_analyzer_save_and_prerun_injection(tmp_path: Pa
 async def test_turn_ready_wait_and_ponderer_hash_gating(
     post_wait_hash: str,
     expected_reason: str,
-    expect_tactical: bool,
+    expect_used: bool,
 ) -> None:
     stop = StopSignal()
     pkt_turn1 = _make_packet(scene_hash="hash_t1", with_action_bar=True, with_grid=False)
@@ -793,6 +795,7 @@ async def test_turn_ready_wait_and_ponderer_hash_gating(
                 endpoint_url="https://mock.local/v1/chat/completions",
                 api_key="sk-test",
                 config=GeneralAgentConfig(
+                    enable_idle_ponder=True,
                     step_delay_s=0.0,
                     click_gap_ms=0,
                     post_batch_verify_wait_s=0.0,
@@ -813,13 +816,13 @@ async def test_turn_ready_wait_and_ponderer_hash_gating(
 
     assert res.ok is True
     assert grounder.probe_calls == 4
-    # Step 3 woke from TurnReadyIdleGate ("controls_ready") with expected ponder freshness gating!
+    # Step 3 woke from TurnReadyIdleGate ("controls_ready") with strict whole-note hash gating!
     assert "GateExitReason: controls_ready" in seen_prompts[2]
-    assert "[PONDER_NOTE" in seen_prompts[2]
-    assert "Preserve reserve for Complete match" in seen_prompts[2]
-    assert ("Click S1 then B2 immediately" in seen_prompts[2]) is expect_tactical
+    assert ("[PONDER_NOTE" in seen_prompts[2]) is expect_used
+    assert ("Preserve reserve for Complete match" in seen_prompts[2]) is expect_used
+    assert ("Click S1 then B2 immediately" in seen_prompts[2]) is expect_used
     assert step_records[2]["ponder_reason"] == expected_reason
-    assert step_records[2]["ponder_used"] is True
+    assert step_records[2]["ponder_used"] is expect_used
 
 
 # ---------------------------------------------------------------------------
@@ -901,6 +904,7 @@ async def test_live_general_agent_runner_wires_v41_and_cleans_up_on_error(
             _env_file=None,
             llm_base_url="https://mock.local/v1",
             llm_api_key="sk-fake-key-12345",
+            agent_enable_idle_ponder=True,
             agent_memory_dir=tmp_path / "mem",
             lingpaw_captures_dir=tmp_path / "caps" / "m0a",
         )
@@ -1091,8 +1095,9 @@ async def test_post_act_auto_settle_and_settlement_full_mode() -> None:
         ocr_ms=5.0,
     )
     # After Step 1 act: first probe sees controls vanished (animation/opponent), then reappear!
+    # Supply an extra pkt_play for Step 1's post_act_settle re-ground of after_frame.
     grounder = _StubGrounder(
-        [pkt_play, pkt_play, pkt_settle],
+        [pkt_play, pkt_play, pkt_play, pkt_settle],
         control_sigs=[
             frozenset(),  # after_ctrl check -> triggers post_act_settle!
             frozenset(),  # poll 1: still animating
@@ -1149,6 +1154,7 @@ async def test_post_act_auto_settle_and_settlement_full_mode() -> None:
                 endpoint_url="https://mock.local/v1/chat/completions",
                 api_key="sk-test",
                 config=GeneralAgentConfig(
+                    enable_idle_ponder=True,
                     step_delay_s=0.0,
                     click_gap_ms=0,
                     post_batch_verify_wait_s=0.01,
@@ -1174,8 +1180,9 @@ async def test_post_act_auto_settle_and_settlement_full_mode() -> None:
     assert seen_modes == ["full", "slim", "full"]
     assert "GateExitReason: controls_ready" in seen_prompts[1]
     assert "Keep top reserve for final control" in seen_prompts[1]
-    # Cross-turn strategic plan persists into Step 3 as well!
-    assert "Keep top reserve for final control" in seen_prompts[2]
+    # Cross-turn strategic reuse retired in v4.2: Step 3 must NOT inherit Step 1's ponder note.
+    assert "Keep top reserve for final control" not in seen_prompts[2]
+    assert "[PONDER_NOTE" not in seen_prompts[2]
 
 
 @pytest.mark.asyncio
@@ -1307,6 +1314,7 @@ async def test_deep_turn_escalation_and_strip_smart_select_anti_deselect() -> No
             config=GeneralAgentConfig(
                 model="auto/kimi-k3.2-flash",
                 reasoning_effort="low",
+                enable_deep_turn_escalation=True,
                 step_delay_s=0.0,
                 click_gap_ms=0,
                 post_batch_verify_wait_s=0.0,
@@ -1327,3 +1335,628 @@ async def test_deep_turn_escalation_and_strip_smart_select_anti_deselect() -> No
     assert records[0]["clicks"] == [[140, 780], [690, 560]]
     assert records[0]["auto_skipped"] == [[180, 780]]
     assert records[0]["execution_mismatch"] is False
+
+
+@pytest.mark.asyncio
+async def test_default_deep_turn_escalation_false_keeps_active_turns_low() -> None:
+    """Default enable_deep_turn_escalation=False keeps active strip turns at reasoning=low."""
+
+    def _strip_pkt(scene_hash: str, n: int) -> ScenePerceptionPacket:
+        marks: dict[str, VisualMark] = {
+            f"S{i}": VisualMark(
+                mark_id=f"S{i}",
+                kind="strip_item",
+                center_norm=(100 + i * 40, 780),
+                bbox_norm=(80 + i * 40, 700, 120 + i * 40, 880),
+                label="A",
+                raised=False,
+                strip_index=i,
+            )
+            for i in range(1, n + 1)
+        }
+        marks["B1"] = VisualMark(
+            mark_id="B1",
+            kind="button",
+            center_norm=(690, 560),
+            bbox_norm=(640, 535, 740, 585),
+            label="Play",
+            action_bar=True,
+        )
+        return ScenePerceptionPacket(
+            scene_hash=scene_hash,
+            width=1280,
+            height=720,
+            marks=marks,
+            grid=None,
+            ocr_tokens=(),
+            cv_ms=5.0,
+            ocr_ms=5.0,
+        )
+
+    grounder = _StubGrounder([_strip_pkt("h1", 10), _strip_pkt("h2", 12)])
+    transport = _StubTransport([_frame(30), _frame(90), _frame(150)])
+    stop = StopSignal()
+    seen_efforts: list[str] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_efforts.append(str(body.get("reasoning_effort")))
+        if len(seen_efforts) == 1:
+            return _tool_resp(
+                [
+                    _tc(
+                        "a1",
+                        "act",
+                        {
+                            "summary": "act",
+                            "thought": "t",
+                            "steps": [{"op": "click", "mark": "B1"}],
+                        },
+                    )
+                ]
+            )
+        return _tool_resp([_tc("f2", "finish", {"status": "completed", "summary": "done"})])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        agent = UnifiedGeneralAgent(
+            transport=transport,
+            stop_signal=stop,
+            endpoint_url="https://mock.local/v1/chat/completions",
+            api_key="sk-test",
+            config=GeneralAgentConfig(
+                model="auto/kimi-k3.2-flash",
+                reasoning_effort="low",
+                step_delay_s=0.0,
+                click_gap_ms=0,
+                post_batch_verify_wait_s=0.0,
+            ),
+            grounder=grounder,  # type: ignore[arg-type]
+            client=client,
+        )
+        res = await agent.run(goal="Stay low by default", max_steps=3)
+
+    assert res.ok is True
+    assert seen_efforts == ["low", "low"]
+
+
+# ---------------------------------------------------------------------------
+# 10. v4.2 P0-1, P0-3, P1-3 regressions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_p01_post_act_settle_regrounds_after_frame_and_includes_step_in_history() -> None:
+    """post_act_settle ponders re-grounded after_frame hash/strip_count with S1 in history."""
+
+    def _pkt(scene_hash: str, strip_n: int, *, with_bar: bool) -> ScenePerceptionPacket:
+        marks: dict[str, VisualMark] = {
+            f"S{i}": VisualMark(
+                mark_id=f"S{i}",
+                kind="strip_item",
+                center_norm=(100 + i * 40, 780),
+                bbox_norm=(80 + i * 40, 700, 120 + i * 40, 880),
+                label=str(i),
+                raised=False,
+                strip_index=i,
+            )
+            for i in range(1, strip_n + 1)
+        }
+        if with_bar:
+            marks["B1"] = VisualMark(
+                mark_id="B1",
+                kind="button",
+                center_norm=(500, 620),
+                bbox_norm=(440, 590, 560, 650),
+                label="Go",
+                action_bar=True,
+            )
+        return ScenePerceptionPacket(
+            scene_hash=scene_hash,
+            width=640,
+            height=360,
+            marks=marks,
+            grid=None,
+            ocr_tokens=(),
+            cv_ms=4.0,
+            ocr_ms=2.0,
+        )
+
+    pkt_pre = _pkt("h_pre_action", 3, with_bar=True)
+    pkt_after = _pkt("h_after_action", 1, with_bar=False)
+    grounder = _StubGrounder(
+        [pkt_pre, pkt_after, pkt_after],
+        control_sigs=[frozenset(), frozenset({"B1"}), frozenset({"B1"})],
+    )
+    transport = _StubTransport([_frame(20 + i * 25) for i in range(8)])
+    stop = StopSignal()
+    captured_snaps: list[PonderSnapshot] = []
+
+    async def _capture_ponder(snap: PonderSnapshot) -> dict[str, Any]:
+        captured_snaps.append(snap)
+        return {"strategic_note": "after note", "tactical_hint": "", "skill_patch_idea": ""}
+
+    ponderer = IdlePonderer(stop_signal=stop, infer_fn=_capture_ponder)
+    call_no = 0
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal call_no
+        call_no += 1
+        if call_no == 1:
+            return _tool_resp(
+                [
+                    _tc(
+                        "a1",
+                        "act",
+                        {
+                            "summary": "Execute step one",
+                            "thought": "t",
+                            "board_obs": "pre-action board state",
+                            "steps": [{"op": "click", "mark": "B1"}],
+                        },
+                    )
+                ]
+            )
+        return _tool_resp([_tc("f2", "finish", {"status": "completed", "summary": "done"})])
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+            agent = UnifiedGeneralAgent(
+                transport=transport,
+                stop_signal=stop,
+                endpoint_url="https://mock.local/v1/chat/completions",
+                api_key="sk-test",
+                config=GeneralAgentConfig(
+                    enable_idle_ponder=True,
+                    step_delay_s=0.0,
+                    click_gap_ms=0,
+                    post_batch_verify_wait_s=0.01,
+                    post_act_settle_max_wait_s=0.5,
+                    post_act_static_fallback_s=0.2,
+                    turn_ready_poll_interval_s=0.01,
+                    turn_ready_settle_polls=2,
+                ),
+                grounder=grounder,  # type: ignore[arg-type]
+                ponderer=ponderer,
+                client=client,
+            )
+            res = await agent.run(goal="Check post-act ponder", max_steps=3)
+    finally:
+        await ponderer.aclose()
+
+    assert res.ok is True
+    assert len(captured_snaps) == 1
+    snap = captured_snaps[0]
+    assert snap.source_scene_hash == "h_after_action"
+    assert snap.source_strip_count == 1
+    assert "S1(" in snap.history_tail
+    assert "pre-action board state" in snap.history_tail
+    # Second ground call must be the OCR-disabled ROI re-ground of after_frame.
+    assert grounder.ground_calls[1] == (False, "roi")
+
+
+@pytest.mark.asyncio
+async def test_p01_window_switch_clears_ponder_resets_hint_isolates_history_and_no_mismatch(
+) -> None:
+    """open_browser/switch_window clears ponder, resets hint, isolates history, no mismatch."""
+
+    class _ResetTrackingGrounder(_StubGrounder):
+        def __init__(self, packets: Sequence[ScenePerceptionPacket]) -> None:
+            super().__init__(packets)
+            self.reset_hint_calls = 0
+
+        def reset_hint(self) -> None:
+            self.reset_hint_calls += 1
+
+    class _FakeBrowserSession:
+        def __init__(self, hwnd: int) -> None:
+            self.hwnd = hwnd
+            self.pid = 7777
+            self.url = "https://example.com"
+
+    class _FakeBrowser:
+        def __init__(self) -> None:
+            self.active_session: _FakeBrowserSession | None = None
+
+        def open(self, url_or_query: str, *, grant_id: str) -> _FakeBrowserSession:
+            _ = (url_or_query, grant_id)
+            self.active_session = _FakeBrowserSession(hwnd=909)
+            return self.active_session
+
+        def close(self) -> None:
+            self.active_session = None
+
+    pkt = _make_packet(scene_hash="h_sw", with_action_bar=True, with_grid=False)
+    grounder = _ResetTrackingGrounder([pkt])
+    transport = _StubTransport([_frame(30 + i * 20) for i in range(10)])
+    stop = StopSignal()
+    captured_tails: list[str] = []
+    step_records: list[dict[str, Any]] = []
+
+    async def _ponder(snap: PonderSnapshot) -> dict[str, Any]:
+        captured_tails.append(snap.history_tail)
+        return {"strategic_note": "seeded note", "tactical_hint": "", "skill_patch_idea": ""}
+
+    ponderer = IdlePonderer(stop_signal=stop, infer_fn=_ponder)
+    browser = _FakeBrowser()
+    call_no = 0
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal call_no
+        call_no += 1
+        if call_no == 1:
+            return _tool_resp(
+                [
+                    _tc(
+                        "s1",
+                        "wait_screen",
+                        {
+                            "duration_ms": 200,
+                            "reason": "seed primary ponder",
+                            "summary": "Primary step note",
+                            "thought": "t",
+                        },
+                    )
+                ]
+            )
+        if call_no == 2:
+            return _tool_resp(
+                [
+                    _tc(
+                        "s2",
+                        "open_browser",
+                        {"url_or_query": "https://example.com"},
+                    )
+                ]
+            )
+        if call_no == 3:
+            return _tool_resp(
+                [
+                    _tc(
+                        "s3",
+                        "wait_screen",
+                        {
+                            "duration_ms": 200,
+                            "reason": "browser wait",
+                            "summary": "Browser step note",
+                            "thought": "t",
+                        },
+                    )
+                ]
+            )
+        if call_no == 4:
+            return _tool_resp([_tc("s4", "switch_window", {"target": "primary"})])
+        if call_no == 5:
+            return _tool_resp(
+                [
+                    _tc(
+                        "s5",
+                        "wait_screen",
+                        {
+                            "duration_ms": 200,
+                            "reason": "back on primary",
+                            "summary": "Primary resumed note",
+                            "thought": "t",
+                        },
+                    )
+                ]
+            )
+        return _tool_resp([_tc("f6", "finish", {"status": "completed", "summary": "done"})])
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+            agent = UnifiedGeneralAgent(
+                transport=transport,
+                stop_signal=stop,
+                endpoint_url="https://mock.local/v1/chat/completions",
+                api_key="sk-test",
+                grant_id="grant-1",
+                browser_controller=browser,
+                config=GeneralAgentConfig(
+                    enable_idle_ponder=True,
+                    step_delay_s=0.0,
+                    click_gap_ms=0,
+                    post_batch_verify_wait_s=0.0,
+                    turn_ready_poll_interval_s=0.01,
+                    turn_ready_settle_polls=1,
+                    turn_ready_max_wait_s=0.5,
+                ),
+                grounder=grounder,  # type: ignore[arg-type]
+                ponderer=ponderer,
+                client=client,
+                callbacks=GeneralAgentCallbacks(
+                    on_step_record=lambda r: step_records.append(dict(r))
+                ),
+            )
+            res = await agent.run(goal="Switch windows cleanly", max_steps=7)
+    finally:
+        await ponderer.aclose()
+
+    assert res.ok is True
+    assert grounder.reset_hint_calls == 2
+    assert step_records[1]["tool"] == "open_browser"
+    assert step_records[1]["execution_mismatch"] is False
+    assert step_records[3]["tool"] == "switch_window"
+    assert step_records[3]["execution_mismatch"] is False
+    # Browser wait sees ONLY browser history; resumed primary sees primary history without browser.
+    assert len(captured_tails) == 3
+    assert "Primary step note" in captured_tails[0]
+    assert "Primary step note" not in captured_tails[1]
+    assert "Browser step note" in captured_tails[1]
+    assert "Primary step note" in captured_tails[2]
+    assert "Browser step note" not in captured_tails[2]
+    # Note produced before switch_window was cleared so step 5 did not consume stale note.
+    assert step_records[4]["ponder_used"] is False
+
+
+@pytest.mark.asyncio
+async def test_p03_default_idle_ponder_disabled_triggers_zero_ponder_calls() -> None:
+    """Default enable_idle_ponder=False triggers 0 ponder calls even with ponderer injected."""
+    pkt = _make_packet(scene_hash="h_off", with_action_bar=True, with_grid=False)
+    grounder = _StubGrounder([pkt, pkt], control_sigs=[frozenset(), frozenset({"B1"})])
+    transport = _StubTransport([_frame(30), _frame(90), _frame(150)])
+    stop = StopSignal()
+    ponder_calls = [0]
+
+    async def _never_called(_snap: PonderSnapshot) -> dict[str, Any]:
+        ponder_calls[0] += 1
+        return {"strategic_note": "unexpected", "tactical_hint": "", "skill_patch_idea": ""}
+
+    ponderer = IdlePonderer(stop_signal=stop, infer_fn=_never_called)
+    call_no = 0
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal call_no
+        call_no += 1
+        if call_no == 1:
+            return _tool_resp(
+                [
+                    _tc(
+                        "a1",
+                        "act",
+                        {
+                            "summary": "act",
+                            "thought": "t",
+                            "steps": [{"op": "click", "mark": "B1"}],
+                        },
+                    )
+                ]
+            )
+        if call_no == 2:
+            return _tool_resp(
+                [
+                    _tc(
+                        "w2",
+                        "wait_screen",
+                        {"duration_ms": 200, "reason": "wait", "summary": "wait"},
+                    )
+                ]
+            )
+        return _tool_resp([_tc("f3", "finish", {"status": "completed", "summary": "done"})])
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+            agent = UnifiedGeneralAgent(
+                transport=transport,
+                stop_signal=stop,
+                endpoint_url="https://mock.local/v1/chat/completions",
+                api_key="sk-test",
+                config=GeneralAgentConfig(
+                    step_delay_s=0.0,
+                    click_gap_ms=0,
+                    post_batch_verify_wait_s=0.01,
+                    post_act_settle_max_wait_s=0.2,
+                    turn_ready_poll_interval_s=0.01,
+                    turn_ready_settle_polls=1,
+                ),
+                grounder=grounder,  # type: ignore[arg-type]
+                ponderer=ponderer,
+                client=client,
+            )
+            res = await agent.run(goal="Default ponder off", max_steps=4)
+    finally:
+        await ponderer.aclose()
+
+    assert res.ok is True
+    assert ponder_calls[0] == 0
+    assert ponderer.calls_started == 0
+
+
+@pytest.mark.asyncio
+async def test_p03_shared_gateway_lock_serializes_ponder_and_cancels_under_50ms() -> None:
+    """Shared gateway_lock enforces max_in_flight==1 and StopSignal cancels lock wait <50ms."""
+    stop = StopSignal()
+    shared_lock = asyncio.Lock()
+    in_flight = 0
+    max_in_flight = 0
+    post_entered = asyncio.Event()
+
+    async def _slow_ponder(_snap: PonderSnapshot) -> dict[str, Any]:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.06)
+            return {"strategic_note": "ok", "tactical_hint": "", "skill_patch_idea": ""}
+        finally:
+            in_flight -= 1
+
+    class _CountingTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, max_in_flight
+            _ = request
+            post_entered.set()
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                await asyncio.sleep(0.04)
+                return _tool_resp([_tc("f", "finish", {"status": "completed", "summary": "ok"})])
+            finally:
+                in_flight -= 1
+
+    ponderer = IdlePonderer(stop_signal=stop, infer_fn=_slow_ponder, gateway_lock=shared_lock)
+    transport = _StubTransport([_frame(40)])
+
+    try:
+        async with httpx.AsyncClient(transport=_CountingTransport()) as client:
+            agent = UnifiedGeneralAgent(
+                transport=transport,
+                stop_signal=stop,
+                endpoint_url="https://mock.local/v1/chat/completions",
+                api_key="sk-test",
+                config=GeneralAgentConfig(enable_idle_ponder=True, step_delay_s=0.0),
+                ponderer=ponderer,
+                gateway_lock=shared_lock,
+                client=client,
+            )
+            assert ponderer.start(
+                PonderSnapshot(
+                    source_scene_hash="h_lock",
+                    scene_text="scene",
+                    history_tail="",
+                    feedback_or_error="",
+                    goal="serialize",
+                    created_at_mono=time.monotonic(),
+                    source_step=1,
+                )
+            )
+            await asyncio.sleep(0.01)
+            status, payload, err = await agent._post_llm(
+                client,
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[],
+                tool_choice="auto",
+                timeout_s=5.0,
+            )
+            assert status == 200 and payload is not None and err == ""
+            assert max_in_flight == 1
+
+            # Verify StopSignal cancels _post_llm blocked on _gateway_lock in <50ms.
+            post_entered.clear()
+            stop.register_callback(agent._on_stop_signal)
+            await shared_lock.acquire()
+            try:
+                post_task = asyncio.create_task(
+                    agent._post_llm(
+                        client,
+                        messages=[{"role": "user", "content": "blocked"}],
+                        tools=[],
+                        tool_choice="auto",
+                        timeout_s=10.0,
+                    )
+                )
+                await asyncio.sleep(0.02)
+                t_stop_box: list[float] = []
+
+                def _trigger() -> None:
+                    t_stop_box.append(time.perf_counter())
+                    stop.trigger_stop("escape_hotkey")
+
+                th = threading.Thread(target=_trigger)
+                th.start()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(post_task, timeout=1.0)
+                elapsed_ms = (time.perf_counter() - t_stop_box[0]) * 1000.0
+                th.join(timeout=1.0)
+            finally:
+                shared_lock.release()
+                stop.unregister_callback(agent._on_stop_signal)
+
+            assert elapsed_ms < 50.0, f"Waiting on _gateway_lock took {elapsed_ms:.2f}ms to cancel"
+            assert not post_entered.is_set()
+    finally:
+        await ponderer.aclose()
+
+
+@pytest.mark.asyncio
+async def test_p13_zoom_fallback_retry_preserves_step_reasoning_effort() -> None:
+    """zoom_fallback_retried preserves the step's escalated/configured reasoning_effort."""
+    pkt = _make_packet(scene_hash="h_zoom", with_action_bar=True, with_grid=False)
+    grounder = _StubGrounder([pkt])
+    transport = _StubTransport([_frame(40)])
+    stop = StopSignal()
+    seen_efforts: list[str] = []
+    call_idx = 0
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        body = json.loads(req.content.decode("utf-8"))
+        seen_efforts.append(str(body.get("reasoning_effort")))
+        call_idx += 1
+        if call_idx == 1:
+            return _tool_resp(
+                [
+                    _tc(
+                        "z1",
+                        "zoom_inspect",
+                        {"x1": 100, "y1": 100, "x2": 300, "y2": 300, "reason": "inspect"},
+                    )
+                ]
+            )
+        if call_idx == 2:
+            return httpx.Response(400, text="multimodal follow-up unsupported")
+        return _tool_resp([_tc("f1", "finish", {"status": "completed", "summary": "done"})])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        agent = UnifiedGeneralAgent(
+            transport=transport,
+            stop_signal=stop,
+            endpoint_url="https://mock.local/v1/chat/completions",
+            api_key="sk-test",
+            config=GeneralAgentConfig(
+                model="auto/kimi-k3.2-flash",
+                reasoning_effort="low",
+                enable_deep_turn_escalation=True,
+                step_delay_s=0.0,
+            ),
+            grounder=grounder,  # type: ignore[arg-type]
+            client=client,
+        )
+        res = await agent.run(goal="Verify zoom fallback effort", max_steps=2)
+
+    assert res.ok is True
+    assert agent.zoom_image_supported is False
+    assert seen_efforts == ["medium", "medium", "medium"]
+
+
+@pytest.mark.asyncio
+async def test_p01_ponderer_truncated_length_returns_none_and_keeps_count() -> None:
+    """IdlePonderer treats finish_reason='length' as None without incrementing calls_succeeded."""
+    stop = StopSignal()
+
+    def _truncated(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"role": "assistant", "content": '{"strategic_note":"cut'},
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_truncated)) as client:
+        ponderer = IdlePonderer(
+            stop_signal=stop,
+            endpoint_url="https://mock.local/v1/chat/completions",
+            api_key="sk-test",
+            client=client,
+        )
+        try:
+            assert ponderer.start(
+                PonderSnapshot(
+                    source_scene_hash="h_len",
+                    scene_text="scene",
+                    history_tail="",
+                    feedback_or_error="",
+                    goal="test",
+                    created_at_mono=time.monotonic(),
+                    source_step=1,
+                )
+            )
+            await asyncio.sleep(0.05)
+            assert ponderer.calls_succeeded == 0
+            assert ponderer.latest_note is None
+        finally:
+            await ponderer.aclose()

@@ -64,6 +64,7 @@ class IdleGateObservation:
     oscillating_cells_masked: int
     settle_streak: int
     elapsed_ms: float
+    frame_motion_cells: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +215,7 @@ class VisualIdleGate:
                 oscillating_cells_masked=self.oscillating_cell_count,
                 settle_streak=0,
                 elapsed_ms=elapsed_ms,
+                frame_motion_cells=0,
             )
 
         curr_sig = thumb_signature(frame_bgr, cols=self._grid_cols, rows=self._grid_rows)
@@ -224,6 +226,9 @@ class VisualIdleGate:
         )
 
         if is_first_poll:
+            frame_motion_cells = int(
+                np.count_nonzero((~self._osc_mask) & (step_max >= self._osc_jump_threshold))
+            )
             base_gray = np.abs(curr_sig[0] - self._base_sig[0])
             base_edge = np.abs(curr_sig[1] - self._base_sig[1])
             base_max = np.maximum(base_gray, base_edge)
@@ -245,6 +250,7 @@ class VisualIdleGate:
                     oscillating_cells_masked=self.oscillating_cell_count,
                     settle_streak=0,
                     elapsed_ms=elapsed_ms,
+                    frame_motion_cells=frame_motion_cells,
                 )
             decision: IdleDecision = (
                 "max_wait_timeout" if elapsed_ms >= self._max_idle_wait_s * 1000.0 else "continue"
@@ -255,6 +261,7 @@ class VisualIdleGate:
                 oscillating_cells_masked=self.oscillating_cell_count,
                 settle_streak=0,
                 elapsed_ms=elapsed_ms,
+                frame_motion_cells=frame_motion_cells,
             )
 
         # Track frame-to-frame jumps only from the second observation onward.
@@ -273,6 +280,10 @@ class VisualIdleGate:
             # Drop stale jumps for recovered cells so they are not re-masked on the next poll.
             for past in self._jump_history:
                 past[recovered] = False
+
+        frame_motion_cells = int(
+            np.count_nonzero((~self._osc_mask) & (step_max >= self._osc_jump_threshold))
+        )
 
         base_gray = np.abs(curr_sig[0] - self._base_sig[0])
         base_edge = np.abs(curr_sig[1] - self._base_sig[1])
@@ -320,6 +331,7 @@ class VisualIdleGate:
             oscillating_cells_masked=self.oscillating_cell_count,
             settle_streak=self._settle_streak,
             elapsed_ms=elapsed_ms,
+            frame_motion_cells=frame_motion_cells,
         )
 
 
@@ -450,6 +462,7 @@ def run_turn_ready_wait(
     last_control_sig: frozenset[str] = active_spec.prev_control_signature
 
     saw_controls_absent = len(active_spec.prev_control_signature) < active_spec.min_control_count
+    controls_confirmed_absent = False
     candidate_sig: frozenset[str] | None = None
     control_settle_streak = 0
     controls_only_mode = active_spec.watch_controls_appear and control_probe_fn is not None
@@ -528,7 +541,7 @@ def run_turn_ready_wait(
         obs = gate.observe(frame_bgr, now_mono=now_mono, geometry_token=frame_token)
         last_changed = obs.changed_non_osc_cells
         last_masked = obs.oscillating_cells_masked
-        if obs.changed_non_osc_cells > 0:
+        if obs.frame_motion_cells > 0:
             last_motion_mono = now_mono
 
         if obs.decision == "geometry_changed":
@@ -546,11 +559,13 @@ def run_turn_ready_wait(
         if control_probe_fn is not None:
             curr_sig = _probe_controls_safe(control_probe_fn, frame_bgr)
             if curr_sig is None:
+                controls_confirmed_absent = False
                 candidate_sig = None
                 control_settle_streak = 0
             else:
                 last_control_sig = curr_sig
-                if len(curr_sig) < active_spec.min_control_count:
+                controls_confirmed_absent = len(curr_sig) < active_spec.min_control_count
+                if controls_confirmed_absent:
                     saw_controls_absent = True
                     candidate_sig = None
                     control_settle_streak = 0
@@ -585,7 +600,7 @@ def run_turn_ready_wait(
             controls_only_mode
             and active_spec.static_fallback_s > 0.0
             and control_settle_streak == 0
-            and len(last_control_sig) < active_spec.min_control_count
+            and controls_confirmed_absent
             and (now_mono - last_motion_mono) >= active_spec.static_fallback_s
         ):
             return IdleWaitOutcome(

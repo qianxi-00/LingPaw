@@ -211,6 +211,10 @@ class DualDecoupledOrchestrator:
         if not self._closed:
             self._loop.call_soon_threadsafe(self.cancel_active_task, session)
 
+    @property
+    def has_active_tasks(self) -> bool:
+        return any(not task.done() for task in self._running)
+
     def cancel_active_task(self, before_session: int | None = None) -> None:
         for task, session in self._running.items():
             if before_session is None or session < before_session:

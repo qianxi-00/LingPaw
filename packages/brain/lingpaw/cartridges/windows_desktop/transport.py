@@ -215,16 +215,20 @@ class WindowsDesktopTransport:
         *,
         norm_points: Sequence[tuple[int, int]] = (),
         use_rate_limit: bool = True,
-    ) -> tuple[FrameGeometry | None, list[tuple[int, int]], ToolResult | None]:
+        is_keyboard: bool = False,
+    ) -> tuple[FrameGeometry | None, list[tuple[int, int]], Any | None, ToolResult | None]:
         stop = self._core.stop_signal
         if stop.is_stopped:
-            return None, [], ToolResult(ok=False, code="stopped", message="Transport stopped")
+            return None, [], None, ToolResult(ok=False, code="stopped", message="Transport stopped")
 
-        hwnd = self.current_target_id()
-        if hwnd <= 0:
+        with self._state_lock:
+            initial_hwnd = self._target_hwnd
+            initial_bind_epoch = self._bind_epoch
+        if initial_hwnd <= 0:
             return (
                 None,
                 [],
+                None,
                 ToolResult(ok=False, code="target_hwnd_unbound", message="No window bound"),
             )
 
@@ -235,6 +239,7 @@ class WindowsDesktopTransport:
                 return (
                     None,
                     [],
+                    None,
                     ToolResult(
                         ok=False,
                         code="invalid_coordinates",
@@ -243,44 +248,151 @@ class WindowsDesktopTransport:
                 )
             validated_pts.append(valid)
 
-        with self._capture_lock:
-            geom = self._resolve_live_geometry(hwnd)
+        initial_grant_id = self._grant_id_provider()
+        initial_session = stop.session_counter
 
-        if DesktopSafetyGuard.is_uac_or_elevated(
-            {
-                "window_title": geom.title,
-                "class_name": geom.class_name,
-                "is_elevated": geom.is_elevated,
-                "is_secure_desktop": geom.is_secure_desktop,
-            }
-        ):
-            self._core.trigger_emergency_stop("uac_or_elevated_window")
-            return (
-                None,
-                [],
-                ToolResult(
-                    ok=False,
-                    code="uac_or_elevated_window",
-                    message="Hard-stopped on UAC/elevated window",
-                ),
-            )
-
-        if validated_pts and (geom.client_width <= 0 or geom.client_height <= 0):
-            return (
-                None,
-                [],
-                ToolResult(
-                    ok=False,
-                    code="invalid_window_geometry",
-                    message="Window client area is empty",
-                ),
-            )
-
-        for nx, ny in validated_pts:
-            if self.is_norm_point_occluded(nx, ny, geom.client_rect):
+        while True:
+            # Wait outside _capture_lock and physical lease.
+            if use_rate_limit and not self._rate_limiter.wait_until_ready(stop):
                 return (
                     None,
                     [],
+                    None,
+                    ToolResult(
+                        ok=False,
+                        code="stopped",
+                        message="Stopped during rate-limit wait",
+                    ),
+                )
+
+            if stop.is_stopped or stop.session_counter != initial_session:
+                return (
+                    None,
+                    [],
+                    None,
+                    ToolResult(
+                        ok=False,
+                        code="stopped",
+                        message="Session stopped or changed during rate-limit wait",
+                    ),
+                )
+            with self._state_lock:
+                cur_hwnd = self._target_hwnd
+                cur_bind_epoch = self._bind_epoch
+            if cur_hwnd != initial_hwnd or cur_bind_epoch != initial_bind_epoch:
+                return (
+                    None,
+                    [],
+                    None,
+                    ToolResult(
+                        ok=False,
+                        code="target_changed",
+                        message="Target window changed during rate-limit wait",
+                    ),
+                )
+            if self._grant_id_provider() != initial_grant_id:
+                return (
+                    None,
+                    [],
+                    None,
+                    ToolResult(
+                        ok=False,
+                        code="grant_changed",
+                        message="Active grant changed during rate-limit wait",
+                    ),
+                )
+
+            is_uac = False
+            empty_rect = False
+            not_foreground = False
+            occluded = False
+            phys_pts: list[tuple[int, int]] = []
+            with self._capture_lock:
+                geom = self._resolve_live_geometry(initial_hwnd)
+                if DesktopSafetyGuard.is_uac_or_elevated(
+                    {
+                        "window_title": geom.title,
+                        "class_name": geom.class_name,
+                        "is_elevated": geom.is_elevated,
+                        "is_secure_desktop": geom.is_secure_desktop,
+                    }
+                ):
+                    is_uac = True
+                elif validated_pts and (geom.client_width <= 0 or geom.client_height <= 0):
+                    empty_rect = True
+                else:
+                    if is_keyboard:
+                        get_fg = getattr(self._capturer.backend, "get_foreground_hwnd", None)
+                        if callable(get_fg):
+                            fg_hwnd = get_fg()
+                            if (
+                                type(fg_hwnd) is int
+                                and fg_hwnd != 0
+                                and fg_hwnd != initial_hwnd
+                            ):
+                                not_foreground = True
+                    if not not_foreground:
+                        phys_pts = [
+                            LetterboxCanvas.norm_to_client_physical_xy(nx, ny, geom.client_rect)
+                            for nx, ny in validated_pts
+                        ]
+                        is_occluded_fn = getattr(self._capturer, "is_occluded", None)
+                        for (nx, ny), (px, py) in zip(validated_pts, phys_pts, strict=True):
+                            if callable(is_occluded_fn):
+                                hit_occluded = bool(
+                                    is_occluded_fn(
+                                        initial_hwnd,
+                                        geom.client_rect,
+                                        sample_points=((px, py),),
+                                    )
+                                )
+                            else:
+                                hit_occluded = self.is_norm_point_occluded(
+                                    nx, ny, geom.client_rect
+                                )
+                            if hit_occluded:
+                                occluded = True
+                                break
+
+            if is_uac:
+                self._core.trigger_emergency_stop("uac_or_elevated_window")
+                return (
+                    None,
+                    [],
+                    None,
+                    ToolResult(
+                        ok=False,
+                        code="uac_or_elevated_window",
+                        message="Hard-stopped on UAC/elevated window",
+                    ),
+                )
+            if empty_rect:
+                return (
+                    None,
+                    [],
+                    None,
+                    ToolResult(
+                        ok=False,
+                        code="invalid_window_geometry",
+                        message="Window client area is empty",
+                    ),
+                )
+            if not_foreground:
+                return (
+                    None,
+                    [],
+                    None,
+                    ToolResult(
+                        ok=False,
+                        code="target_not_foreground",
+                        message="Target window is not foreground for keyboard input",
+                    ),
+                )
+            if occluded:
+                return (
+                    None,
+                    [],
+                    None,
                     ToolResult(
                         ok=False,
                         code="target_occluded",
@@ -288,18 +400,55 @@ class WindowsDesktopTransport:
                     ),
                 )
 
-        if use_rate_limit and not self._rate_limiter.acquire_slot(stop):
-            return (
-                None,
-                [],
-                ToolResult(ok=False, code="stopped", message="Stopped during rate-limit wait"),
-            )
+            lease, lease_err = self._acquire_lease(geom)
+            if lease_err is not None or lease is None:
+                return (
+                    None,
+                    [],
+                    None,
+                    lease_err or ToolResult(ok=False, code="lease_failed"),
+                )
 
-        phys_pts = [
-            LetterboxCanvas.norm_to_client_physical_xy(nx, ny, geom.client_rect)
-            for nx, ny in validated_pts
-        ]
-        return geom, phys_pts, None
+            if stop.is_stopped or stop.session_counter != initial_session:
+                lease.release()
+                return (
+                    None,
+                    [],
+                    None,
+                    ToolResult(ok=False, code="stopped", message="Stopped before dispatch"),
+                )
+            with self._state_lock:
+                cur_hwnd = self._target_hwnd
+                cur_bind_epoch = self._bind_epoch
+            if cur_hwnd != initial_hwnd or cur_bind_epoch != initial_bind_epoch:
+                lease.release()
+                return (
+                    None,
+                    [],
+                    None,
+                    ToolResult(
+                        ok=False,
+                        code="target_changed",
+                        message="Target window changed before dispatch",
+                    ),
+                )
+
+            if use_rate_limit and not self._rate_limiter.try_commit_slot(stop):
+                lease.release()
+                if stop.is_stopped or stop.session_counter != initial_session:
+                    return (
+                        None,
+                        [],
+                        None,
+                        ToolResult(
+                            ok=False,
+                            code="stopped",
+                            message="Stopped during rate-limit commit",
+                        ),
+                    )
+                continue
+
+            return geom, phys_pts, lease, None
 
     def _acquire_lease(self, geom: FrameGeometry) -> tuple[Any | None, ToolResult | None]:
         grant_id = self._grant_id_provider()
@@ -333,13 +482,10 @@ class WindowsDesktopTransport:
             return ToolResult(ok=False, code="invalid_button", message=f"Invalid button {button!r}")
         if type(clicks) is not int or clicks < 1 or clicks > 2:
             return ToolResult(ok=False, code="invalid_clicks", message="clicks must be 1 or 2")
-        geom, phys_pts, err = self._prepare_dispatch(norm_points=((nx, ny),))
-        if err is not None or geom is None:
+        geom, phys_pts, lease, err = self._prepare_dispatch(norm_points=((nx, ny),))
+        if err is not None or geom is None or lease is None:
             return err or ToolResult(ok=False, code="prepare_failed")
         px, py = phys_pts[0]
-        lease, lease_err = self._acquire_lease(geom)
-        if lease_err is not None or lease is None:
-            return lease_err or ToolResult(ok=False, code="lease_failed")
 
         local_session = self._make_cursor_session() if self._active_cursor_session is None else None
         if local_session is not None:
@@ -378,13 +524,10 @@ class WindowsDesktopTransport:
         move_ms: int = 380,
         release_ms: int = 100,
     ) -> ToolResult:
-        geom, phys_pts, err = self._prepare_dispatch(norm_points=((nx1, ny1), (nx2, ny2)))
-        if err is not None or geom is None:
+        geom, phys_pts, lease, err = self._prepare_dispatch(norm_points=((nx1, ny1), (nx2, ny2)))
+        if err is not None or geom is None or lease is None:
             return err or ToolResult(ok=False, code="prepare_failed")
         (x1, y1), (x2, y2) = phys_pts[0], phys_pts[1]
-        lease, lease_err = self._acquire_lease(geom)
-        if lease_err is not None or lease is None:
-            return lease_err or ToolResult(ok=False, code="lease_failed")
 
         local_session = self._make_cursor_session() if self._active_cursor_session is None else None
         if local_session is not None:
@@ -419,13 +562,12 @@ class WindowsDesktopTransport:
         )
 
     def hover(self, nx: int, ny: int, *, duration_ms: int = 400) -> ToolResult:
-        geom, phys_pts, err = self._prepare_dispatch(norm_points=((nx, ny),), use_rate_limit=False)
-        if err is not None or geom is None:
+        geom, phys_pts, lease, err = self._prepare_dispatch(
+            norm_points=((nx, ny),), use_rate_limit=True
+        )
+        if err is not None or geom is None or lease is None:
             return err or ToolResult(ok=False, code="prepare_failed")
         px, py = phys_pts[0]
-        lease, lease_err = self._acquire_lease(geom)
-        if lease_err is not None or lease is None:
-            return lease_err or ToolResult(ok=False, code="lease_failed")
 
         local_session = self._make_cursor_session() if self._active_cursor_session is None else None
         if local_session is not None:
@@ -449,13 +591,10 @@ class WindowsDesktopTransport:
         )
 
     def scroll(self, nx: int, ny: int, delta: int) -> ToolResult:
-        geom, phys_pts, err = self._prepare_dispatch(norm_points=((nx, ny),))
-        if err is not None or geom is None:
+        geom, phys_pts, lease, err = self._prepare_dispatch(norm_points=((nx, ny),))
+        if err is not None or geom is None or lease is None:
             return err or ToolResult(ok=False, code="prepare_failed")
         px, py = phys_pts[0]
-        lease, lease_err = self._acquire_lease(geom)
-        if lease_err is not None or lease is None:
-            return lease_err or ToolResult(ok=False, code="lease_failed")
 
         local_session = self._make_cursor_session() if self._active_cursor_session is None else None
         if local_session is not None:
@@ -479,12 +618,9 @@ class WindowsDesktopTransport:
         )
 
     def press_key(self, key: str) -> ToolResult:
-        geom, _, err = self._prepare_dispatch()
-        if err is not None or geom is None:
+        geom, _, lease, err = self._prepare_dispatch(is_keyboard=True)
+        if err is not None or geom is None or lease is None:
             return err or ToolResult(ok=False, code="prepare_failed")
-        lease, lease_err = self._acquire_lease(geom)
-        if lease_err is not None or lease is None:
-            return lease_err or ToolResult(ok=False, code="lease_failed")
         try:
             with lease:
                 self._driver.press_key(key)
@@ -497,12 +633,9 @@ class WindowsDesktopTransport:
         return ToolResult(ok=True, code="press_key_ok", data={"key": key})
 
     def hotkey(self, keys: Sequence[str]) -> ToolResult:
-        geom, _, err = self._prepare_dispatch()
-        if err is not None or geom is None:
+        geom, _, lease, err = self._prepare_dispatch(is_keyboard=True)
+        if err is not None or geom is None or lease is None:
             return err or ToolResult(ok=False, code="prepare_failed")
-        lease, lease_err = self._acquire_lease(geom)
-        if lease_err is not None or lease is None:
-            return lease_err or ToolResult(ok=False, code="lease_failed")
         try:
             with lease:
                 self._driver.hotkey(list(keys))
@@ -515,12 +648,9 @@ class WindowsDesktopTransport:
         return ToolResult(ok=True, code="hotkey_ok", data={"keys": list(keys)})
 
     def type_text(self, text: str) -> ToolResult:
-        geom, _, err = self._prepare_dispatch()
-        if err is not None or geom is None:
+        geom, _, lease, err = self._prepare_dispatch(is_keyboard=True)
+        if err is not None or geom is None or lease is None:
             return err or ToolResult(ok=False, code="prepare_failed")
-        lease, lease_err = self._acquire_lease(geom)
-        if lease_err is not None or lease is None:
-            return lease_err or ToolResult(ok=False, code="lease_failed")
         try:
             with lease:
                 self._driver.type_text(text)

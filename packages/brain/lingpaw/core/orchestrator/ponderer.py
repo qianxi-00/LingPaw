@@ -6,8 +6,10 @@ Core invariants:
   in-flight task cleanly.
 - Cancels in-flight work in <50ms via ``StopSignal`` callback + ``loop.call_soon_threadsafe``
   and explicit ``cancel_current()``.
-- Enforces TTL (default <=15.0s) and strict ``source_scene_hash`` matching before returning
-  ``tactical_hint`` so stale turn-specific hints can never leak into a changed scene.
+- Enforces TTL (default <=15.0s), strict non-empty ``source_scene_hash`` matching, and
+  ``source_strip_count`` equality (when both sides are known) as a single-shot atomic consumer,
+  dropping the entire note on any mismatch so stale commentary can never leak across turns.
+- Serializes gateway calls with an optional shared ``asyncio.Lock`` (``gateway_lock``).
 """
 
 from __future__ import annotations
@@ -35,7 +37,6 @@ ALLOWED_PONDER_EFFORTS: Final[tuple[str, ...]] = ("none", "low", "medium", "high
 PonderConsumeReason = Literal[
     "matched",
     "hash_mismatch_tactical_dropped",
-    "strategic_active",
     "expired",
     "empty",
 ]
@@ -160,31 +161,22 @@ def parse_ponder_response(raw_text: str) -> tuple[str, str, str]:
 def _format_ponder_note(
     note: PonderNote,
     *,
-    include_tactical: bool,
     age_s: float,
-    cross_turn: bool = False,
 ) -> str | None:
     lines: list[str] = []
     if note.strategic_note:
         lines.append(f"Strategic: {note.strategic_note}")
-    if include_tactical and note.tactical_hint:
+    if note.tactical_hint:
         lines.append(f"TacticalHint: {note.tactical_hint}")
     if note.skill_patch_idea:
         lines.append(f"SkillPatchIdea: {note.skill_patch_idea}")
     if not lines:
         return None
     step_tag = f" | from_step={note.source_step}" if note.source_step > 0 else ""
-    if cross_turn:
-        header = (
-            f"[STRATEGIC_SLOW_BRAIN | cross_turn{step_tag} | age={age_s:.1f}s "
-            f"| latency={note.latency_ms:.0f}ms]"
-        )
-    else:
-        mode_tag = "scene_matched" if include_tactical else "strategic_only_scene_changed"
-        header = (
-            f"[PONDER_NOTE | {mode_tag}{step_tag} | age={age_s:.1f}s "
-            f"| latency={note.latency_ms:.0f}ms]"
-        )
+    header = (
+        f"[PONDER_NOTE | scene_matched{step_tag} | age={age_s:.1f}s "
+        f"| latency={note.latency_ms:.0f}ms]"
+    )
     return "\n".join((header, *lines))
 
 
@@ -204,6 +196,7 @@ class IdlePonderer:
         secrets: Sequence[str] = (),
         client: httpx.AsyncClient | None = None,
         infer_fn: PonderInferFn | None = None,
+        gateway_lock: asyncio.Lock | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         if reasoning_effort not in ALLOWED_PONDER_EFFORTS:
@@ -227,6 +220,7 @@ class IdlePonderer:
         self._client = client
         self._owned_client: httpx.AsyncClient | None = None
         self._infer_fn = infer_fn
+        self._gateway_lock: asyncio.Lock | None = gateway_lock
         self._clock_fn = clock_fn
 
         self._state_lock = threading.Lock()
@@ -234,7 +228,6 @@ class IdlePonderer:
         self._in_flight: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._latest_note: PonderNote | None = None
-        self._active_strategy: PonderNote | None = None
         self._generation = 0
         self._stop_registered = False
         self._closed = False
@@ -243,6 +236,11 @@ class IdlePonderer:
         self._calls_succeeded = 0
         self._calls_failed = 0
         self._last_error: str | None = None
+
+    def set_gateway_lock(self, lock: asyncio.Lock | None) -> None:
+        """Bind or clear an asyncio.Lock shared with foreground LLM gateway calls."""
+        with self._state_lock:
+            self._gateway_lock = lock
 
     @property
     def is_running(self) -> bool:
@@ -302,7 +300,6 @@ class IdlePonderer:
             self._in_flight = None
             if clear_note:
                 self._latest_note = None
-                self._active_strategy = None
         if task is None or task.done():
             return False
         self._cancel_task_threadsafe(loop, task)
@@ -346,20 +343,24 @@ class IdlePonderer:
         current_scene_hash: str,
         *,
         ttl_s: float = 15.0,
+        current_strip_count: int = -1,
     ) -> tuple[str | None, PonderConsumeReason]:
-        """Consume the latest ponder note with strict TTL and scene-hash enforcement.
+        """Atomically consume the latest ponder note with strict TTL, hash, and strip-count gates.
 
+        - Bumps ``_generation`` on consume so late-arriving stale notes cannot overwrite state.
         - Returns ``(None, "empty")`` if no note is available.
         - Returns ``(None, "expired")`` if ``now - note.created_at_mono > ttl_s``.
-        - Includes ``tactical_hint`` ONLY when ``note.source_scene_hash == current_scene_hash``
-          (non-empty), returning ``(text, "matched")``.
-        - Otherwise drops ``tactical_hint`` and returns only non-stale strategic/patch context
-          (or ``None`` if none exists) with reason ``"hash_mismatch_tactical_dropped"``.
+        - Requires non-empty ``current_scene_hash == note.source_scene_hash`` AND, when both
+          ``note.source_strip_count >= 0`` and ``current_strip_count >= 0``, exact equality
+          (``0`` is a valid count; ``-1`` means unknown).
+        - On ANY mismatch drops the ENTIRE note (including ``strategic_note``, ``tactical_hint``,
+          and ``skill_patch_idea``) and returns ``(None, "hash_mismatch_tactical_dropped")``.
         """
         if ttl_s < 0.0:
             raise ValueError("ttl_s must be >= 0.0")
 
         with self._state_lock:
+            self._generation += 1
             note = self._latest_note
             self._latest_note = None
 
@@ -372,22 +373,18 @@ class IdlePonderer:
             return None, "expired"
 
         hash_matched = bool(current_scene_hash) and note.source_scene_hash == current_scene_hash
-        if hash_matched:
-            formatted = _format_ponder_note(note, include_tactical=True, age_s=age_s)
-            if formatted is None:
-                return None, "empty"
-            return formatted, "matched"
+        strip_matched = (
+            note.source_strip_count < 0
+            or current_strip_count < 0
+            or note.source_strip_count == current_strip_count
+        )
+        if not hash_matched or not strip_matched:
+            return None, "hash_mismatch_tactical_dropped"
 
-        formatted = _format_ponder_note(note, include_tactical=False, age_s=age_s)
-        return formatted, "hash_mismatch_tactical_dropped"
-
-    def has_fresh_strategy(self, *, max_age_s: float = 18.0) -> bool:
-        """Return True if a cross-turn strategic blueprint exists within ``max_age_s``."""
-        with self._state_lock:
-            strat = self._active_strategy
-        if strat is None or not strat.strategic_note:
-            return False
-        return max(0.0, self._clock_fn() - strat.created_at_mono) <= max_age_s
+        formatted = _format_ponder_note(note, age_s=age_s)
+        if formatted is None:
+            return None, "empty"
+        return formatted, "matched"
 
     def start_if_idle(self, snapshot: PonderSnapshot) -> bool:
         """Launch a Slow-Brain strategic pass only if none is currently running."""
@@ -403,68 +400,13 @@ class IdlePonderer:
         strategic_ttl_s: float = 45.0,
         current_strip_count: int = -1,
     ) -> tuple[str | None, PonderConsumeReason]:
-        """Consume a fresh ponder note or reuse the active cross-turn strategic blueprint.
-
-        Never aborts an in-flight Slow-Brain pass; drops ``tactical_hint`` on any scene_hash
-        change while keeping ``strategic_note`` alive across turns up to ``strategic_ttl_s``
-        unless the tracked strip count increased or shifted by >= 4 items.
-        """
-        with self._state_lock:
-            pending_note = self._latest_note
-        if (
-            pending_note is not None
-            and pending_note.source_strip_count >= 0
-            and current_strip_count >= 0
-            and (
-                current_strip_count > pending_note.source_strip_count
-                or abs(current_strip_count - pending_note.source_strip_count) >= 4
-            )
-        ):
-            with self._state_lock:
-                if self._latest_note is pending_note:
-                    self._latest_note = None
-                if self._active_strategy is pending_note:
-                    self._active_strategy = None
-            return None, "expired"
-
-        text, reason = self.consume_fresh(current_scene_hash, ttl_s=tactical_ttl_s)
-        if text is not None or reason == "hash_mismatch_tactical_dropped":
-            return text, reason
-
-        with self._state_lock:
-            strat = self._active_strategy
-        if strat is None or not strat.strategic_note:
-            return None, reason
-
-        if (
-            strat.source_strip_count >= 0
-            and current_strip_count >= 0
-            and (
-                current_strip_count > strat.source_strip_count
-                or abs(current_strip_count - strat.source_strip_count) >= 4
-            )
-        ):
-            with self._state_lock:
-                if self._active_strategy is strat:
-                    self._active_strategy = None
-            return None, "expired"
-
-        age_s = max(0.0, self._clock_fn() - strat.created_at_mono)
-        if age_s > strategic_ttl_s:
-            with self._state_lock:
-                if self._active_strategy is strat:
-                    self._active_strategy = None
-            return None, "expired"
-
-        formatted = _format_ponder_note(
-            strat,
-            include_tactical=False,
-            age_s=age_s,
-            cross_turn=True,
+        """Single-shot atomic consumer (cross-turn 45s strategy reuse removed in v4.2)."""
+        _ = strategic_ttl_s
+        return self.consume_fresh(
+            current_scene_hash,
+            ttl_s=tactical_ttl_s,
+            current_strip_count=current_strip_count,
         )
-        if formatted is None:
-            return None, "empty"
-        return formatted, "strategic_active"
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is not None:
             return self._client
@@ -490,7 +432,7 @@ class IdlePonderer:
             f"SceneSummary:\n{snapshot.scene_text[:2800]}",
         ]
         if snapshot.history_tail:
-            sections.append(f"RecentHistory:\n{snapshot.history_tail[:3200]}")
+            sections.append(f"RecentHistory:\n{snapshot.history_tail[-3200:]}")
         if snapshot.feedback_or_error:
             sections.append(f"FeedbackOrError:\n{snapshot.feedback_or_error[:800]}")
         sections.append("Return ONLY the strict JSON object.")
@@ -518,20 +460,20 @@ class IdlePonderer:
                 {"role": "user", "content": user_content},
             ],
         }
-        response = await asyncio.wait_for(
-            client.post(url, headers=headers, json=payload, timeout=self._timeout_s),
-            timeout=self._timeout_s,
-        )
+        response = await client.post(url, headers=headers, json=payload, timeout=self._timeout_s)
         response.raise_for_status()
         data = response.json()
         choices = data.get("choices") or []
         if choices and isinstance(choices[0], dict):
-            msg = choices[0].get("message") or {}
+            choice = choices[0]
+            if choice.get("finish_reason") == "length":
+                return None
+            msg = choice.get("message") or {}
             if isinstance(msg, dict):
                 content = msg.get("content")
-                if isinstance(content, str):
+                if isinstance(content, str) and content.strip():
                     return content
-        return ""
+        return None
 
     def _coerce_note(
         self,
@@ -562,14 +504,51 @@ class IdlePonderer:
         started_mono = self._clock_fn()
         current_task = asyncio.current_task()
         try:
-            if self._infer_fn is not None:
-                raw = await asyncio.wait_for(self._infer_fn(snapshot), timeout=self._timeout_s)
-            else:
-                raw = await self._call_http(snapshot)
+            with self._state_lock:
+                if (
+                    self._closed
+                    or self._stop_signal.is_stopped
+                    or generation != self._generation
+                ):
+                    return
+                gateway_lock = self._gateway_lock
+
+            async def _invoke_infer() -> dict[str, Any] | PonderNote | str | None:
+                if self._infer_fn is not None:
+                    return await self._infer_fn(snapshot)
+                return await self._call_http(snapshot)
+
+            async def _locked_infer() -> dict[str, Any] | PonderNote | str | None:
+                if gateway_lock is not None:
+                    async with gateway_lock:
+                        with self._state_lock:
+                            if (
+                                self._closed
+                                or self._stop_signal.is_stopped
+                                or generation != self._generation
+                            ):
+                                return None
+                        return await _invoke_infer()
+                with self._state_lock:
+                    if (
+                        self._closed
+                        or self._stop_signal.is_stopped
+                        or generation != self._generation
+                    ):
+                        return None
+                return await _invoke_infer()
+
+            raw = await asyncio.wait_for(_locked_infer(), timeout=self._timeout_s)
             if raw is None:
                 return
             latency_ms = max(0.0, (self._clock_fn() - started_mono) * 1000.0)
             note = self._coerce_note(raw, snapshot, latency_ms)
+            if (
+                not note.strategic_note.strip()
+                and not note.tactical_hint.strip()
+                and not note.skill_patch_idea.strip()
+            ):
+                return
 
             with self._state_lock:
                 if (
@@ -579,8 +558,6 @@ class IdlePonderer:
                 ):
                     return
                 self._latest_note = note
-                if note.strategic_note:
-                    self._active_strategy = note
                 self._calls_succeeded += 1
         except asyncio.CancelledError:
             return
@@ -606,7 +583,6 @@ class IdlePonderer:
             self._generation += 1
             self._in_flight = None
             self._latest_note = None
-            self._active_strategy = None
             tasks = tuple(self._tasks)
             unregister = self._stop_registered
             self._stop_registered = False

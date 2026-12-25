@@ -1251,3 +1251,333 @@ async def test_v2_disconnect_stops_core_even_with_v1_open_and_non_ws_stop_flushe
     finally:
         await core_runtime.stop()
         await runtime.stop()
+
+
+# ---------------------------------------------------------------------------
+# v4.2 P0-5: Grant completion, watchdog disarm, single terminal progress
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_p05_finish_settles_grant_disarms_watchdog_and_ws_broadcasts_idle() -> None:
+    """finish(completed) settles grant without phantom heartbeat_timeout and broadcasts IDLE."""
+    import httpx
+    import numpy as np
+
+    from lingpaw.core.orchestrator.general_agent import GeneralAgentConfig, UnifiedGeneralAgent
+    from lingpaw.core.ptc.models import ToolResult
+    from lingpaw.core.runtime.transport import FrameGeometry, TransportFrame
+    from lingpaw.core.runtime.v3_bootstrap import build_v3_runtime, create_v3_app
+
+    class _FinishTransport:
+        transport_kind = "windows_desktop"
+
+        def bind_target(self, _window_id: int) -> None:
+            pass
+
+        def current_target_id(self) -> int:
+            return 505
+
+        def capture(self, *, encode_jpeg: bool = False) -> TransportFrame:
+            _ = encode_jpeg
+            img = np.full((180, 320, 3), 60, dtype=np.uint8)
+            return TransportFrame(
+                frame_bgr=img,
+                geometry=FrameGeometry(
+                    hwnd=505,
+                    title="DemoApp",
+                    class_name="Cls",
+                    client_rect=(0, 0, 320, 180),
+                    window_rect=(0, 0, 320, 180),
+                    pid=42,
+                ),
+                epoch_id=1,
+                epoch_invalidated=False,
+                captured_at_mono=time.monotonic(),
+            )
+
+        def is_norm_point_occluded(
+            self, _nx: int, _ny: int, _rect: tuple[int, int, int, int]
+        ) -> bool:
+            return False
+
+        def click(self, _nx: int, _ny: int, **_kw: Any) -> ToolResult:
+            return ToolResult(ok=True, code="ok")
+
+        def drag(self, *_a: Any, **_kw: Any) -> ToolResult:
+            return ToolResult(ok=True, code="ok")
+
+        def hover(self, *_a: Any, **_kw: Any) -> ToolResult:
+            return ToolResult(ok=True, code="ok")
+
+        def scroll(self, *_a: Any, **_kw: Any) -> ToolResult:
+            return ToolResult(ok=True, code="ok")
+
+        def press_key(self, _key: str) -> ToolResult:
+            return ToolResult(ok=True, code="ok")
+
+        def hotkey(self, _keys: Any) -> ToolResult:
+            return ToolResult(ok=True, code="ok")
+
+        def type_text(self, _text: str) -> ToolResult:
+            return ToolResult(ok=True, code="ok")
+
+        def release_all(self) -> None:
+            pass
+
+    bundle_ref: list[Any] = []
+
+    class _FinishAgentRunner:
+        async def run_command(
+            self,
+            command_text: str,
+            *,
+            task_id: str,
+            on_thought_pill: Any = None,
+            on_task_progress: Any = None,
+            on_action_event: Any = None,
+        ) -> dict[str, Any]:
+            _ = (command_text, task_id, on_thought_pill, on_task_progress, on_action_event)
+            b = bundle_ref[0]
+            grant = b.core_runtime.grant_manager.current_grant()
+            assert grant is not None
+
+            def _handler(_req: httpx.Request) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "finish_reason": "tool_calls",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": None,
+                                    "tool_calls": [
+                                        {
+                                            "id": "fin-1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "finish",
+                                                "arguments": json.dumps(
+                                                    {
+                                                        "status": "completed",
+                                                        "summary": "All done",
+                                                    }
+                                                ),
+                                            },
+                                        }
+                                    ],
+                                },
+                            }
+                        ]
+                    },
+                )
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+                agent = UnifiedGeneralAgent(
+                    transport=_FinishTransport(),  # type: ignore[arg-type]
+                    stop_signal=b.core_runtime.stop_signal,
+                    endpoint_url="https://mock.local/v1/chat/completions",
+                    api_key="sk-test",
+                    config=GeneralAgentConfig(enable_grounding=False, step_delay_s=0.0),
+                    core_runtime=b.core_runtime,
+                    grant_id=grant.grant_id,
+                    client=client,
+                )
+                res = await agent.run(goal="Finish cleanly", max_steps=2)
+                return {
+                    "ok": res.ok,
+                    "stop_reason": res.stop_reason,
+                    "summary": res.summary,
+                }
+
+    bundle = build_v3_runtime(
+        takeover_mode="manual",
+        allow_stop_button_only=True,
+        heartbeat_timeout_s=0.15,
+        general_agent_runner=_FinishAgentRunner(),
+    )
+    bundle_ref.append(bundle)
+    app = create_v3_app(TEST_OWNER_TOKEN, v3_bundle=bundle, manage_runtime_lifecycle=True)
+
+    async with (
+        _run_uvicorn(app) as port,
+        websockets.connect(f"ws://127.0.0.1:{port}/v2/control") as ws,
+    ):
+        await ws.send(json.dumps(v2.build_hello(TEST_OWNER_TOKEN, seq=0)))
+        _ = await ws.recv()
+        _ = await ws.recv()
+
+        await ws.send(
+            json.dumps(
+                v2.build_grant_task_scope(
+                    seq=1,
+                    policy="window_allowlist",
+                    label="finish_test",
+                    allowed_windows=("DemoApp",),
+                )
+            )
+        )
+        grant_msg = v2.validate_message(json.loads(await ws.recv()), channel="/v2/control")
+        assert grant_msg["payload"]["grant_active"] is True
+        old_grant_id = grant_msg["payload"]["grant_id"]
+
+        await ws.send(json.dumps(v2.build_user_text_command(seq=2, text="Finish now")))
+
+        terminal_progress: list[dict[str, Any]] = []
+        idle_states: list[dict[str, Any]] = []
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not (terminal_progress and idle_states):
+            msg = v2.validate_message(
+                json.loads(await asyncio.wait_for(ws.recv(), timeout=1.0)),
+                channel="/v2/control",
+            )
+            if msg["type"] == "task_progress" and msg["payload"]["status"] in (
+                "completed",
+                "failed",
+                "cancelled",
+                "paused",
+            ):
+                terminal_progress.append(msg)
+            elif (
+                msg["type"] == "state_update"
+                and msg["payload"]["phase"] == "idle"
+                and msg["payload"]["grant_active"] is False
+                and msg["payload"]["thought_pill"] == ""
+            ):
+                idle_states.append(msg)
+
+        assert len(terminal_progress) == 1
+        assert terminal_progress[0]["payload"]["status"] == "completed"
+        assert idle_states
+        assert bundle.core_runtime.grant_manager.current_grant() is None
+
+        # Wait past heartbeat_timeout_s=0.15s: watchdog MUST remain disarmed!
+        await asyncio.sleep(0.25)
+        assert bundle.core_runtime.stop_signal.is_stopped is False
+
+        # Settling a stale grant_id must NOT revoke a newer grant.
+        new_grant = bundle.core_runtime.authorize(
+            "window_allowlist", "newer_grant", allowed_windows=("DemoApp",)
+        )
+        assert bundle.core_runtime.complete_grant_session(old_grant_id, "late_finish") is False
+        cur = bundle.core_runtime.grant_manager.current_grant()
+        assert cur is not None and cur.grant_id == new_grant.grant_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "expected_terminal"),
+    [
+        ("finish_completed", "completed"),
+        ("finish_paused", "paused"),
+        ("finish_blocked", "failed"),
+        ("target_window_occluded", "paused"),
+        ("cancelled", "cancelled"),
+    ],
+)
+async def test_p05_run_agent_slot_emits_single_terminal_progress_for_all_outcomes(
+    outcome: str,
+    expected_terminal: str,
+) -> None:
+    """_run_agent_slot emits strictly one terminal task_progress regardless of runner emits."""
+    from lingpaw.core.runtime.v3_bootstrap import build_v3_runtime
+
+    terminal_statuses: list[str] = []
+
+    class _OutcomeRunner:
+        async def run_command(
+            self,
+            command_text: str,
+            *,
+            task_id: str,
+            on_thought_pill: Any = None,
+            on_task_progress: Any = None,
+            on_action_event: Any = None,
+        ) -> dict[str, Any]:
+            _ = (command_text, task_id, on_thought_pill, on_action_event)
+            if on_task_progress is not None:
+                await on_task_progress("running", "Working")
+                # Emit an internal terminal update that _run_agent_slot must collapse.
+                await on_task_progress(expected_terminal, "Inner terminal")
+            if outcome == "finish_completed":
+                return {"ok": True, "stop_reason": "goal_completed", "summary": "ok"}
+            if outcome == "finish_paused":
+                return {"ok": False, "stop_reason": "finish:paused", "summary": "paused"}
+            if outcome == "finish_blocked":
+                return {"ok": False, "stop_reason": "finish:blocked", "summary": "blocked"}
+            if outcome == "target_window_occluded":
+                return {
+                    "ok": False,
+                    "stop_reason": "target_window_occluded",
+                    "summary": "occluded",
+                }
+            raise asyncio.CancelledError("cancelled")
+
+    bundle = build_v3_runtime(
+        takeover_mode="manual",
+        allow_stop_button_only=True,
+        general_agent_runner=_OutcomeRunner(),
+    )
+    bundle.bind_stage_callbacks(
+        on_task_progress=lambda _tid, status, _summary: (
+            terminal_statuses.append(status)
+            if status in ("completed", "failed", "cancelled", "paused")
+            else None
+        )
+    )
+    await bundle.start()
+    try:
+        bundle.core_runtime.authorize("window_allowlist", "slot_test", allowed_windows=("Demo",))
+        tid = await bundle.user_text_command(f"Run {outcome}")
+        assert tid is not None
+        assert bundle.active_runner_task is not None
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(bundle.active_runner_task, timeout=1.0)
+        assert terminal_statuses == [expected_terminal]
+        assert bundle.runner_state == "idle"
+    finally:
+        await bundle.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stop_reason",
+    ["window_not_found", "missing_llm_config", "missing_grant"],
+)
+async def test_p05_preflight_failures_do_not_revoke_active_grant(stop_reason: str) -> None:
+    """Pre-flight failures never revoke the user's active task-scope grant."""
+    from lingpaw.core.runtime.v3_bootstrap import build_v3_runtime
+
+    class _PreflightFailRunner:
+        async def run_command(
+            self,
+            command_text: str,
+            *,
+            task_id: str,
+            on_thought_pill: Any = None,
+            on_task_progress: Any = None,
+            on_action_event: Any = None,
+        ) -> dict[str, Any]:
+            _ = (command_text, task_id, on_thought_pill, on_task_progress, on_action_event)
+            return {"ok": False, "stop_reason": stop_reason, "summary": stop_reason}
+
+    bundle = build_v3_runtime(
+        takeover_mode="manual",
+        allow_stop_button_only=True,
+        general_agent_runner=_PreflightFailRunner(),
+    )
+    await bundle.start()
+    try:
+        grant = bundle.core_runtime.authorize(
+            "window_allowlist", "keep_grant", allowed_windows=("Demo",)
+        )
+        tid = await bundle.user_text_command("Preflight check")
+        assert tid is not None
+        assert bundle.active_runner_task is not None
+        await asyncio.wait_for(bundle.active_runner_task, timeout=1.0)
+        cur = bundle.core_runtime.grant_manager.current_grant()
+        assert cur is not None and cur.grant_id == grant.grant_id
+        assert bundle.runner_state == "idle"
+    finally:
+        await bundle.stop()

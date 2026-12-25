@@ -227,6 +227,19 @@ class CoreSafetyRuntime:
             if phase in TERMINAL_PHASES and self.grant_manager.current_grant() is not None:
                 self.trigger_emergency_stop(f"phase_transition:{phase}")
 
+    def complete_grant_session(self, grant_id: str, reason: str) -> bool:
+        """Atomically revoke the matching grant and disarm guards without triggering StopSignal."""
+        with self._lifecycle_lock:
+            cur = self.grant_manager.current_grant()
+            if not grant_id or cur is None or cur.grant_id != grant_id:
+                return False
+            self.grant_manager.revoke(reason)
+            self.heartbeat_watchdog.disarm()
+            self.input_guard.disarm()
+            if self.strict_guard is not None and self.strict_guard is not self.input_guard:
+                self.strict_guard.disarm()
+            return True
+
     def trigger_emergency_stop(self, reason: str) -> int:
         return self.stop_signal.trigger_stop(reason)
 

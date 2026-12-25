@@ -601,3 +601,240 @@ def test_real_capture_task223_rejects_floating_text_stamp_as_button() -> None:
             f"Floating text stamp misclassified as action_bar on {fname}: "
             f"{p_stamp.action_bar_buttons}"
         )
+
+
+# ---------------------------------------------------------------------------
+# P1-15 Regression Tests: 1-2 item endgame strip detection & hint lifecycle
+# ---------------------------------------------------------------------------
+
+
+def _make_empty_settlement_scene() -> NDArray[np.uint8]:
+    """Synthesize a 1280x720 empty-tray settlement screen with upper summary and short pill."""
+    w, h = 1280, 720
+    canvas = np.full((h, w, 3), (185, 130, 55), dtype=np.uint8)
+    # Upper-center settlement summary card
+    cv2.rectangle(canvas, (380, 110), (900, 320), (242, 238, 228), -1)
+    cv2.rectangle(canvas, (380, 110), (900, 320), (70, 70, 85), 2)
+    # Short centered continue pill button in lower half (height=56px <= 0.14 * 720)
+    cv2.rectangle(canvas, (550, 555), (730, 611), (45, 165, 248), -1)
+    cv2.rectangle(canvas, (550, 555), (730, 611), (255, 255, 255), 2)
+    return canvas
+
+
+def _make_lower_tray_short_pills_scene(*, touching: bool = False) -> NDArray[np.uint8]:
+    """Synthesize 2 short pill buttons (height <= 0.14 * 720) inside the lower tray band."""
+    w, h = 1280, 720
+    canvas = np.full((h, w, 3), (185, 130, 55), dtype=np.uint8)
+    # Match strip foreground color/border so height <= 0.14 * h is the decisive rejection guard.
+    pill_h = 96  # 96 / 720 = 0.1333 <= 0.14
+    y1 = 540
+    y2 = y1 + pill_h
+    if touching:
+        boxes = ((518, y1, 640, y2), (640, y1, 762, y2))
+    else:
+        boxes = ((465, y1, 605, y2), (675, y1, 815, y2))
+    for x1, by1, x2, by2 in boxes:
+        cv2.rectangle(canvas, (x1, by1), (x2, by2), (246, 246, 248), -1)
+        cv2.rectangle(canvas, (x1, by1), (x2, by2), (80, 80, 95), 2)
+    return canvas
+
+
+def test_strip_warm_sequential_tracking_5_3_2_1_0_and_settlement() -> None:
+    grounder = SceneGrounder(enable_ocr=False)
+    frames_and_expected: list[tuple[NDArray[np.uint8], int, list[str]]] = [
+        (
+            _make_strip_and_buttons_scene(
+                num_items=5, raised_indices=(), include_action_buttons=True
+            ),
+            5,
+            [],
+        ),
+        (
+            _make_strip_and_buttons_scene(
+                num_items=3, raised_indices=(), include_action_buttons=True
+            ),
+            3,
+            [],
+        ),
+        (
+            _make_strip_and_buttons_scene(
+                num_items=2, raised_indices=(0,), include_action_buttons=True
+            ),
+            2,
+            ["S1"],
+        ),
+        (
+            _make_strip_and_buttons_scene(
+                num_items=1, raised_indices=(0,), include_action_buttons=True
+            ),
+            1,
+            ["S1"],
+        ),
+        (_make_empty_settlement_scene(), 0, []),
+    ]
+
+    counts: list[int] = []
+    for frame, exp_count, exp_raised in frames_and_expected:
+        pkt = grounder.ground(frame)
+        assert pkt.grid is None
+        counts.append(len(pkt.strip_items))
+        assert len(pkt.strip_items) == exp_count
+        assert [m.mark_id for m in pkt.strip_items if m.raised] == exp_raised
+        prev_cx = -1
+        for item in pkt.strip_items:
+            x1, y1, x2, y2 = item.bbox_norm
+            cx, cy = item.center_norm
+            assert x1 < cx < x2
+            assert y1 < cy < y2
+            assert cx > prev_cx
+            prev_cx = cx
+
+    assert counts == [5, 3, 2, 1, 0]
+
+
+def test_strip_hint_invalidation_after_two_empty_frames_prevents_resurrection() -> None:
+    grounder = SceneGrounder(enable_ocr=False)
+    frame_a = _make_strip_and_buttons_scene(
+        num_items=5, raised_indices=(), include_action_buttons=True
+    )
+    frame_empty = _make_empty_settlement_scene()
+    # A single lower-tray widget matching frame_a's geometry/color that would falsely match
+    # the warm 1-item residual path if the stale hint were still alive.
+    frame_different_lower_widget = _make_strip_and_buttons_scene(
+        num_items=1, raised_indices=(), include_action_buttons=False
+    )
+
+    # Warm hint populated on frame A
+    pkt_a = grounder.ground(frame_a)
+    assert len(pkt_a.strip_items) == 5
+    assert grounder._strip._last_strip_hint is not None
+    assert grounder._strip._last_strip_hint.miss_streak == 0
+
+    # 1st empty frame increments miss_streak to 1 (single-frame flicker tolerance)
+    pkt_e1 = grounder.ground(frame_empty)
+    assert len(pkt_e1.strip_items) == 0
+    assert grounder._strip._last_strip_hint is not None
+    assert grounder._strip._last_strip_hint.miss_streak == 1
+
+    # 2nd consecutive empty frame invalidates the hint completely
+    pkt_e2 = grounder.ground(frame_empty)
+    assert len(pkt_e2.strip_items) == 0
+    assert grounder._strip._last_strip_hint is None
+
+    # Subsequent lower widget MUST NOT resurrect the invalidated hint (A -> empty x2 -> widget)
+    pkt_widget = grounder.ground(frame_different_lower_widget)
+    assert len(pkt_widget.strip_items) == 0
+    assert grounder._strip._last_strip_hint is None
+
+
+def test_detect_strip_only_does_not_populate_or_mutate_hint() -> None:
+    frame_5 = _make_strip_and_buttons_scene(num_items=5, raised_indices=())
+    frame_3 = _make_strip_and_buttons_scene(num_items=3, raised_indices=())
+    frame_empty = _make_empty_settlement_scene()
+
+    # Cold grounder: detect_strip_only must NOT populate _last_strip_hint.
+    cold = SceneGrounder(enable_ocr=False)
+    assert cold._strip._last_strip_hint is None
+    cold_items = cold.detect_strip_only(frame_5)
+    assert len(cold_items) == 5
+    assert cold._strip._last_strip_hint is None
+
+    # Warm grounder: detect_strip_only must NOT mutate or invalidate _last_strip_hint.
+    warm = SceneGrounder(enable_ocr=False)
+    assert len(warm.ground(frame_5).strip_items) == 5
+    hint_before = warm._strip._last_strip_hint
+    assert hint_before is not None
+
+    for _ in range(3):
+        assert warm.detect_strip_only(frame_empty) == ()
+        assert warm._strip._last_strip_hint is hint_before
+        assert warm._strip._last_strip_hint.miss_streak == 0
+
+    items_3 = warm.detect_strip_only(frame_3)
+    assert len(items_3) == 3
+    assert warm._strip._last_strip_hint is hint_before
+
+
+def test_scene_grounder_reset_hint_clears_cached_hint() -> None:
+    grounder = SceneGrounder(enable_ocr=False)
+    frame_5 = _make_strip_and_buttons_scene(num_items=5, raised_indices=())
+    frame_1 = _make_strip_and_buttons_scene(num_items=1, raised_indices=(0,))
+
+    assert len(grounder.ground(frame_5).strip_items) == 5
+    assert grounder._strip._last_strip_hint is not None
+    assert len(grounder.detect_strip_only(frame_1)) == 1
+
+    grounder.reset_hint()
+    assert grounder._strip._last_strip_hint is None
+    assert len(grounder.ground(frame_1).strip_items) == 0
+
+
+@pytest.mark.parametrize(
+    ("raised_indices", "expected_raised"),
+    [((0,), ["S1"]), ((1,), ["S2"])],
+)
+def test_cold_start_two_item_strip_with_raised_item(
+    raised_indices: tuple[int, ...],
+    expected_raised: list[str],
+) -> None:
+    # Fresh detector with zero prior hint on 1280x720 2-item strip (26px raise)
+    grounder = SceneGrounder(enable_ocr=False)
+    assert grounder._strip._last_strip_hint is None
+
+    frame_2 = _make_strip_and_buttons_scene(
+        num_items=2,
+        raised_indices=raised_indices,
+        include_action_buttons=True,
+    )
+    pkt = grounder.ground(frame_2)
+    assert len(pkt.strip_items) == 2
+    assert [m.mark_id for m in pkt.strip_items if m.raised] == expected_raised
+    assert grounder._strip._last_strip_hint is None
+    assert pkt.strip_items[0].center_norm[0] < pkt.strip_items[1].center_norm[0]
+    for item in pkt.strip_items:
+        x1, y1, x2, y2 = item.bbox_norm
+        cx, cy = item.center_norm
+        assert x1 < cx < x2
+        assert y1 < cy < y2
+
+
+@pytest.mark.parametrize("touching", [False, True])
+def test_negative_two_short_pill_buttons_in_lower_tray_never_detected_as_strip(
+    touching: bool,
+) -> None:
+    frame_pills = _make_lower_tray_short_pills_scene(touching=touching)
+    frame_5 = _make_strip_and_buttons_scene(num_items=5, raised_indices=())
+
+    # Cold path: fresh detector must return 0 strip items.
+    cold = SceneGrounder(enable_ocr=False)
+    pkt_cold = cold.ground(frame_pills)
+    assert len(pkt_cold.strip_items) == 0
+
+    # Warm path: even immediately after a matching-color 5-item strip, short pills (<=0.14*h)
+    # must NEVER be falsely detected as strip items.
+    warm = SceneGrounder(enable_ocr=False)
+    assert len(warm.ground(frame_5).strip_items) == 5
+    assert warm._strip._last_strip_hint is not None
+    pkt_warm = warm.ground(frame_pills)
+    assert len(pkt_warm.strip_items) == 0
+
+
+def test_detect_controls_only_remains_fast_under_25ms() -> None:
+    grounder = SceneGrounder(enable_ocr=False)
+    frames = (
+        _make_strip_and_buttons_scene(num_items=5, raised_indices=(), include_action_buttons=True),
+        _make_strip_and_buttons_scene(
+            num_items=2, raised_indices=(0,), include_action_buttons=True
+        ),
+        _make_strip_and_buttons_scene(
+            num_items=1, raised_indices=(0,), include_action_buttons=True
+        ),
+        _make_empty_settlement_scene(),
+    )
+    _ = grounder.detect_controls_only(frames[0])  # warm up OpenCV threadpool
+    for idx, frame in enumerate(frames):
+        t0 = time.perf_counter()
+        ctrls = grounder.detect_controls_only(frame)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 25.0, f"detect_controls_only took {elapsed_ms:.2f}ms on frame {idx}"
+        assert len([c for c in ctrls if c.action_bar]) >= 1

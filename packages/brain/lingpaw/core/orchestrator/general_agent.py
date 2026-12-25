@@ -232,14 +232,18 @@ GENERAL DECISION DISCIPLINE:
   simulate 2-3 turns ahead — if passing allows a low-count opponent to finish unchecked on
   their next turn, intercept decisively instead of saving reserves for a turn that never comes;
   when committing a reserve, verify how your remaining groups will finish in sequence.
-- When `[LOCAL_SKILL_ANALYSIS]`, `[PONDER_NOTE]`, or `[STRATEGIC_SLOW_BRAIN]` is provided,
-  follow the Slow Brain's multi-turn strategic plan and resource-preservation sequence unless
-  the live screenshot contradicts an assumption, and verify all candidate sets and rule/type
-  constraints against `[SCENE_GROUNDING]` before acting.
+- When `[LOCAL_SKILL_ANALYSIS]` is provided, treat it as locally verified deterministic
+  reference computed from the current scene, while still verifying all targets, counts, and
+  rule/type constraints against the live screenshot and `[SCENE_GROUNDING]` before acting.
+- When an optional `[PONDER_NOTE]` is provided, treat it strictly as non-binding secondary
+  commentary — NEVER blindly follow it; always verify every detail independently against the
+  live screenshot, `[SCENE_GROUNDING]`, and your own forward lookahead.
 - Prefer coherent multi-item combinations or structured sequences over myopic single-item actions
   when they advance the goal faster or protect scarce high-value synergistic resources.
-- Never break apart a scarce high-value synergistic combination for a low-value tactical trade,
-  and preserve your strongest control reserve until remaining groups can clear unobstructed.
+- Avoid breaking apart a scarce high-value synergistic combination for a low-value tactical
+  trade, and generally keep top control reserves to regain initiative — EXCEPT when an opponent
+  can finish on their next turn or committing the reserve secures an immediate win, in which
+  case intercept or finish decisively.
 - For multi-item selection + confirm flows, include ALL required selection steps AND the final
   visible confirm button click in one `act(steps)` batch (up to 14 steps), skipping any item
   already marked `raised=True`. NEVER press unverified keyboard shortcuts (`SPACE`, `Enter`)
@@ -894,10 +898,11 @@ class GeneralAgentConfig:
     enable_ocr: bool = True
     ocr_mode: AgentOcrMode = "roi"
     enable_skill_sandbox: bool = True
-    enable_idle_ponder: bool = True
-    enable_deep_turn_escalation: bool = True
+    enable_idle_ponder: bool = False
+    enable_deep_turn_escalation: bool = False
     strip_smart_select_guard: bool = True
     ponder_ttl_s: float = 15.0
+    # Deprecated in v4.2: cross-turn strategy reuse removed; kept for keyword-arg compatibility.
     strategic_ttl_s: float = 45.0
     strategic_refresh_interval_s: float = 18.0
     post_act_settle_max_wait_s: float = 10.0
@@ -1272,6 +1277,7 @@ class UnifiedGeneralAgent:
         compute_sandbox: WarmComputeSandbox | None = None,
         skill_runtime: SkillAnalyzerRuntime | None = None,
         ponderer: IdlePonderer | None = None,
+        gateway_lock: asyncio.Lock | None = None,
         payment_matcher: Callable[[str, bool], str | None] | None = None,
         secrets: Sequence[str] = (),
         client: httpx.AsyncClient | None = None,
@@ -1293,6 +1299,13 @@ class UnifiedGeneralAgent:
         self._compute_sandbox = compute_sandbox
         self._skill_runtime = skill_runtime
         self._ponderer = ponderer
+        self._gateway_lock: asyncio.Lock = (
+            gateway_lock if gateway_lock is not None else asyncio.Lock()
+        )
+        if self._ponderer is not None:
+            bind_lock = getattr(self._ponderer, "set_gateway_lock", None)
+            if callable(bind_lock):
+                bind_lock(self._gateway_lock)
         self._payment_matcher = payment_matcher
         self._secrets: tuple[str, ...] = tuple(
             sorted({s for s in (*secrets, api_key) if s and s.strip()}, key=len, reverse=True)
@@ -1321,6 +1334,10 @@ class UnifiedGeneralAgent:
     @property
     def zoom_image_supported(self) -> bool:
         return self._zoom_image_supported
+
+    @property
+    def gateway_lock(self) -> asyncio.Lock:
+        return self._gateway_lock
 
     def _match_real_money(self, text: str, *, allow_negated: bool = False) -> str | None:
         if not text:
@@ -1416,6 +1433,10 @@ class UnifiedGeneralAgent:
     ) -> tuple[int, dict[str, Any] | None, str]:
         """Issue one cancellable chat completion request returning (status_code, json, err)."""
         self._beat()
+        if self._ponderer is not None:
+            self._ponderer.cancel_current()
+        if self._stop_signal.is_stopped:
+            raise asyncio.CancelledError("stopped_before_post")
         effort = (
             reasoning_effort
             if reasoning_effort is not None
@@ -1431,10 +1452,13 @@ class UnifiedGeneralAgent:
         }
         if self._config.temperature is not None:
             body["temperature"] = self._config.temperature
-        self._total_llm_calls += 1
-        try:
-            resp: httpx.Response = await self._run_cancellable(
-                client.post(
+
+        async def _locked_post() -> httpx.Response:
+            async with self._gateway_lock:
+                if self._stop_signal.is_stopped:
+                    raise asyncio.CancelledError("stopped_before_post")
+                self._total_llm_calls += 1
+                return await client.post(
                     self._endpoint_url,
                     headers={
                         "Authorization": f"Bearer {self._api_key}",
@@ -1443,9 +1467,15 @@ class UnifiedGeneralAgent:
                     json=body,
                     timeout=timeout_s,
                 )
+
+        try:
+            resp: httpx.Response = await self._run_cancellable(
+                asyncio.wait_for(_locked_post(), timeout=timeout_s)
             )
         except asyncio.CancelledError:
             raise
+        except (TimeoutError, httpx.TimeoutException):
+            return 0, None, "llm_timeout"
         except httpx.HTTPError as exc:
             return 0, None, redact_text(f"{type(exc).__name__}: {exc}", self._secrets)[:240]
         finally:
@@ -2475,7 +2505,8 @@ class UnifiedGeneralAgent:
 
             # Automatic text-only fallback if gateway rejects follow-up zoom image message.
             if (
-                status_code in (400, 422)
+                not self._stop_signal.is_stopped
+                and status_code in (400, 422)
                 and last_zoom_results
                 and self._zoom_image_supported
                 and not zoom_fallback_retried
@@ -2486,12 +2517,15 @@ class UnifiedGeneralAgent:
                 ephemeral_messages[-1] = self._build_zoom_followup_message(
                     last_zoom_results, include_images=False
                 )
+                remaining_s = self._config.inner_loop_budget_s - (self._clock() - loop_start)
+                req_timeout = min(self._config.llm_timeout_s, max(1.0, remaining_s))
                 status_code, payload, err = await self._post_llm(
                     client,
                     messages=ephemeral_messages,
                     tools=tools,
                     tool_choice=tool_choice,
                     timeout_s=req_timeout,
+                    reasoning_effort=reasoning_effort,
                 )
 
             if self._stop_signal.is_stopped:
@@ -2762,7 +2796,10 @@ class UnifiedGeneralAgent:
             consecutive_occluded = 0
             saw_deep_opening = False
             prev_active_strip_n = 0
-            recent_history_tail: deque[str] = deque(maxlen=30)
+            history_by_target: dict[str, deque[str]] = {
+                "primary": deque(maxlen=30),
+                "browser": deque(maxlen=30),
+            }
 
             await self._emit_progress("running", f"Starting goal: {cleaned_goal}")
 
@@ -2772,6 +2809,9 @@ class UnifiedGeneralAgent:
                     break
                 self._beat()
                 t_turn_start = self._clock()
+                recent_history_tail = history_by_target[active_target_kind]
+                after_frame: TransportFrame | None = None
+                history_appended = False
 
                 # Pre-Compaction Memory Flush check
                 fixed_overhead = (
@@ -2901,17 +2941,15 @@ class UnifiedGeneralAgent:
                                 f"{skill_res.error[:400]}"
                             )
 
-                # Consume fresh ponder note or reuse active cross-turn strategic plan
-                # (auto-invalidates if strip count increased or shifted by >= 4 items!)
+                # Consume fresh ponder note strictly matching current scene_hash & strip count.
                 ponder_text: str | None = None
                 ponder_reason = "empty"
                 curr_strip_n = len(packet.strip_items) if packet is not None else -1
                 if self._ponderer is not None and self._config.enable_idle_ponder:
                     curr_hash = packet.scene_hash if packet is not None else ""
-                    ponder_text, ponder_reason = self._ponderer.consume_or_reuse_strategy(
+                    ponder_text, ponder_reason = self._ponderer.consume_fresh(
                         curr_hash,
-                        tactical_ttl_s=self._config.ponder_ttl_s,
-                        strategic_ttl_s=self._config.strategic_ttl_s,
+                        ttl_s=self._config.ponder_ttl_s,
                         current_strip_count=curr_strip_n,
                     )
                 ponder_used = ponder_text is not None
@@ -3064,6 +3102,18 @@ class UnifiedGeneralAgent:
                     stop_reason = (
                         "goal_completed" if fin_status == "completed" else f"finish:{fin_status}"
                     )
+                    if self._core_runtime is not None and self._grant_id:
+                        complete_fn = getattr(
+                            self._core_runtime, "complete_grant_session", None
+                        )
+                        if callable(complete_fn):
+                            complete_fn(self._grant_id, f"finish:{fin_status}")
+                        else:
+                            cur_grant = self._core_runtime.grant_manager.current_grant()
+                            if cur_grant is not None and cur_grant.grant_id == self._grant_id:
+                                self._core_runtime.grant_manager.revoke(
+                                    f"finish:{fin_status}"
+                                )
                     ledger.append_turn(
                         f"Step {step_idx} finished ({fin_status}): {thought or summary}",
                         f"step={step_idx} inner=[{inner_tag}] "
@@ -3124,6 +3174,25 @@ class UnifiedGeneralAgent:
                     )
                     break
 
+                def _on_window_switched() -> None:
+                    nonlocal prev_packet, had_action_bar_in_session, switched_window
+                    nonlocal saw_deep_opening, prev_active_strip_n
+                    nonlocal last_noop_sig, last_noop_baseline
+                    recent_frames.clear()
+                    idle_gate.reset()
+                    prev_packet = None
+                    had_action_bar_in_session = False
+                    switched_window = True
+                    saw_deep_opening = False
+                    prev_active_strip_n = 0
+                    last_noop_sig = None
+                    last_noop_baseline = None
+                    if self._ponderer is not None:
+                        self._ponderer.cancel_current(clear_note=True)
+                    reset_fn = getattr(self._grounder, "reset_hint", None)
+                    if callable(reset_fn):
+                        reset_fn()
+
                 if outer_call.name == "open_browser":
                     url_or_query = str(outer_call.arguments.get("url_or_query") or "").strip()
                     if self._browser is None or not self._grant_id:
@@ -3136,13 +3205,7 @@ class UnifiedGeneralAgent:
                             )
                             self._transport.bind_target(session.hwnd)
                             active_target_kind = "browser"
-                            recent_frames.clear()
-                            idle_gate.reset()
-                            prev_packet = None
-                            had_action_bar_in_session = False
-                            switched_window = True
-                            last_noop_sig = None
-                            last_noop_baseline = None
+                            _on_window_switched()
                             action_status = f"opened_browser_hwnd={session.hwnd}"
                         except Exception as exc:
                             action_status = "rejected_or_error"
@@ -3162,11 +3225,7 @@ class UnifiedGeneralAgent:
                     if target_name == "primary":
                         self._transport.bind_target(primary_target_id)
                         active_target_kind = "primary"
-                        recent_frames.clear()
-                        idle_gate.reset()
-                        prev_packet = None
-                        had_action_bar_in_session = False
-                        switched_window = True
+                        _on_window_switched()
                         action_status = f"switched_primary_hwnd={primary_target_id}"
                     elif target_name == "browser":
                         browser_sess: BrowserSessionLike | None = (
@@ -3178,11 +3237,7 @@ class UnifiedGeneralAgent:
                         else:
                             self._transport.bind_target(browser_sess.hwnd)
                             active_target_kind = "browser"
-                            recent_frames.clear()
-                            idle_gate.reset()
-                            prev_packet = None
-                            had_action_bar_in_session = False
-                            switched_window = True
+                            _on_window_switched()
                             action_status = f"switched_browser_hwnd={browser_sess.hwnd}"
                     else:
                         action_status = "rejected_or_error"
@@ -3237,13 +3292,59 @@ class UnifiedGeneralAgent:
                         )
                     else:
                         t_exec0 = self._clock()
-                        batch_out = await asyncio.to_thread(
-                            self._execute_act_batch_sync,
-                            raw_steps,
-                            baseline_frame=frame,
-                            max_writes=max_writes,
-                            packet=packet,
+                        exec_task: asyncio.Task[_BatchOutcome] = asyncio.create_task(
+                            asyncio.to_thread(
+                                self._execute_act_batch_sync,
+                                raw_steps,
+                                baseline_frame=frame,
+                                max_writes=max_writes,
+                                packet=packet,
+                            )
                         )
+                        try:
+                            batch_out = await asyncio.shield(exec_task)
+                        except asyncio.CancelledError:
+                            if not self._stop_signal.is_stopped:
+                                self._stop_signal.trigger_stop("task_cancelled")
+                            self._transport.release_all()
+                            drain_deadline = time.monotonic() + 2.0
+                            while not exec_task.done():
+                                remaining_drain = drain_deadline - time.monotonic()
+                                if remaining_drain <= 0.0:
+                                    break
+                                try:
+                                    await asyncio.wait_for(
+                                        asyncio.shield(exec_task),
+                                        timeout=remaining_drain,
+                                    )
+                                except asyncio.CancelledError:
+                                    continue
+                                except TimeoutError:
+                                    break
+                                except Exception:
+                                    break
+                            if exec_task.done():
+                                if not exec_task.cancelled():
+                                    with contextlib.suppress(Exception):
+                                        _ = exec_task.exception()
+                                with contextlib.suppress(Exception):
+                                    self._transport.release_all()
+                            else:
+                                with contextlib.suppress(Exception):
+                                    self._transport.release_all()
+
+                                def _harvest_late_exec(
+                                    done_task: asyncio.Task[_BatchOutcome],
+                                ) -> None:
+                                    if not done_task.cancelled():
+                                        with contextlib.suppress(Exception):
+                                            _ = done_task.exception()
+                                    with contextlib.suppress(Exception):
+                                        self._transport.release_all()
+
+                                exec_task.add_done_callback(_harvest_late_exec)
+                            raise
+
                         self._beat()
                         step_actions = batch_out.executed_actions
                         step_action_points = [[x, y] for x, y in batch_out.action_points]
@@ -3253,6 +3354,17 @@ class UnifiedGeneralAgent:
                         total_actions += step_actions
                         action_status = batch_out.status
                         action_err = batch_out.error
+                        if self._stop_signal.is_stopped:
+                            exec_ms = round((self._clock() - t_exec0) * 1000.0, 1)
+                            stop_reason = self._stop_signal.last_reason or "stopped"
+                            steps_completed = step_idx
+                            await self._emit_action_event(
+                                f"step-{step_idx}",
+                                outer_call.name,
+                                "cancelled",
+                                action_err or stop_reason,
+                            )
+                            break
                         if self._artifact_dir is not None and executed_steps_audit:
                             audit_bytes = await asyncio.to_thread(
                                 _render_exec_audit_image,
@@ -3266,7 +3378,6 @@ class UnifiedGeneralAgent:
                                     await asyncio.to_thread(exec_path.write_bytes, audit_bytes)
 
                         delta_res: DualStageDeltaResult | None = None
-                        after_frame: TransportFrame | None = None
                         if step_actions >= 1 and not self._config.dry_run:
                             verify_wait_s = max(0.0, self._config.post_batch_verify_wait_s)
                             stopped_wait = (
@@ -3329,32 +3440,97 @@ class UnifiedGeneralAgent:
                             f"step-{step_idx}", outer_call.name, vstatus, action_err
                         )
 
-                        # Post-act local Turn-Ready auto-settle: when an action succeeds and the
-                        # action bar vanishes (transition animation or opposing turn), wait locally
-                        # (<15ms CV polling, 0 Fast-LLM calls) until controls reappear or settle,
-                        # while giving the Slow Brain the full waiting window to think deeply.
-                        if (
-                            not self._config.dry_run
-                            and not self._stop_signal.is_stopped
-                            and self._grounder is not None
-                            and self._config.enable_grounding
-                            and self._config.post_batch_verify_wait_s > 0.0
-                            and self._config.post_act_settle_max_wait_s > 0.0
-                            and had_action_bar_in_session
-                            and action_status == "ok"
-                            and step_actions >= 1
-                            and delta_class != "unchanged"
-                            and after_frame is not None
-                            and after_frame.frame_bgr is not None
-                        ):
-                            after_ctrl = await asyncio.to_thread(
-                                self._grounder.control_signature, after_frame.frame_bgr
-                            )
-                            if len(after_ctrl) == 0:
+                    # Record ledger, feedback, and recent_history_tail ONCE BEFORE post_act_settle
+                    # so post-act ponder snapshots see this step cleanly (board_obs is pre-action).
+                    execution_mismatch = bool(
+                        action_status != "ok"
+                        or len(planned_steps_audit) > MAX_ACT_STEPS
+                        or any(
+                            str(item.get("status") or "") != "ok"
+                            and str(item.get("code") or "") != "strip_already_at_target_state"
+                            for item in executed_steps_audit
+                        )
+                        or (
+                            step_actions >= 1
+                            and delta_class in ("unchanged", "change_only_before_last_click")
+                        )
+                    )
+                    last_step_had_error = bool(action_err is not None or execution_mismatch)
+                    last_feedback_or_error = (
+                        f"step={step_idx} tool={outer_call.name} status={action_status} "
+                        f"delta={delta_class} err={action_err}"
+                        if last_step_had_error
+                        else ""
+                    )
+                    board_tag = f" | pre_act_board={board_obs}" if board_obs else ""
+                    ledger.append_turn(
+                        f"Step {step_idx} executed {step_actions} desktop actions: "
+                        f"{summary} ({thought})"
+                        if thought and thought != summary
+                        else f"Step {step_idx} executed {step_actions} desktop actions: {summary}",
+                        f"step={step_idx} inner=[{inner_tag}] obs={summary[:240]}{board_tag} | "
+                        f"status={action_status} actions={step_actions} delta={delta_class} "
+                        f"effect={last_action_effect}"
+                        + (f" err={action_err}" if action_err else ""),
+                    )
+                    hist_board = f" pre_act_board=[{board_obs}]" if board_obs else ""
+                    hist_act = f" summary=[{summary[:90]}]" if summary else ""
+                    recent_history_tail.append(
+                        f"S{step_idx}({outer_call.name},strip={curr_strip_n}):"
+                        f"{hist_board}{hist_act} status={action_status}"
+                        + (f" err={action_err}" if action_err else "")
+                    )
+                    history_appended = True
+
+                    # Post-act local Turn-Ready auto-settle: when an action succeeds and the
+                    # action bar vanishes (transition animation or opposing turn), wait locally
+                    # (<15ms CV polling, 0 Fast-LLM calls) until controls reappear or settle.
+                    if (
+                        not self._config.dry_run
+                        and not self._stop_signal.is_stopped
+                        and self._grounder is not None
+                        and self._config.enable_grounding
+                        and self._config.post_batch_verify_wait_s > 0.0
+                        and self._config.post_act_settle_max_wait_s > 0.0
+                        and had_action_bar_in_session
+                        and action_status == "ok"
+                        and step_actions >= 1
+                        and delta_class != "unchanged"
+                        and after_frame is not None
+                        and after_frame.frame_bgr is not None
+                    ):
+                        after_ctrl = await asyncio.to_thread(
+                            self._grounder.control_signature, after_frame.frame_bgr
+                        )
+                        if len(after_ctrl) == 0:
+                            if (
+                                self._ponderer is not None
+                                and self._config.enable_idle_ponder
+                                and not self._ponderer.is_running
+                                and not self._stop_signal.is_stopped
+                            ):
+                                after_packet: ScenePerceptionPacket | None = None
+                                try:
+                                    after_packet = await asyncio.to_thread(
+                                        self._ground_frame_sync,
+                                        after_frame.frame_bgr,
+                                        enable_ocr=False,
+                                        ocr_mode="roi",
+                                    )
+                                except Exception as exc:
+                                    logger.warning(
+                                        "Post-act re-grounding for ponder failed; skipping: %s",
+                                        redact_text(str(exc), self._secrets),
+                                    )
+                                after_grounding_text = (
+                                    after_packet.to_compact_prompt_text(max_chars=2400)
+                                    if after_packet is not None
+                                    else ""
+                                )
                                 if (
-                                    self._ponderer is not None
-                                    and self._config.enable_idle_ponder
-                                    and not self._ponderer.is_running
+                                    after_packet is not None
+                                    and after_packet.scene_hash
+                                    and after_grounding_text
                                     and not self._stop_signal.is_stopped
                                 ):
                                     settle_img = await asyncio.to_thread(
@@ -3362,72 +3538,59 @@ class UnifiedGeneralAgent:
                                     )
                                     self._ponderer.start_if_idle(
                                         PonderSnapshot(
-                                            source_scene_hash=(
-                                                packet.scene_hash if packet is not None else ""
-                                            ),
-                                            scene_text=grounding_text or summary,
+                                            source_scene_hash=after_packet.scene_hash,
+                                            scene_text=after_grounding_text,
                                             history_tail="\n".join(recent_history_tail),
                                             feedback_or_error=last_feedback_or_error,
                                             goal=cleaned_goal,
                                             created_at_mono=self._clock(),
                                             source_step=step_idx,
                                             frame_b64=settle_img,
-                                            source_strip_count=curr_strip_n,
+                                            source_strip_count=len(after_packet.strip_items),
                                         )
                                     )
-                                t_settle0 = self._clock()
-                                settle_token = _geometry_token(
-                                    after_frame.geometry, after_frame.epoch_id
+                            t_settle0 = self._clock()
+                            settle_token = _geometry_token(
+                                after_frame.geometry, after_frame.epoch_id
+                            )
+
+                            def _settle_capture() -> (
+                                tuple[NDArray[np.uint8] | None, GeometryToken | None]
+                            ):
+                                sample = self._transport.capture(encode_jpeg=False)
+                                if sample.frame_bgr is None or sample.error:
+                                    return None, None
+                                return (
+                                    sample.frame_bgr,
+                                    _geometry_token(sample.geometry, sample.epoch_id),
                                 )
 
-                                def _settle_capture() -> (
-                                    tuple[NDArray[np.uint8] | None, GeometryToken | None]
-                                ):
-                                    sample = self._transport.capture(encode_jpeg=False)
-                                    if sample.frame_bgr is None or sample.error:
-                                        return None, None
-                                    return (
-                                        sample.frame_bgr,
-                                        _geometry_token(sample.geometry, sample.epoch_id),
-                                    )
-
-                                settle_spec = TurnReadyWaitSpec(
-                                    watch_controls_appear=True,
-                                    min_control_count=1,
-                                    prev_control_signature=frozenset(),
-                                    max_wait_s=self._config.post_act_settle_max_wait_s,
-                                    settle_polls=self._config.turn_ready_settle_polls,
-                                    poll_interval_s=self._config.turn_ready_poll_interval_s,
-                                    static_fallback_s=self._config.post_act_static_fallback_s,
-                                )
-                                settle_out = await asyncio.to_thread(
-                                    run_turn_ready_wait,
-                                    idle_gate,
-                                    baseline_bgr=after_frame.frame_bgr,
-                                    capture_fn=_settle_capture,
-                                    stop_wait_fn=self._stop_signal.event.wait,
-                                    geometry_token=settle_token,
-                                    spec=settle_spec,
-                                    control_probe_fn=self._grounder.control_signature,
-                                )
-                                idle_wait_ms = round((self._clock() - t_settle0) * 1000.0, 1)
-                                gate_exit_reason = settle_out.wakeup_reason
-                                self._beat()
-                                if settle_out.wakeup_reason == "stopped":
-                                    stop_reason = self._stop_signal.last_reason or "stopped"
-                                    steps_completed = step_idx
-                                    break
-
-                    board_tag = f" | board={board_obs}" if board_obs else ""
-                    ledger.append_turn(
-                        f"Step {step_idx} executed {step_actions} desktop actions: "
-                        f"{summary} ({thought})" if thought and thought != summary else
-                        f"Step {step_idx} executed {step_actions} desktop actions: {summary}",
-                        f"step={step_idx} inner=[{inner_tag}] obs={summary[:240]}{board_tag} | "
-                        f"status={action_status} actions={step_actions} delta={delta_class} "
-                        f"effect={last_action_effect}"
-                        + (f" err={action_err}" if action_err else ""),
-                    )
+                            settle_spec = TurnReadyWaitSpec(
+                                watch_controls_appear=True,
+                                min_control_count=1,
+                                prev_control_signature=frozenset(),
+                                max_wait_s=self._config.post_act_settle_max_wait_s,
+                                settle_polls=self._config.turn_ready_settle_polls,
+                                poll_interval_s=self._config.turn_ready_poll_interval_s,
+                                static_fallback_s=self._config.post_act_static_fallback_s,
+                            )
+                            settle_out = await asyncio.to_thread(
+                                run_turn_ready_wait,
+                                idle_gate,
+                                baseline_bgr=after_frame.frame_bgr,
+                                capture_fn=_settle_capture,
+                                stop_wait_fn=self._stop_signal.event.wait,
+                                geometry_token=settle_token,
+                                spec=settle_spec,
+                                control_probe_fn=self._grounder.control_signature,
+                            )
+                            idle_wait_ms = round((self._clock() - t_settle0) * 1000.0, 1)
+                            gate_exit_reason = settle_out.wakeup_reason
+                            self._beat()
+                            if settle_out.wakeup_reason == "stopped":
+                                stop_reason = self._stop_signal.last_reason or "stopped"
+                                steps_completed = step_idx
+                                break
 
                 else:  # wait_screen
                     raw_dur = outer_call.arguments.get(
@@ -3442,6 +3605,14 @@ class UnifiedGeneralAgent:
                         f"step={step_idx} inner=[{inner_tag}] obs={summary[:240]}{board_tag} | "
                         f"status=wait duration_ms={dur_ms}",
                     )
+                    hist_board = f" board=[{board_obs}]" if board_obs else ""
+                    hist_act = f" summary=[{summary[:90]}]" if summary else ""
+                    recent_history_tail.append(
+                        f"S{step_idx}({outer_call.name},strip={curr_strip_n}):"
+                        f"{hist_board}{hist_act} status={action_status}"
+                        + (f" err={action_err}" if action_err else "")
+                    )
+                    history_appended = True
                     if not self._config.dry_run:
                         if (
                             self._ponderer is not None
@@ -3538,7 +3709,7 @@ class UnifiedGeneralAgent:
                             recent_frames.append((f"step_{step_idx}", clean_b64))
 
                 execution_mismatch = bool(
-                    action_status != "ok"
+                    (not switched_window and action_status != "ok")
                     or len(planned_steps_audit) > MAX_ACT_STEPS
                     or any(
                         str(item.get("status") or "") != "ok"
@@ -3557,13 +3728,15 @@ class UnifiedGeneralAgent:
                     if last_step_had_error
                     else ""
                 )
-                hist_board = f" board=[{board_obs}]" if board_obs else ""
-                hist_act = f" summary=[{summary[:90]}]" if summary else ""
-                recent_history_tail.append(
-                    f"S{step_idx}({outer_call.name},strip={curr_strip_n}):"
-                    f"{hist_board}{hist_act} status={action_status}"
-                    + (f" err={action_err}" if action_err else "")
-                )
+                if not history_appended:
+                    hist_board = f" board=[{board_obs}]" if board_obs else ""
+                    hist_act = f" summary=[{summary[:90]}]" if summary else ""
+                    recent_history_tail.append(
+                        f"S{step_idx}({outer_call.name},strip={curr_strip_n}):"
+                        f"{hist_board}{hist_act} status={action_status}"
+                        + (f" err={action_err}" if action_err else "")
+                    )
+                    history_appended = True
                 total_turn_ms = round((self._clock() - t_turn_start) * 1000.0, 1)
                 step_record: dict[str, Any] = {
                     "step": step_idx,

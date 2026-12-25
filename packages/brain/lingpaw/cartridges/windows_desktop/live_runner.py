@@ -63,7 +63,7 @@ from lingpaw.core.orchestrator.ponderer import IdlePonderer
 from lingpaw.core.ptc.interpreter import RestrictedPTCRunner
 from lingpaw.core.ptc.models import PTCQuotaConfig, StopAbortedError, ToolDescriptor, ToolResult
 from lingpaw.core.runtime.core_runtime import CoreSafetyRuntime
-from lingpaw.core.runtime.transport import ScreenTransport
+from lingpaw.core.runtime.transport import RollingActionRateLimiter, ScreenTransport
 from lingpaw.core.tools.web_research import (
     AnySearchHttpClient,
     MagpieMcpSearchClient,
@@ -1755,12 +1755,14 @@ async def run_live_desktop_session(
             ocr_mode=settings.agent_ocr_mode,
             enable_skill_sandbox=settings.agent_enable_skill_sandbox,
             enable_idle_ponder=settings.agent_enable_idle_ponder,
+            enable_deep_turn_escalation=settings.agent_enable_deep_turn_escalation,
         )
         callbacks = GeneralAgentCallbacks(
             on_step_record=_emit_record,
             on_progress_heartbeat=_on_progress_heartbeat,
         )
 
+        gateway_lock = asyncio.Lock()
         async with httpx.AsyncClient(timeout=settings.agent_llm_timeout_s) as client:
             if settings.agent_enable_idle_ponder:
                 ponderer = IdlePonderer(
@@ -1771,6 +1773,7 @@ async def run_live_desktop_session(
                     reasoning_effort=settings.agent_ponder_effort,
                     secrets=secrets,
                     client=client,
+                    gateway_lock=gateway_lock,
                 )
             try:
                 agent = UnifiedGeneralAgent(
@@ -1788,6 +1791,7 @@ async def run_live_desktop_session(
                     compute_sandbox=compute_sandbox,
                     skill_runtime=skill_runtime,
                     ponderer=ponderer,
+                    gateway_lock=gateway_lock,
                     payment_matcher=lambda text, allow_neg: matches_real_money_payment(
                         text, allow_negated=allow_neg
                     ),
@@ -1868,6 +1872,7 @@ class LiveGeneralAgentRunner:
         self._max_steps = max(1, int(max_steps))
         self._hold_ms = max(10, int(hold_ms))
         self._allow_research_browser = allow_research_browser
+        self._shared_rate_limiter = RollingActionRateLimiter()
 
     async def run_command(
         self,
@@ -1963,6 +1968,7 @@ class LiveGeneralAgentRunner:
                     core_runtime=self._core_runtime,
                     grant_id_provider=lambda: grant.grant_id,
                     target_hwnd=matched.hwnd,
+                    rate_limiter=self._shared_rate_limiter,
                 )
                 transport = win_transport
                 transport_closer = win_transport
@@ -1982,6 +1988,7 @@ class LiveGeneralAgentRunner:
                 mumu_transport = MuMuEmulatorTransport(
                     mumu_driver,
                     stop_signal=stop_signal,
+                    rate_limiter=self._shared_rate_limiter,
                     window_title="MuMu Emulator",
                     target_id=settings.mumu_instance_index,
                 )
@@ -2033,6 +2040,7 @@ class LiveGeneralAgentRunner:
                 ocr_mode=settings.agent_ocr_mode,
                 enable_skill_sandbox=settings.agent_enable_skill_sandbox,
                 enable_idle_ponder=settings.agent_enable_idle_ponder,
+                enable_deep_turn_escalation=settings.agent_enable_deep_turn_escalation,
             )
             def _hb() -> None:
                 self._core_runtime.record_heartbeat()
@@ -2044,6 +2052,7 @@ class LiveGeneralAgentRunner:
                 on_step_record=_emit_record,
                 on_progress_heartbeat=_hb,
             )
+            gateway_lock = asyncio.Lock()
             async with httpx.AsyncClient(timeout=settings.agent_llm_timeout_s) as client:
                 if settings.agent_enable_idle_ponder:
                     ponderer = IdlePonderer(
@@ -2054,6 +2063,7 @@ class LiveGeneralAgentRunner:
                         reasoning_effort=settings.agent_ponder_effort,
                         secrets=secrets,
                         client=client,
+                        gateway_lock=gateway_lock,
                     )
                 try:
                     agent = UnifiedGeneralAgent(
@@ -2071,6 +2081,7 @@ class LiveGeneralAgentRunner:
                         compute_sandbox=compute_sandbox,
                         skill_runtime=skill_runtime,
                         ponderer=ponderer,
+                        gateway_lock=gateway_lock,
                         payment_matcher=lambda text, allow_neg: matches_real_money_payment(
                             text, allow_negated=allow_neg
                         ),

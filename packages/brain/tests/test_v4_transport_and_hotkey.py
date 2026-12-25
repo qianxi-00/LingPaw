@@ -1105,3 +1105,368 @@ def test_doudizhu_deleted_and_static_zero_game_keyword_gate_on_owned_paths() -> 
         for path in files:
             text = path.read_text(encoding="utf-8")
             assert forbidden.search(text) is None, f"Forbidden game keyword found in {path}"
+
+
+# --- 7. v4.2 P0-6: Split rate limiter, post-wait TOCTOU, boundary occlusion, hover & shared ---
+
+
+def test_p06_split_rate_limiter_enforces_spacing_after_120ms_post_wait_check() -> None:
+    """Simulated 120ms post-wait check never collapses spacing to 40ms or allows 7/s."""
+    now = [100.0]
+
+    def _fake_wait(_stop: StopSignal, delay: float) -> bool:
+        now[0] += delay
+        return False
+
+    stop = StopSignal()
+    limiter = RollingActionRateLimiter(clock=lambda: now[0], wait_fn=_fake_wait)
+    dispatches: list[float] = []
+
+    for _ in range(8):
+        while True:
+            assert limiter.wait_until_ready(stop) is True
+            now[0] += 0.120  # simulate 120ms post-wait capture/occlusion check
+            if limiter.try_commit_slot(stop):
+                dispatches.append(now[0])
+                break
+
+    assert len(dispatches) == 8
+    for idx in range(1, len(dispatches)):
+        assert dispatches[idx] - dispatches[idx - 1] >= 0.160 - 1e-6
+    for idx, ts in enumerate(dispatches):
+        in_window = sum(1 for prev in dispatches[: idx + 1] if prev > ts - 1.0)
+        assert in_window <= 6
+
+
+async def test_p06_windows_transport_rechecks_after_wait_and_1000_boundary_occlusion() -> None:
+    """_prepare_dispatch rechecks geometry/bind_epoch/occlusion after wait; 1000 -> (w-1, h-1)."""
+    geom_101 = WindowGeometry(
+        hwnd=101,
+        title="TargetApp",
+        class_name="AppCls",
+        client_rect=(0, 0, 1280, 720),
+        window_rect=(0, 0, 1280, 720),
+    )
+    geom_202 = WindowGeometry(
+        hwnd=202,
+        title="OtherApp",
+        class_name="AppCls",
+        client_rect=(0, 0, 1280, 720),
+        window_rect=(0, 0, 1280, 720),
+    )
+    geoms = {101: geom_101, 202: geom_202}
+    pids = {101: 1111, 202: 2222}
+    hit_points: list[tuple[int, int]] = []
+    occluded_after_wait = [False]
+    rebind_during_wait = [False]
+    move_during_wait = [False]
+    clicks: list[tuple[int, int]] = []
+
+    class _Backend:
+        def ensure_pmv2(self) -> bool:
+            return True
+
+        def get_window_geometry(self, hwnd: int) -> WindowGeometry:
+            return geoms[hwnd]
+
+        def get_active_window(self) -> WindowGeometry:
+            return geom_101
+
+        def window_from_point(self, x_phys: int, y_phys: int) -> int:
+            hit_points.append((x_phys, y_phys))
+            return 999 if occluded_after_wait[0] else 101
+
+        def root_window(self, hwnd: int) -> int:
+            return hwnd
+
+        def print_window(self, hwnd: int, width: int, height: int) -> PrintWindowOutcome:
+            _ = hwnd
+            return PrintWindowOutcome(
+                frame_bgr=np.full((max(1, height), max(1, width), 3), 80, dtype=np.uint8),
+                api_ok=True,
+                is_all_black=False,
+            )
+
+        def screen_crop(self, rect: tuple[int, int, int, int]) -> NDArray[np.uint8] | None:
+            _ = rect
+            return None
+
+    class _Driver:
+        def get_cursor_pos(self) -> tuple[int, int]:
+            return (10, 10)
+
+        def set_cursor_pos(self, x: int, y: int) -> None:
+            _ = (x, y)
+
+        def click(self, x: int, y: int, *, hold_ms: int = 70) -> None:
+            _ = hold_ms
+            clicks.append((x, y))
+
+        def right_click(self, x: int, y: int, *, hold_ms: int = 70) -> None:
+            _ = (x, y, hold_ms)
+
+        def double_click(self, x: int, y: int, *, hold_ms: int = 70) -> None:
+            _ = (x, y, hold_ms)
+
+        def drag(self, x1: int, y1: int, x2: int, y2: int, **_kw: Any) -> None:
+            _ = (x1, y1, x2, y2)
+
+        def hover(self, x: int, y: int, *, duration_ms: int = 400) -> None:
+            _ = (x, y, duration_ms)
+
+        def scroll(self, x: int, y: int, delta: int) -> None:
+            _ = (x, y, delta)
+
+        def press_key(self, key: str) -> None:
+            _ = key
+
+        def hotkey(self, keys: list[str]) -> None:
+            _ = keys
+
+        def type_text(self, text: str) -> None:
+            _ = text
+
+        def release_all(self) -> None:
+            pass
+
+    now = [50.0]
+    waits: list[float] = []
+    transport_ref: list[WindowsDesktopTransport] = []
+
+    def _wait_fn(_stop: StopSignal, delay: float) -> bool:
+        waits.append(delay)
+        now[0] += delay
+        if rebind_during_wait[0] and transport_ref:
+            transport_ref[0].bind_target(202)
+        if move_during_wait[0]:
+            geoms[101] = WindowGeometry(
+                hwnd=101,
+                title="TargetApp",
+                class_name="AppCls",
+                client_rect=(100, 100, 1380, 820),
+                window_rect=(100, 100, 1380, 820),
+            )
+            occluded_after_wait[0] = True
+        return False
+
+    runtime = CoreSafetyRuntime(
+        takeover_mode="manual", allow_stop_button_only=True, heartbeat_timeout_s=30.0
+    )
+    await runtime.start()
+    try:
+        grant = runtime.authorize("window_allowlist", "p06", allowed_windows=("TargetApp",))
+        capturer = DesktopWindowCapturer(_Backend())
+        limiter = RollingActionRateLimiter(clock=lambda: now[0], wait_fn=_wait_fn)
+        transport = WindowsDesktopTransport(
+            capturer=capturer,
+            driver=_Driver(),
+            core_runtime=runtime,
+            grant_id_provider=lambda: grant.grant_id,
+            target_hwnd=101,
+            rate_limiter=limiter,
+            pid_resolver=lambda h: pids.get(h, 0),
+            clock=lambda: now[0],
+        )
+        transport_ref.append(transport)
+
+        # (1000, 1000) boundary occlusion check must use (1279, 719), NOT (1280, 720)!
+        r_edge = transport.click(1000, 1000)
+        assert r_edge.ok is True
+        assert hit_points[-1] == (1279, 719)
+        assert clicks[-1] == (1279, 719)
+
+        # Geometry moved & occluded during wait_until_ready -> rejected with fresh coords checked.
+        clicks.clear()
+        hit_points.clear()
+        move_during_wait[0] = True
+        r_occ = transport.click(500, 500)
+        assert r_occ.ok is False and r_occ.code == "target_occluded"
+        assert hit_points == [(740, 460)]
+        assert clicks == []
+        move_during_wait[0] = False
+        occluded_after_wait[0] = False
+        geoms[101] = geom_101
+
+        # Rebound during wait_until_ready -> rejected with target_changed.
+        # Commit one clean click first so the next click enters wait_until_ready.
+        assert transport.click(100, 100).ok is True
+        clicks.clear()
+        rebind_during_wait[0] = True
+        r_rebind = transport.click(500, 500)
+        assert r_rebind.ok is False and r_rebind.code == "target_changed"
+        assert clicks == []
+        transport.close()
+    finally:
+        await runtime.stop()
+
+
+async def test_p06_hover_is_rate_limited() -> None:
+    """WindowsDesktopTransport.hover enforces RollingActionRateLimiter (use_rate_limit=True)."""
+    now = [300.0]
+    waits: list[float] = []
+
+    def _wait_fn(_stop: StopSignal, delay: float) -> bool:
+        waits.append(delay)
+        now[0] += delay
+        return False
+
+    geom = WindowGeometry(
+        hwnd=303,
+        title="HoverApp",
+        class_name="Cls",
+        client_rect=(0, 0, 800, 600),
+        window_rect=(0, 0, 800, 600),
+    )
+
+    class _Backend:
+        def ensure_pmv2(self) -> bool:
+            return True
+
+        def get_window_geometry(self, _hwnd: int) -> WindowGeometry:
+            return geom
+
+        def get_active_window(self) -> WindowGeometry:
+            return geom
+
+        def window_from_point(self, _x: int, _y: int) -> int:
+            return 303
+
+        def root_window(self, hwnd: int) -> int:
+            return hwnd
+
+        def print_window(self, _hwnd: int, width: int, height: int) -> PrintWindowOutcome:
+            return PrintWindowOutcome(
+                frame_bgr=np.full((max(1, height), max(1, width), 3), 50, dtype=np.uint8),
+                api_ok=True,
+                is_all_black=False,
+            )
+
+        def screen_crop(self, _rect: tuple[int, int, int, int]) -> NDArray[np.uint8] | None:
+            return None
+
+    class _Driver:
+        def get_cursor_pos(self) -> tuple[int, int]:
+            return (0, 0)
+
+        def set_cursor_pos(self, _x: int, _y: int) -> None:
+            pass
+
+        def click(self, _x: int, _y: int, *, hold_ms: int = 70) -> None:
+            _ = hold_ms
+
+        def hover(self, _x: int, _y: int, *, duration_ms: int = 400) -> None:
+            _ = duration_ms
+
+        def release_all(self) -> None:
+            pass
+
+    runtime = CoreSafetyRuntime(
+        takeover_mode="manual", allow_stop_button_only=True, heartbeat_timeout_s=30.0
+    )
+    await runtime.start()
+    try:
+        grant = runtime.authorize("window_allowlist", "hover", allowed_windows=("HoverApp",))
+        transport = WindowsDesktopTransport(
+            capturer=DesktopWindowCapturer(_Backend()),
+            driver=_Driver(),
+            core_runtime=runtime,
+            grant_id_provider=lambda: grant.grant_id,
+            target_hwnd=303,
+            rate_limiter=RollingActionRateLimiter(clock=lambda: now[0], wait_fn=_wait_fn),
+            pid_resolver=lambda _h: 1234,
+            clock=lambda: now[0],
+        )
+        assert transport.click(100, 100).ok is True
+        waits.clear()
+        assert transport.hover(200, 200, duration_ms=1).ok is True
+        assert waits and waits[0] >= 0.15
+        transport.close()
+    finally:
+        await runtime.stop()
+
+
+async def test_p06_live_runner_shares_rate_limiter_across_sequential_commands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LiveGeneralAgentRunner injects one persistent _shared_rate_limiter across commands."""
+    import lingpaw.cartridges.windows_desktop.live_runner as lr
+    from lingpaw.config import LingPawSettings
+
+    seen_limiters: list[Any] = []
+
+    class _FakeSandbox:
+        def __init__(self, *, stop_signal: StopSignal) -> None:
+            _ = stop_signal
+
+        async def warmup(self) -> bool:
+            return True
+
+        async def aclose(self) -> None:
+            pass
+
+    class _FakeTransport:
+        transport_kind = "windows_desktop"
+
+        def __init__(self, **kw: Any) -> None:
+            seen_limiters.append(kw["rate_limiter"])
+
+        def close(self) -> None:
+            pass
+
+    class _FakeAgent:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        async def run(self, *, goal: str, max_steps: int) -> Any:
+            _ = (goal, max_steps)
+            return type(
+                "_Res",
+                (),
+                {
+                    "ok": True,
+                    "stop_reason": "goal_completed",
+                    "summary": "done",
+                    "steps_completed": 1,
+                    "actions_executed": 0,
+                    "total_llm_calls": 1,
+                },
+            )()
+
+    monkeypatch.setattr(lr, "WarmComputeSandbox", _FakeSandbox)
+    monkeypatch.setattr(lr, "UnifiedGeneralAgent", _FakeAgent)
+    monkeypatch.setattr(lr, "WindowsDesktopTransport", _FakeTransport)
+    monkeypatch.setattr(
+        lr,
+        "find_visible_window",
+        lambda title: lr.MatchedWindow(hwnd=123, title=title, class_name="Cls", pid=55),
+    )
+    monkeypatch.setattr(lr, "focus_hwnd_soft", lambda _hwnd: True)
+    monkeypatch.setattr(lr, "Win32CaptureBackend", lambda: object())
+    monkeypatch.setattr(lr, "DesktopWindowCapturer", lambda _b: object())
+    monkeypatch.setattr(lr, "Win32SendInputDriver", lambda **_kw: object())
+
+    runtime = CoreSafetyRuntime(
+        takeover_mode="manual", allow_stop_button_only=True, heartbeat_timeout_s=30.0
+    )
+    await runtime.start()
+    try:
+        settings = LingPawSettings(
+            _env_file=None,
+            llm_base_url="https://mock.local/v1",
+            llm_api_key="sk-fake-key-12345",
+            agent_memory_dir=tmp_path / "mem",
+            lingpaw_captures_dir=tmp_path / "caps" / "m0a",
+        )
+        runner = lr.LiveGeneralAgentRunner(settings=settings, core_runtime=runtime, max_steps=1)
+
+        runtime.authorize("window_allowlist", "cmd1", allowed_windows=("DemoApp",))
+        await runner.run_command("Cmd 1", task_id="task-001")
+        runtime.authorize("window_allowlist", "cmd2", allowed_windows=("DemoApp",))
+        await runner.run_command("Cmd 2", task_id="task-002")
+    finally:
+        await runtime.stop()
+
+    assert len(seen_limiters) == 2
+    assert seen_limiters[0] is runner._shared_rate_limiter
+    assert seen_limiters[1] is runner._shared_rate_limiter

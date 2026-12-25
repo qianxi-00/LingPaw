@@ -313,6 +313,7 @@ def test_v4_config_aliases_locked_models_effort_ban_and_secret_redaction(
         "AGENT_OCR_MODE",
         "AGENT_ENABLE_SKILL_SANDBOX",
         "AGENT_ENABLE_IDLE_PONDER",
+        "AGENT_ENABLE_DEEP_TURN_ESCALATION",
         "LINGPAW_MEMORY_DIR",
         "AGENT_MEMORY_DIR",
         "ANY_SEARCH_API_KEY",
@@ -336,7 +337,10 @@ def test_v4_config_aliases_locked_models_effort_ban_and_secret_redaction(
     assert defaults.agent_enable_ocr is True
     assert defaults.agent_ocr_mode == "roi"
     assert defaults.agent_enable_skill_sandbox is True
-    assert defaults.agent_enable_idle_ponder is True
+    assert defaults.agent_enable_idle_ponder is False
+    assert defaults.agent_enable_deep_turn_escalation is False
+    assert GeneralAgentConfig().enable_idle_ponder is False
+    assert GeneralAgentConfig().enable_deep_turn_escalation is False
     assert defaults.escape_hotkey == "Ctrl+F12"
     assert defaults.agent_memory_dir == Path.home() / ".lingpaw" / "memory"
 
@@ -1146,3 +1150,184 @@ async def test_general_agent_native_temp_batch14_peer_row_skip_and_artifacts(
     review_md = (art_dir / "review.md").read_text(encoding="utf-8")
     assert "## Step 1 — `act` (ok) **[MISMATCH]**" in review_md
     assert "Planned Steps" in review_md and "Executed Steps" in review_md
+
+
+# ---------------------------------------------------------------------------
+# 7. v4.2 P0-4: Shielded mid-batch drain, pre-start cancel, & stale session
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_p04_mid_batch_cancel_drains_worker_thread_before_exit() -> None:
+    """Cancelling mid-batch stops, releases, drains worker thread, and re-raises Cancelled."""
+    stop = StopSignal()
+    entered_click = threading.Event()
+    worker_finished = threading.Event()
+    writes_after_cancel = [0]
+
+    class _BlockingBatchTransport(_StubScreenTransport):
+        def click(
+            self,
+            nx: int,
+            ny: int,
+            *,
+            button: Literal["left", "right"] = "left",
+            clicks: int = 1,
+            hold_ms: int = 70,
+        ) -> ToolResult:
+            if stop.is_stopped:
+                writes_after_cancel[0] += 1
+            res = super().click(nx, ny, button=button, clicks=clicks, hold_ms=hold_ms)
+            if len(self.actions) == 1:
+                entered_click.set()
+                # Simulate driver finishing in-flight OS call after cancellation fires.
+                time.sleep(0.12)
+                worker_finished.set()
+            return res
+
+    transport = _BlockingBatchTransport()
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return _tool_resp(
+            [
+                _tc(
+                    "act-mid",
+                    "act",
+                    {
+                        "summary": "Three clicks",
+                        "thought": "Should drain on cancel",
+                        "steps": [
+                            {"op": "click", "x": 200, "y": 500},
+                            {"op": "click", "x": 300, "y": 500},
+                            {"op": "click", "x": 400, "y": 500},
+                        ],
+                    },
+                )
+            ]
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        agent = UnifiedGeneralAgent(
+            transport=transport,
+            stop_signal=stop,
+            endpoint_url="https://mock.local/v1/chat/completions",
+            api_key="sk-test",
+            config=GeneralAgentConfig(
+                enable_grounding=False,
+                step_delay_s=0.0,
+                click_gap_ms=0,
+                post_batch_verify_wait_s=0.0,
+            ),
+            client=client,
+        )
+        run_task = asyncio.create_task(agent.run(goal="Cancel mid batch", max_steps=2))
+        await asyncio.to_thread(entered_click.wait, 2.0)
+        assert entered_click.is_set()
+        assert not worker_finished.is_set()
+
+        run_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run_task
+
+        assert worker_finished.is_set() is True
+        assert stop.is_stopped is True
+        assert transport.release_all_calls >= 1
+        assert writes_after_cancel[0] == 0
+        assert len(transport.actions) == 1
+
+
+@pytest.mark.asyncio
+async def test_p04_prestart_cancel_resets_slot_emits_single_cancelled_and_accepts_next() -> None:
+    """Cancelling before _run_agent_slot starts resets idle, emits 1 cancelled, allows next."""
+    progress_events: list[tuple[str, str, str]] = []
+    runner = _ControlledAgentRunner()
+    bundle = build_v3_runtime(
+        takeover_mode="manual",
+        allow_stop_button_only=True,
+        general_agent_runner=runner,
+    )
+    bundle.bind_stage_callbacks(
+        on_task_progress=lambda tid, status, summary: progress_events.append(
+            (tid, status, summary)
+        )
+    )
+    await bundle.start()
+    try:
+        task_id_1 = await bundle.user_text_command("Cancelled before start")
+        assert task_id_1 is not None
+        assert bundle.active_runner_task is not None
+        bundle.active_runner_task.cancel()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
+
+        assert bundle.runner_state == "idle"
+        assert bundle.active_runner_task is None
+        assert bundle.active_runner_task_id is None
+        assert runner.commands == []
+        cancelled_for_1 = [
+            ev for ev in progress_events if ev[0] == task_id_1 and ev[1] == "cancelled"
+        ]
+        assert len(cancelled_for_1) == 1
+
+        # Next command must be accepted cleanly without AgentBusyError.
+        task_id_2 = await bundle.user_text_command("Second command")
+        assert task_id_2 is not None and task_id_2 != task_id_1
+        await asyncio.wait_for(runner.started.wait(), timeout=1.0)
+        runner.release.set()
+        assert bundle.active_runner_task is not None
+        await asyncio.wait_for(bundle.active_runner_task, timeout=1.0)
+        assert bundle.runner_state == "idle"
+        assert [ev[1] for ev in progress_events if ev[0] == task_id_2][-1] == "completed"
+    finally:
+        await bundle.stop()
+
+
+@pytest.mark.asyncio
+async def test_p04_stop_active_task_no_deadlock_and_stale_session_callback_ignored() -> None:
+    """stop_active_task avoids lock deadlock; stale old-session stop ignores new task."""
+    runner = _ControlledAgentRunner()
+    bundle = build_v3_runtime(
+        takeover_mode="manual",
+        allow_stop_button_only=True,
+        general_agent_runner=runner,
+    )
+    await bundle.start()
+    try:
+        old_session = bundle.core_runtime.stop_signal.session_counter
+        tid1 = await bundle.user_text_command("First task")
+        assert tid1 is not None
+        await asyncio.wait_for(runner.started.wait(), timeout=1.0)
+
+        # Must not deadlock _runner_lock even while StopSignal callback runs synchronously.
+        bundle.stop_active_task("user_stop_1")
+        assert bundle.core_runtime.stop_signal.is_stopped is True
+        assert bundle.core_runtime.stop_signal.last_reason == "user_stop_1"
+        await asyncio.wait_for(runner.cancelled.wait(), timeout=1.0)
+        wait_idle = time.monotonic() + 1.0
+        while bundle.runner_state != "idle" and time.monotonic() < wait_idle:
+            await asyncio.sleep(0.005)
+        assert bundle.runner_state == "idle"
+
+        # Reset for new session and start a new task; late old-session callback must NOT cancel it.
+        bundle.core_runtime.stop_signal.reset_for_new_session()
+        assert bundle.core_runtime.stop_signal.session_counter > old_session
+        runner.started.clear()
+        runner.cancelled.clear()
+        runner.release.clear()
+
+        tid2 = await bundle.user_text_command("Second task")
+        assert tid2 is not None
+        await asyncio.wait_for(runner.started.wait(), timeout=1.0)
+        assert bundle.runner_state == "running"
+
+        bundle._on_stop_signal("late_old_stop", old_session)
+        await asyncio.sleep(0.03)
+        assert bundle.runner_state == "running"
+        assert not runner.cancelled.is_set()
+
+        runner.release.set()
+        assert bundle.active_runner_task is not None
+        await asyncio.wait_for(bundle.active_runner_task, timeout=1.0)
+        assert bundle.runner_state == "idle"
+    finally:
+        await bundle.stop()

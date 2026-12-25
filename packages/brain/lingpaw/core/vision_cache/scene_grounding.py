@@ -853,6 +853,77 @@ class GridLatticeDetector:
 # 2. StripAndControlDetector (Overlapping item strips + salient controls)
 # ---------------------------------------------------------------------------
 
+_STRIP_HINT_TTL_S: Final[float] = 120.0
+_STRIP_HINT_MAX_MISS_STREAK: Final[int] = 2
+
+
+@dataclass(frozen=True, slots=True)
+class _LastStripHint:
+    """Immutable geometry and appearance hint cached from trusted >=3 strip detection."""
+
+    frame_wh: tuple[int, int]
+    by0: int
+    by1: int
+    pitch: float
+    item_width_px: float
+    fg_lab: tuple[float, float, float]
+    bg_lab: tuple[float, float, float]
+    fg_luma: float
+    baseline_top: float
+    baseline_bot: float
+    tray_x1: int
+    tray_x2: int
+    updated_mono: float
+    miss_streak: int = 0
+
+
+def _extract_horizontal_runs(
+    active: NDArray[np.bool_],
+    *,
+    scale: float,
+    x_offset_px: int = 0,
+    max_x_px: int | None = None,
+    max_gap_px: int = 6,
+) -> list[tuple[int, int]]:
+    """Convert a 1D boolean mask on a scaled strip to merged full-res [x1, x2) runs."""
+    n = int(active.size)
+    raw: list[tuple[int, int]] = []
+    in_run = False
+    start = 0
+    for i in range(n):
+        if bool(active[i]):
+            if not in_run:
+                start = i
+                in_run = True
+        elif in_run:
+            raw.append((start, i))
+            in_run = False
+    if in_run:
+        raw.append((start, n))
+    if not raw:
+        return []
+
+    inv_scale = 1.0 / max(1e-6, scale)
+    full_runs: list[tuple[int, int]] = []
+    for s1, s2 in raw:
+        rx1 = x_offset_px + int(round(s1 * inv_scale))
+        rx2 = x_offset_px + int(round(s2 * inv_scale))
+        if max_x_px is not None:
+            rx2 = min(max_x_px, rx2)
+        if rx2 > rx1:
+            full_runs.append((rx1, rx2))
+    if not full_runs:
+        return []
+
+    merged: list[tuple[int, int]] = [full_runs[0]]
+    for rx1, rx2 in full_runs[1:]:
+        prev_x1, prev_x2 = merged[-1]
+        if (rx1 - prev_x2) < max_gap_px:
+            merged[-1] = (prev_x1, max(prev_x2, rx2))
+        else:
+            merged.append((rx1, rx2))
+    return merged
+
 
 class StripAndControlDetector:
     """Pure OpenCV detector for overlapping horizontal item strips (S*) and UI buttons (B*)."""
@@ -865,16 +936,298 @@ class StripAndControlDetector:
     ) -> None:
         self._raised_threshold_norm = raised_threshold_norm
         self._button_max_work_side = button_max_work_side
+        self._hint_lock = threading.Lock()
+        self._last_strip_hint: _LastStripHint | None = None
+
+    def reset_hint(self) -> None:
+        """Clear any cached strip hint (e.g. on window switch or session reset)."""
+        with self._hint_lock:
+            self._last_strip_hint = None
 
     def detect_strip(
         self,
         frame_bgr: NDArray[np.uint8],
+        *,
+        update_hint: bool = True,
     ) -> tuple[list[VisualMark], tuple[int, int, int, int] | None]:
         """Detect an overlapping horizontal item strip with exposed centers and raised flags."""
         bgr = _to_bgr(frame_bgr)
         h, w = int(bgr.shape[0]), int(bgr.shape[1])
         if w < 120 or h < 80:
             return [], None
+
+        primary_marks, primary_bbox, primary_hint_data = self._detect_periodic_strip(bgr)
+        if primary_marks and primary_bbox is not None:
+            if update_hint and primary_hint_data is not None:
+                self._maybe_update_hint(primary_hint_data, h=h)
+            return primary_marks, primary_bbox
+
+        # Primary periodic >=3 detection returned empty: consult warm hint or cold-start 2-item.
+        now_mono = time.monotonic()
+        hint: _LastStripHint | None = None
+        with self._hint_lock:
+            cached = self._last_strip_hint
+            if cached is not None:
+                if (
+                    cached.frame_wh != (w, h)
+                    or (now_mono - cached.updated_mono) > _STRIP_HINT_TTL_S
+                ):
+                    if update_hint:
+                        self._last_strip_hint = None
+                else:
+                    hint = cached
+
+        if hint is not None:
+            res_marks, res_bbox = self._detect_residual_strip_items(bgr, hint)
+            if res_marks and res_bbox is not None:
+                if update_hint:
+                    with self._hint_lock:
+                        if self._last_strip_hint is hint:
+                            self._last_strip_hint = replace(
+                                hint,
+                                updated_mono=time.monotonic(),
+                                miss_streak=0,
+                            )
+                return res_marks, res_bbox
+            if update_hint:
+                with self._hint_lock:
+                    if self._last_strip_hint is hint:
+                        next_miss = hint.miss_streak + 1
+                        if next_miss >= _STRIP_HINT_MAX_MISS_STREAK:
+                            self._last_strip_hint = None
+                        else:
+                            self._last_strip_hint = replace(hint, miss_streak=next_miss)
+            return [], None
+
+        return self._detect_cold_two_item_strip(bgr)
+
+    def _maybe_update_hint(
+        self,
+        candidate: tuple[_LastStripHint, int, float, float],
+        *,
+        h: int,
+    ) -> None:
+        """Update cached strip hint only when resting baseline is trustworthy."""
+        new_hint, resting_support, raised_delta_px, max_raised_px = candidate
+        item_height = new_hint.baseline_bot - new_hint.baseline_top
+        in_resting_band = (
+            (new_hint.by0 - h * 0.03) <= new_hint.baseline_top <= (new_hint.by1 - h * 0.08)
+            and item_height >= h * 0.14
+        )
+        trusted = resting_support >= 2 and in_resting_band
+        now_mono = time.monotonic()
+
+        with self._hint_lock:
+            prev = self._last_strip_hint
+            prev_valid = (
+                prev is not None
+                and prev.frame_wh == new_hint.frame_wh
+                and (now_mono - prev.updated_mono) <= _STRIP_HINT_TTL_S
+            )
+            if prev_valid and prev is not None:
+                same_strip_appearance = (
+                    prev.by0 == new_hint.by0
+                    and float(
+                        np.linalg.norm(
+                            np.array(prev.fg_lab, dtype=np.float32)
+                            - np.array(new_hint.fg_lab, dtype=np.float32)
+                        )
+                    )
+                    < 18.0
+                    and abs(prev.pitch - new_hint.pitch) <= max(6.0, prev.pitch * 0.25)
+                )
+                shifted_all_up = (
+                    same_strip_appearance
+                    and raised_delta_px
+                    <= (prev.baseline_top - new_hint.baseline_top)
+                    <= max_raised_px
+                )
+                if not trusted or shifted_all_up:
+                    # Keep the established resting baseline rather than poisoning it with an
+                    # all-raised strip, while refreshing liveness and clearing miss_streak.
+                    self._last_strip_hint = replace(prev, updated_mono=now_mono, miss_streak=0)
+                    return
+
+            if trusted:
+                self._last_strip_hint = replace(new_hint, updated_mono=now_mono, miss_streak=0)
+
+    @staticmethod
+    def _measure_slice_vertical_bounds(
+        fg_mask: NDArray[np.bool_],
+        bg_mask: NDArray[np.bool_],
+        *,
+        ix1_s: int,
+        ix2_s: int,
+        core_ry0: int,
+        core_ry1: int,
+        body_anchor_s: int,
+        search_y0: int,
+        bot_clamp_px: int,
+        scale: float,
+        frame_h: int,
+    ) -> tuple[bool, int, int]:
+        """Walk upward/downward inside a slice interior to measure exact (top_y, bot_y)."""
+        rh = int(fg_mask.shape[0])
+        fg_prof = np.mean(fg_mask[:, ix1_s:ix2_s], axis=1)
+        bg_prof = np.mean(bg_mask[:, ix1_s:ix2_s], axis=1)
+
+        body_fg = fg_prof[core_ry0:core_ry1]
+        body_bg = bg_prof[core_ry0:core_ry1]
+        non_bg_ok = body_bg.size > 0 and float(np.mean(body_bg < 0.45)) >= 0.45
+        if body_fg.size == 0 or (
+            float(np.mean(body_fg >= 0.30)) < 0.30
+            and not (non_bg_ok and float(np.mean(body_fg >= 0.16)) >= 0.16)
+        ):
+            return False, search_y0, bot_clamp_px
+
+        anchor = body_anchor_s
+        if float(bg_prof[anchor]) >= 0.50:
+            hits = np.where(fg_prof[core_ry0:core_ry1] >= 0.30)[0]
+            if hits.size > 0:
+                anchor = core_ry0 + int(hits[hits.size // 2])
+
+        max_fg_gap = max(4, round(frame_h * 0.055 * scale))
+        top_rel = anchor
+        no_fg_streak = 0
+        for ry in range(anchor, -1, -1):
+            if float(bg_prof[ry]) >= 0.55:
+                break
+            if float(fg_prof[ry]) >= 0.25:
+                top_rel = ry
+                no_fg_streak = 0
+            else:
+                no_fg_streak += 1
+                if no_fg_streak > max_fg_gap:
+                    break
+
+        bot_rel = anchor
+        no_fg_streak = 0
+        for ry in range(anchor, rh):
+            if float(bg_prof[ry]) >= 0.55:
+                break
+            if float(fg_prof[ry]) >= 0.25:
+                bot_rel = ry
+                no_fg_streak = 0
+            else:
+                no_fg_streak += 1
+                if no_fg_streak > max_fg_gap:
+                    break
+
+        top_y = search_y0 + round(top_rel / scale)
+        bot_y = min(bot_clamp_px, search_y0 + round(bot_rel / scale))
+        return True, top_y, bot_y
+
+    @staticmethod
+    def _has_neighbor_peek_border(
+        sub_gray: NDArray[np.float32],
+        fg_mask: NDArray[np.bool_],
+        *,
+        bx1_s: int,
+        bx2_s: int,
+        seam_r0: int,
+        seam_r1: int,
+        fg_luma: float,
+    ) -> bool:
+        """Detect a crisp unraised horizontal top border sandwiched by foreground above/below."""
+        if seam_r1 <= seam_r0 or bx2_s <= bx1_s:
+            return False
+        rh = int(sub_gray.shape[0])
+        border_band = np.abs(sub_gray[seam_r0:seam_r1, bx1_s:bx2_s] - fg_luma) >= 24.0
+        row_fracs = np.mean(border_band, axis=1)
+        best_offset = int(np.argmax(row_fracs))
+        peak_ry = seam_r0 + best_offset
+        above_ok = (
+            peak_ry >= 3
+            and float(np.mean(fg_mask[peak_ry - 3, bx1_s:bx2_s])) >= 0.65
+        )
+        below_ok = (
+            peak_ry + 3 < rh
+            and float(np.mean(fg_mask[peak_ry + 3, bx1_s:bx2_s])) >= 0.65
+        )
+        return float(row_fracs[best_offset]) >= 0.88 and above_ok and below_ok
+
+    @staticmethod
+    def _find_internal_sobel_seam(
+        gray_slab: NDArray[np.uint8],
+        *,
+        search_rel_x1: int,
+        search_rel_x2: int,
+        min_support_ratio: float = 0.50,
+        min_edge_strength: float = 32.0,
+        min_peak_mult: float = 2.2,
+        reject_multi_seam_dist: int | None = None,
+    ) -> int | None:
+        """Locate a single strong continuous vertical Sobel seam inside a foreground slab."""
+        slab_h, slab_w = int(gray_slab.shape[0]), int(gray_slab.shape[1])
+        if slab_h < 16 or slab_w < 16:
+            return None
+        lo = max(2, search_rel_x1)
+        hi = min(slab_w - 2, search_rel_x2)
+        if hi <= lo:
+            return None
+
+        gx_abs = np.abs(cv2.Sobel(gray_slab, cv2.CV_32F, 1, 0, ksize=3))
+        kernel = np.ones((1, 3), dtype=np.uint8)
+        gx_dil = cv2.dilate(gx_abs, kernel)
+
+        p75 = float(np.percentile(gx_abs, 75))
+        edge_thr = max(min_edge_strength, p75 * 1.45)
+        col_support = np.mean(gx_dil >= edge_thr, axis=0)
+        col_strength = _smooth_1d(np.mean(gx_dil, axis=0).astype(np.float32))
+        med_strength = float(np.median(col_strength))
+        peak_thr = max(min_edge_strength, med_strength * min_peak_mult)
+
+        valid_xs: list[int] = [
+            x
+            for x in range(lo, hi + 1)
+            if float(col_support[x]) >= min_support_ratio
+            and float(col_strength[x]) >= peak_thr
+        ]
+        if not valid_xs:
+            return None
+
+        best_x = max(valid_xs, key=lambda x: (float(col_strength[x]), float(col_support[x])))
+        best_val = float(col_strength[best_x])
+
+        if reject_multi_seam_dist is not None and reject_multi_seam_dist > 0:
+            for x in valid_xs:
+                if abs(x - best_x) >= reject_multi_seam_dist and float(col_strength[x]) >= (
+                    best_val * 0.70
+                ):
+                    return None
+        return best_x
+
+    @staticmethod
+    def _has_vertical_boundary_support(
+        gray_band: NDArray[np.uint8],
+        x_px: int,
+        *,
+        min_support_ratio: float = 0.50,
+        min_edge_strength: float = 32.0,
+    ) -> bool:
+        """Check whether a vertical column x_px has continuous Sobel edge support across rows."""
+        band_h, band_w = int(gray_band.shape[0]), int(gray_band.shape[1])
+        if band_h < 16 or band_w < 8:
+            return False
+        x0 = max(0, x_px - 4)
+        x1 = min(band_w, x_px + 5)
+        if x1 - x0 < 3:
+            return False
+        patch = gray_band[:, x0:x1]
+        gx_abs = np.abs(cv2.Sobel(patch, cv2.CV_32F, 1, 0, ksize=3))
+        row_max = np.max(gx_abs[:, 1:-1], axis=1) if gx_abs.shape[1] > 2 else np.max(gx_abs, axis=1)
+        return float(np.mean(row_max >= min_edge_strength)) >= min_support_ratio
+
+    def _detect_periodic_strip(
+        self,
+        bgr: NDArray[np.uint8],
+    ) -> tuple[
+        list[VisualMark],
+        tuple[int, int, int, int] | None,
+        tuple[_LastStripHint, int, float, float] | None,
+    ]:
+        """Primary >=3 periodic overlapping strip detector."""
+        h, w = int(bgr.shape[0]), int(bgr.shape[1])
 
         # Search candidate horizontal bands (lower interactive tray first, then mid-lower).
         # Slice BGR before converting to gray so full-width horizontal resolution stays sharp
@@ -913,14 +1266,14 @@ class StripAndControlDetector:
             break
 
         if best_result is None:
-            return [], None
+            return [], None, None
 
         _, peaks, pitch, by0, by1 = best_result
 
         # Estimate foreground vs background LAB strictly on a downscaled strip+headroom ROI
         # (< 3 ms on 1400x855 while keeping full-res boundary peaks).
         search_y0 = max(0, by0 - int(h * 0.26))
-        search_y1 = min(h, by1 + int(h * 0.06))
+        search_y1 = min(h, by1 + int(h * 0.08))
         roi_bgr = bgr[search_y0:search_y1, :]
         roi_h = int(roi_bgr.shape[0])
         scale = min(1.0, 640.0 / float(max(1, w)))
@@ -948,7 +1301,7 @@ class StripAndControlDetector:
         core_ry1 = max(core_ry0 + 2, _sy(by1))
         core_patch = sub_lab[core_ry0:core_ry1, xl_s:xr_s]
         if core_patch.size == 0:
-            return [], None
+            return [], None, None
         fg_lab = np.median(core_patch[::2, ::2].reshape(-1, 3), axis=0)
 
         # Sample background reference across full width in the headroom strip above the tray.
@@ -963,7 +1316,7 @@ class StripAndControlDetector:
 
         # Require meaningful foreground-vs-background contrast to avoid textured backdrops.
         if float(np.linalg.norm(fg_lab - bg_lab)) < 16.0:
-            return [], None
+            return [], None, None
 
         dist_fg = np.linalg.norm(sub_lab - fg_lab, axis=2)
         dist_bg = np.linalg.norm(sub_lab - bg_lab, axis=2)
@@ -1019,6 +1372,7 @@ class StripAndControlDetector:
         body_anchor_s = max(core_ry0, min(core_ry1 - 1, (core_ry0 + core_ry1) // 2))
         top_ys: list[int] = []
         bot_ys: list[int] = []
+        raw_bot_ys: list[int] = []
         valid_slice_flags: list[bool] = []
 
         for idx, (sx1, sx2) in enumerate(slices):
@@ -1028,65 +1382,34 @@ class StripAndControlDetector:
             span = max(1, sample_right - sx1)
             ix1_s = _sx(sx1 + span * 0.22)
             ix2_s = max(ix1_s + 1, _sx(sample_right - span * 0.22))
-            fg_prof = np.mean(fg_mask[:, ix1_s:ix2_s], axis=1)
-            bg_prof = np.mean(bg_mask[:, ix1_s:ix2_s], axis=1)
-
-            body_fg = fg_prof[core_ry0:core_ry1]
-            body_bg = bg_prof[core_ry0:core_ry1]
-            non_bg_ok = body_bg.size > 0 and float(np.mean(body_bg < 0.45)) >= 0.45
-            if body_fg.size == 0 or (
-                float(np.mean(body_fg >= 0.30)) < 0.30
-                and not (non_bg_ok and float(np.mean(body_fg >= 0.16)) >= 0.16)
-            ):
+            ok, ty_meas, raw_by_meas = self._measure_slice_vertical_bounds(
+                fg_mask,
+                bg_mask,
+                ix1_s=ix1_s,
+                ix2_s=ix2_s,
+                core_ry0=core_ry0,
+                core_ry1=core_ry1,
+                body_anchor_s=body_anchor_s,
+                search_y0=search_y0,
+                bot_clamp_px=search_y1 - 1,
+                scale=scale,
+                frame_h=h,
+            )
+            if not ok:
                 valid_slice_flags.append(False)
                 top_ys.append(by0)
                 bot_ys.append(by1)
+                raw_bot_ys.append(by1)
                 continue
             valid_slice_flags.append(True)
-
-            anchor = body_anchor_s
-            if float(bg_prof[anchor]) >= 0.50:
-                hits = np.where(fg_prof[core_ry0:core_ry1] >= 0.30)[0]
-                if hits.size > 0:
-                    anchor = core_ry0 + int(hits[hits.size // 2])
-
-            # Walk UPWARD until exiting item into surrounding background or losing item
-            # foreground surface (prevents bleeding into unrelated widgets touching the edge).
-            max_fg_gap = max(4, round(h * 0.055 * scale))
-            top_rel = anchor
-            no_fg_streak = 0
-            for ry in range(anchor, -1, -1):
-                if float(bg_prof[ry]) >= 0.55:
-                    break
-                if float(fg_prof[ry]) >= 0.25:
-                    top_rel = ry
-                    no_fg_streak = 0
-                else:
-                    no_fg_streak += 1
-                    if no_fg_streak > max_fg_gap:
-                        break
-
-            # Walk DOWNWARD until exiting item into surrounding background or losing foreground.
-            bot_rel = anchor
-            no_fg_streak = 0
-            for ry in range(anchor, rh):
-                if float(bg_prof[ry]) >= 0.55:
-                    break
-                if float(fg_prof[ry]) >= 0.25:
-                    bot_rel = ry
-                    no_fg_streak = 0
-                else:
-                    no_fg_streak += 1
-                    if no_fg_streak > max_fg_gap:
-                        break
-
-            top_ys.append(search_y0 + round(top_rel / scale))
-            bot_ys.append(min(by1, search_y0 + round(bot_rel / scale)))
+            top_ys.append(ty_meas)
+            bot_ys.append(min(by1, raw_by_meas))
+            raw_bot_ys.append(raw_by_meas)
 
         # Trim any trailing/leading non-foreground slices.
         kept_indices = [i for i, ok in enumerate(valid_slice_flags) if ok]
         if len(kept_indices) < 3:
-            return [], None
+            return [], None, None
 
         kept_tops = [top_ys[i] for i in kept_indices]
         # Resting baseline: discrete upper quantile (85th nearest) of top edges so majority-raised
@@ -1111,6 +1434,8 @@ class StripAndControlDetector:
         strip_y1_n = 1000
         strip_x2_n = 0
         strip_y2_n = 0
+        resting_bots: list[int] = []
+        resting_support = 0
 
         for out_idx, src_idx in enumerate(kept_indices, start=1):
             sx1, sx2 = slices[src_idx]
@@ -1129,22 +1454,22 @@ class StripAndControlDetector:
                 )
                 bx1_s = _sx(sx1 + 3)
                 bx2_s = max(bx1_s + 1, _sx(sample_right - 3))
-                border_band = np.abs(sub_gray[seam_r0:seam_r1, bx1_s:bx2_s] - fg_luma) >= 24.0
-                row_fracs = np.mean(border_band, axis=1)
-                best_offset = int(np.argmax(row_fracs))
-                peak_ry = seam_r0 + best_offset
-                above_ok = (
-                    peak_ry >= 3
-                    and float(np.mean(fg_mask[peak_ry - 3, bx1_s:bx2_s])) >= 0.65
-                )
-                below_ok = (
-                    peak_ry + 3 < rh
-                    and float(np.mean(fg_mask[peak_ry + 3, bx1_s:bx2_s])) >= 0.65
-                )
-                if float(row_fracs[best_offset]) >= 0.88 and above_ok and below_ok:
+                if self._has_neighbor_peek_border(
+                    sub_gray,
+                    fg_mask,
+                    bx1_s=bx1_s,
+                    bx2_s=bx2_s,
+                    seam_r0=seam_r0,
+                    seam_r1=seam_r1,
+                    fg_luma=fg_luma,
+                ):
                     ty = round(baseline_top)
                     is_raised = False
             by = max(ty + 10, bot_ys[src_idx])
+            raw_by = max(ty + 10, raw_bot_ys[src_idx])
+            if not is_raised and abs(float(ty) - baseline_top) < raised_delta_px:
+                resting_support += 1
+                resting_bots.append(raw_by)
 
             # Exposed safe click point: horizontal center of exposed slice, upper-middle vertically.
             if out_idx < len(kept_indices):
@@ -1175,6 +1500,651 @@ class StripAndControlDetector:
                     raised=is_raised,
                     strip_index=out_idx,
                     confidence=0.9,
+                )
+            )
+
+        baseline_bot = (
+            float(np.median(resting_bots))
+            if resting_bots
+            else float(np.median([max(top_ys[i] + 10, raw_bot_ys[i]) for i in kept_indices]))
+        )
+        hint_item_width = float(max(8, last_right - last_left))
+        hint = _LastStripHint(
+            frame_wh=(w, h),
+            by0=by0,
+            by1=by1,
+            pitch=float(pitch),
+            item_width_px=hint_item_width,
+            fg_lab=(float(fg_lab[0]), float(fg_lab[1]), float(fg_lab[2])),
+            bg_lab=(float(bg_lab[0]), float(bg_lab[1]), float(bg_lab[2])),
+            fg_luma=fg_luma,
+            baseline_top=baseline_top,
+            baseline_bot=baseline_bot,
+            tray_x1=slices[kept_indices[0]][0],
+            tray_x2=slices[kept_indices[-1]][1],
+            updated_mono=0.0,
+            miss_streak=0,
+        )
+        return (
+            marks,
+            (strip_x1_n, strip_y1_n, strip_x2_n, strip_y2_n),
+            (hint, resting_support, raised_delta_px, max_raised_px),
+        )
+
+    def _detect_residual_strip_items(
+        self,
+        bgr: NDArray[np.uint8],
+        hint: _LastStripHint,
+    ) -> tuple[list[VisualMark], tuple[int, int, int, int] | None]:
+        """Warm-hint residual detector for 1-2 remaining strip items after a >=3 strip shrinks."""
+        h, w = int(bgr.shape[0]), int(bgr.shape[1])
+        headroom_bot = min(hint.by0, int(hint.baseline_top - h * 0.10))
+        search_y0 = max(0, headroom_bot - int(h * 0.08))
+        search_y1 = min(h, max(hint.by1, int(round(hint.baseline_bot))) + int(h * 0.06))
+        if search_y1 - search_y0 < 24:
+            return [], None
+
+        roi_bgr = bgr[search_y0:search_y1, :]
+        roi_h = int(roi_bgr.shape[0])
+        scale = min(1.0, 640.0 / float(max(1, w)))
+        rw = max(1, round(w * scale))
+        rh = max(1, round(roi_h * scale))
+        roi_small = (
+            roi_bgr
+            if scale >= 0.999
+            else np.asarray(
+                cv2.resize(roi_bgr, (rw, rh), interpolation=cv2.INTER_AREA),
+                dtype=np.uint8,
+            )
+        )
+        sub_lab = cv2.cvtColor(roi_small, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+        def _sx(px_x: float) -> int:
+            return max(0, min(rw - 1, round(px_x * scale)))
+
+        def _sy(px_y: float) -> int:
+            return max(0, min(rh - 1, round((px_y - search_y0) * scale)))
+
+        bg_ry0 = 0
+        bg_ry1 = max(2, _sy(max(search_y0 + 4, headroom_bot)))
+        bg_patch = sub_lab[bg_ry0:bg_ry1, :]
+        if bg_patch.size == 0:
+            return [], None
+        live_bg_lab = np.median(bg_patch[::2, ::2].reshape(-1, 3), axis=0)
+        fg_lab = np.array(hint.fg_lab, dtype=np.float32)
+
+        # Require live headroom contrast against cached foreground (blocks full-screen modals).
+        if float(np.linalg.norm(fg_lab - live_bg_lab)) < 14.0:
+            return [], None
+
+        dist_fg = np.linalg.norm(sub_lab - fg_lab, axis=2)
+        dist_bg = np.linalg.norm(sub_lab - live_bg_lab, axis=2)
+        fg_mask = (dist_fg < dist_bg * 0.85) & (dist_fg < 58.0)
+        bg_mask = (dist_bg < 26.0) & (dist_bg < dist_fg)
+        sub_gray = cv2.cvtColor(roi_small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+        core_y0 = max(search_y0, int(round(hint.baseline_top)))
+        core_y1 = min(search_y1, max(core_y0 + 8, hint.by1, int(round(hint.baseline_bot))))
+        core_ry0 = _sy(core_y0)
+        core_ry1 = max(core_ry0 + 2, _sy(core_y1))
+
+        # Tray envelope: cached tray bounds padded for slight recentering of residual items.
+        pad_x = max(
+            int(round(hint.item_width_px * 0.75)),
+            int(round(hint.pitch)),
+            int(round(w * 0.05)),
+        )
+        env_x1 = max(0, hint.tray_x1 - pad_x)
+        env_x2 = min(w, hint.tray_x2 + pad_x)
+        env_sx1 = _sx(env_x1)
+        env_sx2 = min(rw, max(env_sx1 + 2, _sx(env_x2) + 1))
+
+        col_fg_ratio = np.mean(fg_mask[core_ry0:core_ry1, env_sx1:env_sx2], axis=0)
+        raw_runs = _extract_horizontal_runs(
+            col_fg_ratio >= 0.35,
+            scale=scale,
+            x_offset_px=int(round(env_sx1 / scale)),
+            max_x_px=env_x2,
+            max_gap_px=6,
+        )
+        if not raw_runs:
+            return [], None
+
+        min_run_w = max(18, int(hint.item_width_px * 0.50))
+        max_run_w = int(hint.item_width_px * 2.5 + hint.pitch)
+        min_item_h = max(int(h * 0.14) + 1, int((hint.baseline_bot - hint.baseline_top) * 0.50))
+        bot_clamp_px = search_y1 - 1
+        body_anchor_s = max(core_ry0, min(core_ry1 - 1, (core_ry0 + core_ry1) // 2))
+
+        plausible_runs: list[tuple[int, int]] = []
+        for rx1, rx2 in raw_runs:
+            run_w = rx2 - rx1
+            if not (min_run_w <= run_w <= max_run_w):
+                continue
+            # Pre-check vertical height over run interior to discard short pill buttons/banners.
+            ix1_s = _sx(rx1 + run_w * 0.18)
+            ix2_s = max(ix1_s + 1, _sx(rx2 - run_w * 0.18))
+            ok, ty_r, by_r = self._measure_slice_vertical_bounds(
+                fg_mask,
+                bg_mask,
+                ix1_s=ix1_s,
+                ix2_s=ix2_s,
+                core_ry0=core_ry0,
+                core_ry1=core_ry1,
+                body_anchor_s=body_anchor_s,
+                search_y0=search_y0,
+                bot_clamp_px=bot_clamp_px,
+                scale=scale,
+                frame_h=h,
+            )
+            if not ok or (by_r - ty_r) < min_item_h:
+                continue
+            if by_r < int(hint.baseline_bot - h * 0.15) or ty_r > int(hint.baseline_top + h * 0.12):
+                continue
+            plausible_runs.append((rx1, rx2))
+
+        if not plausible_runs or len(plausible_runs) > 2:
+            return [], None
+
+        single_max_w = hint.item_width_px * 1.28
+        slices: list[tuple[int, int]] = []
+        is_overlapping_pair = False
+
+        if len(plausible_runs) == 1:
+            rx1, rx2 = plausible_runs[0]
+            run_w = rx2 - rx1
+            if float(run_w) <= single_max_w:
+                slices = [(rx1, rx2)]
+            else:
+                gray_slab = np.asarray(
+                    cv2.cvtColor(bgr[core_y0:core_y1, rx1:rx2], cv2.COLOR_BGR2GRAY),
+                    dtype=np.uint8,
+                )
+                rel_lo = max(12, int(0.50 * hint.pitch))
+                rel_hi = run_w - max(12, int(0.50 * hint.item_width_px))
+                seam_rel = self._find_internal_sobel_seam(
+                    gray_slab,
+                    search_rel_x1=rel_lo,
+                    search_rel_x2=rel_hi,
+                    min_support_ratio=0.50,
+                    min_edge_strength=32.0,
+                    min_peak_mult=2.2,
+                )
+                if seam_rel is None:
+                    return [], None
+                seam_x = rx1 + seam_rel
+                left_w = seam_x - rx1
+                right_w = rx2 - seam_x
+                if (
+                    left_w < max(18, int(0.50 * hint.pitch))
+                    or right_w < min_run_w
+                    or float(left_w) > single_max_w
+                    or float(right_w) > single_max_w
+                    or (max(left_w, right_w) / float(min(left_w, right_w))) > 2.2
+                ):
+                    return [], None
+                slices = [(rx1, seam_x), (seam_x, rx2)]
+                is_overlapping_pair = True
+        else:
+            # 2 separate runs: neither may be too wide for a single item.
+            for rx1, rx2 in plausible_runs:
+                if float(rx2 - rx1) > single_max_w:
+                    return [], None
+            slices = plausible_runs
+
+        raised_delta_px = max(4.0, h * (self._raised_threshold_norm / 1000.0))
+        max_raised_px = max(raised_delta_px * 3.0, h * 0.085)
+        base_ry = _sy(hint.baseline_top)
+        seam_r0 = max(0, base_ry - 2)
+        seam_r1 = min(rh, base_ry + 3)
+
+        marks: list[VisualMark] = []
+        strip_x1_n = 1000
+        strip_y1_n = 1000
+        strip_x2_n = 0
+        strip_y2_n = 0
+
+        for out_idx, (sx1, sx2) in enumerate(slices, start=1):
+            span = max(1, sx2 - sx1)
+            # For the rightmost item of an overlapping 2-item split, sample its rightmost
+            # unobstructed exposed region so a raised S1 behind S2 never biases S2's top edge.
+            if is_overlapping_pair and out_idx == 2:
+                left_exposed_w = slices[0][1] - slices[0][0]
+                clear_x1 = max(sx1, sx2 - max(18, left_exposed_w))
+                clear_span = max(1, sx2 - clear_x1)
+                ix1_s = _sx(clear_x1 + clear_span * 0.18)
+                ix2_s = max(ix1_s + 1, _sx(sx2 - clear_span * 0.18))
+            else:
+                ix1_s = _sx(sx1 + span * 0.22)
+                ix2_s = max(ix1_s + 1, _sx(sx2 - span * 0.22))
+
+            ok, raw_ty, by_meas = self._measure_slice_vertical_bounds(
+                fg_mask,
+                bg_mask,
+                ix1_s=ix1_s,
+                ix2_s=ix2_s,
+                core_ry0=core_ry0,
+                core_ry1=core_ry1,
+                body_anchor_s=body_anchor_s,
+                search_y0=search_y0,
+                bot_clamp_px=bot_clamp_px,
+                scale=scale,
+                frame_h=h,
+            )
+            if not ok and is_overlapping_pair and out_idx == 2:
+                # Fall back to standard interior sample if far-right region had heavy ink.
+                ix1_s = _sx(sx1 + span * 0.22)
+                ix2_s = max(ix1_s + 1, _sx(sx2 - span * 0.22))
+                ok, raw_ty, by_meas = self._measure_slice_vertical_bounds(
+                    fg_mask,
+                    bg_mask,
+                    ix1_s=ix1_s,
+                    ix2_s=ix2_s,
+                    core_ry0=core_ry0,
+                    core_ry1=core_ry1,
+                    body_anchor_s=body_anchor_s,
+                    search_y0=search_y0,
+                    bot_clamp_px=bot_clamp_px,
+                    scale=scale,
+                    frame_h=h,
+                )
+            if not ok or (by_meas - raw_ty) < min_item_h:
+                return [], None
+
+            delta_up = hint.baseline_top - float(raw_ty)
+            if delta_up > max_raised_px:
+                ty = round(hint.baseline_top)
+                is_raised = False
+            else:
+                ty = raw_ty
+                is_raised = delta_up >= raised_delta_px
+
+            if is_raised and is_overlapping_pair and out_idx == 2 and seam_r1 > seam_r0:
+                overlap_w = max(12, int(round(hint.item_width_px - hint.pitch)))
+                bx1_s = _sx(sx1 + 3)
+                bx2_s = max(bx1_s + 1, _sx(min(sx2 - 3, sx1 + overlap_w - 3)))
+                if self._has_neighbor_peek_border(
+                    sub_gray,
+                    fg_mask,
+                    bx1_s=bx1_s,
+                    bx2_s=bx2_s,
+                    seam_r0=seam_r0,
+                    seam_r1=seam_r1,
+                    fg_luma=hint.fg_luma,
+                ):
+                    ty = round(hint.baseline_top)
+                    is_raised = False
+
+            by = max(ty + 10, by_meas)
+            if by - ty < min_item_h:
+                return [], None
+
+            if out_idx < len(slices) or len(slices) == 1:
+                cx_px = round(0.5 * (sx1 + sx2))
+            else:
+                cx_px = round(sx1 + min(sx2 - sx1, int(round(hint.pitch * 1.4))) * 0.5)
+            cy_px = round(ty + (by - ty) * 0.48)
+
+            nx1 = _clamp_norm(round(sx1 * 1000.0 / max(1, w - 1)))
+            ny1 = _clamp_norm(round(ty * 1000.0 / max(1, h - 1)))
+            nx2 = _clamp_norm(round(sx2 * 1000.0 / max(1, w - 1)))
+            ny2 = _clamp_norm(round(by * 1000.0 / max(1, h - 1)))
+            cnx = _clamp_norm(round(cx_px * 1000.0 / max(1, w - 1)))
+            cny = _clamp_norm(round(cy_px * 1000.0 / max(1, h - 1)))
+
+            strip_x1_n = min(strip_x1_n, nx1)
+            strip_y1_n = min(strip_y1_n, ny1)
+            strip_x2_n = max(strip_x2_n, nx2)
+            strip_y2_n = max(strip_y2_n, ny2)
+
+            marks.append(
+                VisualMark(
+                    mark_id=f"S{out_idx}",
+                    kind="strip_item",
+                    center_norm=(cnx, cny),
+                    bbox_norm=(nx1, ny1, nx2, ny2),
+                    label="",
+                    raised=is_raised,
+                    strip_index=out_idx,
+                    confidence=0.85,
+                )
+            )
+
+        return marks, (strip_x1_n, strip_y1_n, strip_x2_n, strip_y2_n)
+
+    def _detect_cold_two_item_strip(
+        self,
+        bgr: NDArray[np.uint8],
+    ) -> tuple[list[VisualMark], tuple[int, int, int, int] | None]:
+        """Conservative cold-start detector for a 2-item strip without any prior hint."""
+        h, w = int(bgr.shape[0]), int(bgr.shape[1])
+        by0 = int(h * 0.68)
+        by1 = int(h * 0.91)
+        if by1 - by0 < 24:
+            return [], None
+
+        min_pitch = max(24, int(w * 0.028))
+        max_pitch = max(min_pitch + 6, int(w * 0.14))
+        max_slice_w = int(round(max_pitch * 2.4))
+        min_item_h = int(h * 0.14) + 1
+        max_bot_diff = max(4, int(round(h * 0.045)))
+
+        search_y0 = max(0, by0 - int(h * 0.26))
+        search_y1 = min(h, by1 + int(h * 0.09))
+        roi_bgr = bgr[search_y0:search_y1, :]
+        roi_h = int(roi_bgr.shape[0])
+        scale = min(1.0, 640.0 / float(max(1, w)))
+        rw = max(1, round(w * scale))
+        rh = max(1, round(roi_h * scale))
+        roi_small = (
+            roi_bgr
+            if scale >= 0.999
+            else np.asarray(
+                cv2.resize(roi_bgr, (rw, rh), interpolation=cv2.INTER_AREA),
+                dtype=np.uint8,
+            )
+        )
+        sub_lab = cv2.cvtColor(roi_small, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+        def _sx(px_x: float) -> int:
+            return max(0, min(rw - 1, round(px_x * scale)))
+
+        def _sy(px_y: float) -> int:
+            return max(0, min(rh - 1, round((px_y - search_y0) * scale)))
+
+        scan_y1 = min(search_y1, max(by1, int(h * 0.96)))
+        core_ry0 = _sy(by0)
+        core_ry1 = max(core_ry0 + 2, _sy(scan_y1))
+        bg_ry0 = 0
+        bg_ry1 = max(2, _sy(by0 - int(h * 0.14)))
+        bg_patch = sub_lab[bg_ry0:bg_ry1, :]
+        if bg_patch.size == 0:
+            return [], None
+        bg_lab = np.median(bg_patch[::2, ::2].reshape(-1, 3), axis=0)
+
+        dist_bg = np.linalg.norm(sub_lab - bg_lab, axis=2)
+        env_x1 = int(w * 0.06)
+        env_x2 = int(w * 0.94)
+        env_sx1 = _sx(env_x1)
+        env_sx2 = min(rw, max(env_sx1 + 2, _sx(env_x2)))
+
+        non_bg_ratio = np.mean(dist_bg[core_ry0:core_ry1, env_sx1:env_sx2] >= 22.0, axis=0)
+        raw_runs = _extract_horizontal_runs(
+            non_bg_ratio >= 0.40,
+            scale=scale,
+            x_offset_px=int(round(env_sx1 / scale)),
+            max_x_px=env_x2,
+            max_gap_px=6,
+        )
+        runs = [
+            (rx1, rx2)
+            for rx1, rx2 in raw_runs
+            if min_pitch <= (rx2 - rx1) <= int(round(max_pitch * 3.4))
+        ]
+        if len(runs) not in (1, 2):
+            return [], None
+
+        # Estimate dominant foreground LAB from non-background pixels inside candidate slab(s)
+        # and enforce >=22 LAB contrast against headroom background.
+        fg_samples: list[NDArray[np.float32]] = []
+        for rx1, rx2 in runs:
+            sx1_s = _sx(rx1)
+            sx2_s = max(sx1_s + 1, _sx(rx2))
+            patch_lab = sub_lab[core_ry0:core_ry1, sx1_s:sx2_s]
+            patch_non_bg = dist_bg[core_ry0:core_ry1, sx1_s:sx2_s] >= 22.0
+            fg_px = patch_lab[patch_non_bg]
+            if fg_px.size > 0:
+                fg_samples.append(fg_px[::2])
+        if not fg_samples:
+            return [], None
+        fg_lab = np.median(np.concatenate(fg_samples, axis=0), axis=0)
+        if float(np.linalg.norm(fg_lab - bg_lab)) < 22.0:
+            return [], None
+
+        dist_fg = np.linalg.norm(sub_lab - fg_lab, axis=2)
+        fg_mask = (dist_fg < dist_bg * 0.85) & (dist_fg < 58.0)
+        bg_mask = (dist_bg < 26.0) & (dist_bg < dist_fg)
+        sub_gray = cv2.cvtColor(roi_small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+        # Locate the active vertical body span of candidate slab(s) so Sobel seam checks run
+        # over real item rows rather than empty headroom above lower-mounted trays.
+        active_row_spans: list[tuple[int, int]] = []
+        for rx1, rx2 in runs:
+            sx1_s = _sx(rx1)
+            sx2_s = max(sx1_s + 1, _sx(rx2))
+            row_fg = np.mean(fg_mask[core_ry0:, sx1_s:sx2_s], axis=1)
+            hits = np.where(row_fg >= 0.35)[0]
+            if hits.size < 4:
+                return [], None
+            hit_ry0 = core_ry0 + int(hits[0])
+            hit_ry1 = core_ry0 + int(hits[-1]) + 1
+            if float(np.mean(fg_mask[hit_ry0:hit_ry1, sx1_s:sx2_s])) < 0.40:
+                return [], None
+            r0 = search_y0 + round(hit_ry0 / scale)
+            r1 = search_y0 + round(hit_ry1 / scale)
+            active_row_spans.append((max(search_y0, r0), min(search_y1, r1)))
+
+        slab_y0 = max(search_y0, min(r0 for r0, _ in active_row_spans))
+        slab_y1 = min(search_y1, max(r1 for _, r1 in active_row_spans))
+        if slab_y1 - slab_y0 < min_item_h:
+            return [], None
+
+        band_gray_full = np.asarray(
+            cv2.cvtColor(bgr[slab_y0:slab_y1, :], cv2.COLOR_BGR2GRAY), dtype=np.uint8
+        )
+        slices: list[tuple[int, int]] = []
+        is_overlapping_pair = False
+
+        if len(runs) == 1:
+            rx1, rx2 = runs[0]
+            run_w = rx2 - rx1
+            if run_w < int(min_pitch * 1.9):
+                return [], None
+            if not self._has_vertical_boundary_support(
+                band_gray_full, rx1, min_support_ratio=0.50, min_edge_strength=32.0
+            ):
+                return [], None
+            slab_gray = band_gray_full[:, rx1:rx2]
+            seam_rel = self._find_internal_sobel_seam(
+                slab_gray,
+                search_rel_x1=min_pitch,
+                search_rel_x2=run_w - min_pitch,
+                min_support_ratio=0.50,
+                min_edge_strength=36.0,
+                min_peak_mult=2.5,
+                reject_multi_seam_dist=min_pitch,
+            )
+            if seam_rel is None:
+                return [], None
+            seam_x = rx1 + seam_rel
+            left_w = seam_x - rx1
+            right_w = rx2 - seam_x
+            if (
+                not (min_pitch <= left_w <= max_slice_w)
+                or not (min_pitch <= right_w <= max_slice_w)
+                or (max(left_w, right_w) / float(min(left_w, right_w))) > 2.2
+            ):
+                return [], None
+            slices = [(rx1, seam_x), (seam_x, rx2)]
+            is_overlapping_pair = True
+        else:
+            (rx1_a, rx2_a), (rx1_b, rx2_b) = runs
+            w_a = rx2_a - rx1_a
+            w_b = rx2_b - rx1_b
+            gap = rx1_b - rx2_a
+            if (
+                not (min_pitch <= w_a <= max_slice_w)
+                or not (min_pitch <= w_b <= max_slice_w)
+                or (max(w_a, w_b) / float(min(w_a, w_b))) > 1.35
+                or gap > int(round(max(w_a, w_b) * 1.8))
+            ):
+                return [], None
+            if not (
+                self._has_vertical_boundary_support(
+                    band_gray_full, rx1_a, min_support_ratio=0.50, min_edge_strength=32.0
+                )
+                and self._has_vertical_boundary_support(
+                    band_gray_full, rx1_b, min_support_ratio=0.50, min_edge_strength=32.0
+                )
+            ):
+                return [], None
+            # Reject if either separate slab itself splits into multiple items.
+            for rx1, rx2 in runs:
+                rw_run = rx2 - rx1
+                if rw_run >= int(min_pitch * 2.1):
+                    inner_seam = self._find_internal_sobel_seam(
+                        band_gray_full[:, rx1:rx2],
+                        search_rel_x1=min_pitch,
+                        search_rel_x2=rw_run - min_pitch,
+                        min_support_ratio=0.50,
+                        min_edge_strength=36.0,
+                        min_peak_mult=2.5,
+                    )
+                    if inner_seam is not None:
+                        return [], None
+            slices = runs
+
+        slab_ry0 = _sy(slab_y0)
+        slab_ry1 = max(slab_ry0 + 2, _sy(slab_y1))
+        body_anchor_s = max(slab_ry0, min(slab_ry1 - 1, (slab_ry0 + slab_ry1) // 2))
+        top_ys: list[int] = []
+        bot_ys: list[int] = []
+
+        for idx, (sx1, sx2) in enumerate(slices):
+            span = max(1, sx2 - sx1)
+            if is_overlapping_pair and idx == 1:
+                left_exposed_w = slices[0][1] - slices[0][0]
+                clear_x1 = max(sx1, sx2 - max(18, left_exposed_w))
+                clear_span = max(1, sx2 - clear_x1)
+                ix1_s = _sx(clear_x1 + clear_span * 0.18)
+                ix2_s = max(ix1_s + 1, _sx(sx2 - clear_span * 0.18))
+            else:
+                ix1_s = _sx(sx1 + span * 0.22)
+                ix2_s = max(ix1_s + 1, _sx(sx2 - span * 0.22))
+
+            ok, ty_meas, by_meas = self._measure_slice_vertical_bounds(
+                fg_mask,
+                bg_mask,
+                ix1_s=ix1_s,
+                ix2_s=ix2_s,
+                core_ry0=slab_ry0,
+                core_ry1=slab_ry1,
+                body_anchor_s=body_anchor_s,
+                search_y0=search_y0,
+                bot_clamp_px=search_y1 - 1,
+                scale=scale,
+                frame_h=h,
+            )
+            if not ok and is_overlapping_pair and idx == 1:
+                ix1_s = _sx(sx1 + span * 0.22)
+                ix2_s = max(ix1_s + 1, _sx(sx2 - span * 0.22))
+                ok, ty_meas, by_meas = self._measure_slice_vertical_bounds(
+                    fg_mask,
+                    bg_mask,
+                    ix1_s=ix1_s,
+                    ix2_s=ix2_s,
+                    core_ry0=slab_ry0,
+                    core_ry1=slab_ry1,
+                    body_anchor_s=body_anchor_s,
+                    search_y0=search_y0,
+                    bot_clamp_px=search_y1 - 1,
+                    scale=scale,
+                    frame_h=h,
+                )
+            item_h = by_meas - ty_meas
+            if (
+                not ok
+                or item_h < min_item_h
+                or ty_meas < int(h * 0.42)
+                or (item_h / float(max(1, span))) < 0.45
+            ):
+                return [], None
+            top_ys.append(ty_meas)
+            bot_ys.append(by_meas)
+
+        # Bottom edges and heights must align closely (handles ~26px raised item at 720h).
+        if abs(bot_ys[0] - bot_ys[1]) > max_bot_diff:
+            return [], None
+        h0 = bot_ys[0] - top_ys[0]
+        h1 = bot_ys[1] - top_ys[1]
+        if abs(h0 - h1) > max(8, max_bot_diff):
+            return [], None
+
+        baseline_top = float(max(top_ys[0], top_ys[1]))
+        raised_delta_px = max(4.0, h * (self._raised_threshold_norm / 1000.0))
+        max_raised_px = max(raised_delta_px * 3.0, h * 0.085)
+        fg_luma = float(
+            np.median(
+                sub_gray[
+                    core_ry0:core_ry1,
+                    _sx(slices[0][0]) : max(_sx(slices[0][0]) + 1, _sx(slices[-1][1])),
+                ][::2, ::2]
+            )
+        )
+        base_ry = _sy(baseline_top)
+        seam_r0 = max(0, base_ry - 2)
+        seam_r1 = min(rh, base_ry + 3)
+
+        marks: list[VisualMark] = []
+        strip_x1_n = 1000
+        strip_y1_n = 1000
+        strip_x2_n = 0
+        strip_y2_n = 0
+        pitch_est = float(slices[1][0] - slices[0][0])
+
+        for out_idx, (sx1, sx2) in enumerate(slices, start=1):
+            raw_ty = top_ys[out_idx - 1]
+            delta_up = baseline_top - float(raw_ty)
+            if delta_up > max_raised_px:
+                ty = round(baseline_top)
+                is_raised = False
+            else:
+                ty = raw_ty
+                is_raised = delta_up >= raised_delta_px
+            if is_raised and is_overlapping_pair and out_idx == 2 and seam_r1 > seam_r0:
+                bx1_s = _sx(sx1 + 3)
+                bx2_s = max(bx1_s + 1, _sx(min(sx2 - 3, sx1 + int(round(pitch_est)) - 3)))
+                if self._has_neighbor_peek_border(
+                    sub_gray,
+                    fg_mask,
+                    bx1_s=bx1_s,
+                    bx2_s=bx2_s,
+                    seam_r0=seam_r0,
+                    seam_r1=seam_r1,
+                    fg_luma=fg_luma,
+                ):
+                    ty = round(baseline_top)
+                    is_raised = False
+
+            by = max(ty + 10, bot_ys[out_idx - 1])
+            if out_idx == 1:
+                cx_px = round(0.5 * (sx1 + sx2))
+            else:
+                cx_px = round(sx1 + min(sx2 - sx1, int(round(pitch_est * 1.4))) * 0.5)
+            cy_px = round(ty + (by - ty) * 0.48)
+
+            nx1 = _clamp_norm(round(sx1 * 1000.0 / max(1, w - 1)))
+            ny1 = _clamp_norm(round(ty * 1000.0 / max(1, h - 1)))
+            nx2 = _clamp_norm(round(sx2 * 1000.0 / max(1, w - 1)))
+            ny2 = _clamp_norm(round(by * 1000.0 / max(1, h - 1)))
+            cnx = _clamp_norm(round(cx_px * 1000.0 / max(1, w - 1)))
+            cny = _clamp_norm(round(cy_px * 1000.0 / max(1, h - 1)))
+
+            strip_x1_n = min(strip_x1_n, nx1)
+            strip_y1_n = min(strip_y1_n, ny1)
+            strip_x2_n = max(strip_x2_n, nx2)
+            strip_y2_n = max(strip_y2_n, ny2)
+
+            marks.append(
+                VisualMark(
+                    mark_id=f"S{out_idx}",
+                    kind="strip_item",
+                    center_norm=(cnx, cny),
+                    bbox_norm=(nx1, ny1, nx2, ny2),
+                    label="",
+                    raised=is_raised,
+                    strip_index=out_idx,
+                    confidence=0.80,
                 )
             )
 
@@ -1901,13 +2871,17 @@ class SceneGrounder:
         self._grid = grid_detector if grid_detector is not None else GridLatticeDetector()
         self._strip = strip_detector if strip_detector is not None else StripAndControlDetector()
 
+    def reset_hint(self) -> None:
+        """Clear cached strip hint state so prior-window appearance cannot bleed across switches."""
+        self._strip.reset_hint()
+
     def detect_controls_only(self, frame_bgr: NDArray[np.uint8]) -> tuple[VisualMark, ...]:
         """Fast pure-CV control detection (< 15 ms, zero OCR) for turn-ready idle gating."""
         return tuple(self._strip.detect_buttons(frame_bgr))
 
     def detect_strip_only(self, frame_bgr: NDArray[np.uint8]) -> tuple[VisualMark, ...]:
         """Fast pure-CV strip detection (< 15 ms, zero OCR) for live multi-select state checks."""
-        items, _ = self._strip.detect_strip(frame_bgr)
+        items, _ = self._strip.detect_strip(frame_bgr, update_hint=False)
         return tuple(items)
 
     def control_signature(self, frame_bgr: NDArray[np.uint8]) -> frozenset[str]:
@@ -1936,7 +2910,7 @@ class SceneGrounder:
         t_cv0 = time.perf_counter()
         scene_hash = compute_scene_hash(bgr)
         grid = self._grid.detect(bgr)
-        strip_items, strip_bbox = self._strip.detect_strip(bgr)
+        strip_items, strip_bbox = self._strip.detect_strip(bgr, update_hint=True)
         exclude_boxes: list[tuple[int, int, int, int]] = []
         if strip_bbox is not None:
             exclude_boxes.append(strip_bbox)

@@ -35,6 +35,7 @@ from lingpaw.core.vision_cache.idle_gate import (
     TurnReadyWaitSpec,
     VisualIdleGate,
     run_turn_ready_wait,
+    thumb_signature,
 )
 from lingpaw.safety.stop_signal import StopSignal
 
@@ -513,7 +514,7 @@ async def test_ponderer_hash_match_vs_mismatch_drop_and_ttl_expiry() -> None:
         # Consumed once -> second consume is empty.
         assert ponderer.consume_fresh("hash-a") == (None, "empty")
 
-        # 2. Hash mismatch -> drops tactical_hint, returns only strategic/patch!
+        # 2. Hash mismatch -> drops ENTIRE note (strategic + tactical + patch) atomically!
         snap2 = PonderSnapshot(
             source_scene_hash="hash-a",
             scene_text="controls=[B1]",
@@ -528,11 +529,39 @@ async def test_ponderer_hash_match_vs_mismatch_drop_and_ttl_expiry() -> None:
 
         text2, reason2 = ponderer.consume_fresh("hash-b", ttl_s=15.0)
         assert reason2 == "hash_mismatch_tactical_dropped"
-        assert text2 is not None
-        assert "Keep intact sets" in text2
-        assert "Click S4 then B1" not in text2
+        assert text2 is None
+        assert ponderer.latest_note is None
+        # Atomic drop: cannot be consumed even if the original hash is later queried.
+        assert ponderer.consume_fresh("hash-a", ttl_s=15.0) == (None, "empty")
 
-        # 3. Hash mismatch when note only had tactical_hint -> returns (None, reason).
+        # 3. Empty current_scene_hash, empty source_scene_hash, or tactical-only PonderNote
+        #    mismatch -> drops ENTIRE note.
+        snap_empty_query = PonderSnapshot(
+            source_scene_hash="hash-x",
+            scene_text="s",
+            history_tail="",
+            feedback_or_error="",
+            goal="g",
+            created_at_mono=clock.now,
+        )
+        assert ponderer.start(snap_empty_query) is True
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert ponderer.consume_fresh("", ttl_s=15.0) == (None, "hash_mismatch_tactical_dropped")
+
+        snap_empty_src = PonderSnapshot(
+            source_scene_hash="",
+            scene_text="s",
+            history_tail="",
+            feedback_or_error="",
+            goal="g",
+            created_at_mono=clock.now,
+        )
+        assert ponderer.start(snap_empty_src) is True
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert ponderer.consume_fresh("", ttl_s=15.0) == (None, "hash_mismatch_tactical_dropped")
+
         async def _tactical_only(_s: PonderSnapshot) -> PonderNote:
             return PonderNote(
                 source_scene_hash="hash-x",
@@ -830,22 +859,65 @@ async def test_ponderer_cross_turn_strategy_reuse_multimodal_and_static_fallback
             assert isinstance(user_content, list)
             assert any(p.get("type") == "image_url" for p in user_content)
 
-            # Turn A (hash changed): tactical dropped, strategic returned
+            # Turn A (hash changed): entire note dropped (strategic + tactical + patch)
             txt1, r1 = ponderer.consume_or_reuse_strategy("hash-2")
             assert r1 == "hash_mismatch_tactical_dropped"
-            assert txt1 is not None and "highest control reserve" in txt1
-            assert "Click S1" not in txt1
+            assert txt1 is None
 
-            # Turn B (10s later, another hash): persistent cross-turn strategy reused!
+            # Turn B (10s later, another hash): NO cross-turn 45s strategy reuse
             now[0] += 10.0
             txt2, r2 = ponderer.consume_or_reuse_strategy("hash-3", strategic_ttl_s=45.0)
-            assert r2 == "strategic_active"
-            assert txt2 is not None and "[STRATEGIC_SLOW_BRAIN" in txt2
-            assert "from_step=4" in txt2
+            assert r2 == "empty"
+            assert txt2 is None
 
-            # Emergency stop clears persistent strategy immediately
+            # Turn C (exact hash + matching strip count): single-shot atomic match
+            snap_match = PonderSnapshot(
+                source_scene_hash="hash-match",
+                scene_text="Strip S1..S4",
+                goal="Complete round",
+                created_at_mono=clock(),
+                source_step=5,
+                source_strip_count=4,
+            )
+            assert ponderer.start_if_idle(snap_match) is True
+            for _ in range(30):
+                if ponderer.calls_succeeded >= 2:
+                    break
+                await asyncio.sleep(0.01)
+            assert ponderer.calls_succeeded == 2
+            txt3, r3 = ponderer.consume_or_reuse_strategy("hash-match", current_strip_count=4)
+            assert r3 == "matched"
+            assert txt3 is not None
+            assert "[PONDER_NOTE | scene_matched" in txt3
+            assert "from_step=5" in txt3
+            assert "highest control reserve" in txt3
+            assert "Click S1 only on hash-1" in txt3
+            # Already consumed -> cannot be reused on same hash either
+            assert ponderer.consume_or_reuse_strategy("hash-match", current_strip_count=4) == (
+                None,
+                "empty",
+            )
+
+            # Emergency stop clears a pending valid note immediately
+            snap_stop = PonderSnapshot(
+                source_scene_hash="hash-stop",
+                scene_text="Strip S1..S4",
+                goal="Complete round",
+                created_at_mono=clock(),
+                source_step=6,
+                source_strip_count=4,
+            )
+            assert ponderer.start_if_idle(snap_stop) is True
+            for _ in range(30):
+                if ponderer.calls_succeeded >= 3:
+                    break
+                await asyncio.sleep(0.01)
+            assert ponderer.latest_note is not None
             stop.trigger_stop("ctrl_f12")
-            assert ponderer.consume_or_reuse_strategy("hash-4") == (None, "empty")
+            assert ponderer.consume_or_reuse_strategy("hash-stop", current_strip_count=4) == (
+                None,
+                "empty",
+            )
         finally:
             await ponderer.aclose()
 
@@ -878,3 +950,678 @@ async def test_ponderer_cross_turn_strategy_reuse_multimodal_and_static_fallback
     )
     assert out.wakeup_reason == "controls_absent_static"
     assert out.idle_elapsed_ms < 2000.0
+
+
+# ---------------------------------------------------------------------------
+# 4. P0-2 Regression Tests: IdlePonderer strict gating, truncation & locking
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("delta", [-1, -3, 1])
+async def test_ponderer_strip_count_change_invalidates_note(delta: int) -> None:
+    clock = _FakeClock(200.0)
+    stop = StopSignal()
+
+    async def _infer(_snap: PonderSnapshot) -> dict[str, Any]:
+        return {
+            "strategic_note": "Keep coherent plan",
+            "tactical_hint": "Click S2",
+            "skill_patch_idea": "check strip bounds",
+        }
+
+    ponderer = IdlePonderer(stop_signal=stop, infer_fn=_infer, clock_fn=clock)
+    try:
+        base_count = 5
+        snap = PonderSnapshot(
+            source_scene_hash="hash-strip",
+            scene_text="Strip S1..S5",
+            goal="finish",
+            created_at_mono=clock.now,
+            source_strip_count=base_count,
+        )
+        assert ponderer.start(snap) is True
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert ponderer.latest_note is not None
+
+        # Any strip-count delta (-1, -3, +1) invalidates and drops the ENTIRE note.
+        text, reason = ponderer.consume_fresh(
+            "hash-strip",
+            ttl_s=15.0,
+            current_strip_count=base_count + delta,
+        )
+        assert (text, reason) == (None, "hash_mismatch_tactical_dropped")
+        assert ponderer.latest_note is None
+
+        # Same guarantee through consume_or_reuse_strategy.
+        assert ponderer.start(snap) is True
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        text2, reason2 = ponderer.consume_or_reuse_strategy(
+            "hash-strip",
+            current_strip_count=base_count + delta,
+        )
+        assert (text2, reason2) == (None, "hash_mismatch_tactical_dropped")
+
+        # Exact strip count match (including 0 == 0) succeeds cleanly.
+        snap_zero = PonderSnapshot(
+            source_scene_hash="hash-zero",
+            scene_text="Empty tray",
+            goal="finish",
+            created_at_mono=clock.now,
+            source_strip_count=0,
+        )
+        assert ponderer.start(snap_zero) is True
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        text_zero, reason_zero = ponderer.consume_fresh("hash-zero", current_strip_count=0)
+        assert reason_zero == "matched"
+        assert text_zero is not None and "Keep coherent plan" in text_zero
+
+        # Zero vs positive strip count still mismatches.
+        assert ponderer.start(snap_zero) is True
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert ponderer.consume_fresh("hash-zero", current_strip_count=1) == (
+            None,
+            "hash_mismatch_tactical_dropped",
+        )
+    finally:
+        await ponderer.aclose()
+
+
+async def test_ponderer_finish_reason_length_and_empty_content_preserve_valid_note() -> None:
+    clock = _FakeClock(300.0)
+    stop = StopSignal()
+    responses: list[dict[str, Any]] = [
+        {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "strategic_note": "Valid baseline strategy",
+                                "tactical_hint": "Click B1",
+                                "skill_patch_idea": "",
+                            }
+                        )
+                    },
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "finish_reason": "length",
+                    "message": {
+                        "content": '{"strategic_note": "Truncated output", "tactical_hint": "BAD'
+                    },
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"content": "   \n\t  "},
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"content": ""},
+                }
+            ]
+        },
+    ]
+    call_idx = [0]
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        payload = responses[call_idx[0]]
+        call_idx[0] += 1
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        ponderer = IdlePonderer(
+            stop_signal=stop,
+            endpoint_url="https://mock.local/v1",
+            api_key="sk-test",
+            model="auto/kimi-k3.2-flash",
+            client=client,
+            clock_fn=clock,
+        )
+        try:
+            # 1. Seed a valid note.
+            snap_valid = PonderSnapshot(
+                source_scene_hash="hash-valid",
+                scene_text="scene",
+                goal="win",
+                created_at_mono=clock.now,
+            )
+            assert ponderer.start(snap_valid) is True
+            while ponderer.is_running:
+                await asyncio.sleep(0.005)
+            assert ponderer.calls_succeeded == 1
+            assert ponderer.calls_failed == 0
+            assert ponderer.latest_note is not None
+            assert ponderer.latest_note.strategic_note == "Valid baseline strategy"
+
+            # 2. finish_reason == "length" returns None, does NOT increment calls_succeeded,
+            #    and does NOT overwrite the existing valid note.
+            snap_len = PonderSnapshot(
+                source_scene_hash="hash-truncated",
+                scene_text="scene",
+                goal="win",
+                created_at_mono=clock.now,
+            )
+            assert ponderer.start(snap_len) is True
+            while ponderer.is_running:
+                await asyncio.sleep(0.005)
+            assert ponderer.calls_succeeded == 1
+            assert ponderer.calls_failed == 0
+            assert ponderer.latest_note is not None
+            assert ponderer.latest_note.source_scene_hash == "hash-valid"
+            assert ponderer.latest_note.strategic_note == "Valid baseline strategy"
+
+            # 3. Whitespace-only HTTP content returns None and preserves the existing valid note.
+            snap_ws = PonderSnapshot(
+                source_scene_hash="hash-ws",
+                scene_text="scene",
+                goal="win",
+                created_at_mono=clock.now,
+            )
+            assert ponderer.start(snap_ws) is True
+            while ponderer.is_running:
+                await asyncio.sleep(0.005)
+            assert ponderer.calls_succeeded == 1
+            assert ponderer.calls_failed == 0
+            assert ponderer.latest_note is not None
+            assert ponderer.latest_note.source_scene_hash == "hash-valid"
+
+            # 4. Empty HTTP content returns None and preserves the existing valid note.
+            snap_empty = PonderSnapshot(
+                source_scene_hash="hash-empty",
+                scene_text="scene",
+                goal="win",
+                created_at_mono=clock.now,
+            )
+            assert ponderer.start(snap_empty) is True
+            while ponderer.is_running:
+                await asyncio.sleep(0.005)
+            assert ponderer.calls_succeeded == 1
+            assert ponderer.calls_failed == 0
+            text, reason = ponderer.consume_fresh("hash-valid")
+            assert reason == "matched"
+            assert text is not None
+            assert "Valid baseline strategy" in text
+            assert "Click B1" in text
+        finally:
+            await ponderer.aclose()
+
+
+async def test_ponderer_history_tail_preserves_newest_3200_chars() -> None:
+    captured_payloads: list[dict[str, Any]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        captured_payloads.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": '{"strategic_note": "ok", "tactical_hint": ""}'},
+                    }
+                ]
+            },
+        )
+
+    old_prefix = "OLD_TURN_HEAD_001 "
+    newest_suffix = " NEWEST_TURN_TAIL_999"
+    long_history = old_prefix + ("H" * 3800) + newest_suffix
+    assert len(long_history) > 3200
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        ponderer = IdlePonderer(
+            stop_signal=StopSignal(),
+            endpoint_url="https://mock.local/v1",
+            api_key="sk-test",
+            model="auto/kimi-k3.2-flash",
+            client=client,
+        )
+        try:
+            snap = PonderSnapshot(
+                source_scene_hash="hash-hist",
+                scene_text="scene",
+                history_tail=long_history,
+                goal="goal",
+            )
+            assert ponderer.start(snap) is True
+            while ponderer.is_running:
+                await asyncio.sleep(0.005)
+            assert ponderer.calls_succeeded == 1
+            user_content = captured_payloads[0]["messages"][1]["content"]
+            assert isinstance(user_content, str)
+            assert "NEWEST_TURN_TAIL_999" in user_content
+            assert "OLD_TURN_HEAD_001" not in user_content
+            marker = "RecentHistory:\n"
+            hist_part = user_content.split(marker, 1)[1].split("\n\n", 1)[0]
+            assert hist_part == long_history[-3200:]
+            assert len(hist_part) == 3200
+        finally:
+            await ponderer.aclose()
+
+
+async def test_ponderer_late_completing_generation_after_consume_fresh_discarded() -> None:
+    clock = _FakeClock(400.0)
+    stop = StopSignal()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _slow_infer(_snap: PonderSnapshot) -> dict[str, Any]:
+        entered.set()
+        await release.wait()
+        return {
+            "strategic_note": "STALE_GENERATION_STRATEGY",
+            "tactical_hint": "STALE_CLICK",
+            "skill_patch_idea": "",
+        }
+
+    ponderer = IdlePonderer(stop_signal=stop, infer_fn=_slow_infer, clock_fn=clock)
+    try:
+        snap = PonderSnapshot(
+            source_scene_hash="hash-turn-1",
+            scene_text="scene",
+            goal="goal",
+            created_at_mono=clock.now,
+        )
+        assert ponderer.start(snap) is True
+        await asyncio.wait_for(entered.wait(), timeout=0.5)
+
+        # Turn advances and consumes while generation 1 is still in flight -> bumps generation.
+        assert ponderer.consume_fresh("hash-turn-1") == (None, "empty")
+
+        # Now generation 1 completes late -> MUST be discarded and never leak into next turn!
+        release.set()
+        while ponderer.is_running:
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0)
+
+        assert ponderer.calls_succeeded == 0
+        assert ponderer.latest_note is None
+        assert ponderer.consume_fresh("hash-turn-1") == (None, "empty")
+    finally:
+        await ponderer.aclose()
+
+
+async def test_ponderer_shared_gateway_lock_serializes_concurrent_runs() -> None:
+    gateway_lock = asyncio.Lock()
+    stop = StopSignal()
+    active = 0
+    max_concurrent = 0
+    events: list[str] = []
+    infer_entered = asyncio.Event()
+
+    async def _tracked_infer(snap: PonderSnapshot) -> dict[str, Any]:
+        nonlocal active, max_concurrent
+        active += 1
+        max_concurrent = max(max_concurrent, active)
+        events.append(f"start:{snap.source_scene_hash}")
+        infer_entered.set()
+        try:
+            await asyncio.sleep(0.03)
+            return {"strategic_note": f"note:{snap.source_scene_hash}", "tactical_hint": ""}
+        finally:
+            events.append(f"end:{snap.source_scene_hash}")
+            active -= 1
+
+    async def _async_http_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal active, max_concurrent
+        active += 1
+        max_concurrent = max(max_concurrent, active)
+        body = json.loads(req.content.decode("utf-8"))
+        user_txt = body["messages"][1]["content"]
+        tag = "http" if "hash-http" in user_txt else "other"
+        events.append(f"start:{tag}")
+        try:
+            await asyncio.sleep(0.03)
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": json.dumps(
+                                    {"strategic_note": f"note:{tag}", "tactical_hint": ""}
+                                )
+                            },
+                        }
+                    ]
+                },
+            )
+        finally:
+            events.append(f"end:{tag}")
+            active -= 1
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_async_http_handler)) as client:
+        p_infer = IdlePonderer(
+            stop_signal=stop,
+            infer_fn=_tracked_infer,
+            gateway_lock=gateway_lock,
+        )
+        p_http = IdlePonderer(
+            stop_signal=stop,
+            endpoint_url="https://mock.local/v1",
+            api_key="sk-test",
+            model="auto/kimi-k3.2-flash",
+            client=client,
+        )
+        p_http.set_gateway_lock(gateway_lock)
+        try:
+            # 1. Foreground holder blocks ponderer until lock is released.
+            async with gateway_lock:
+                assert p_infer.start(PonderSnapshot("hash-fg", "s", goal="g")) is True
+                await asyncio.sleep(0.02)
+                assert infer_entered.is_set() is False
+
+            await asyncio.wait_for(infer_entered.wait(), timeout=0.5)
+            while p_infer.is_running:
+                await asyncio.sleep(0.005)
+            assert p_infer.calls_succeeded == 1
+
+            # 2. Concurrent infer_fn + _call_http sharing gateway_lock execute strictly serially.
+            events.clear()
+            max_concurrent = 0
+            assert p_infer.start(PonderSnapshot("hash-infer", "s", goal="g")) is True
+            assert p_http.start(PonderSnapshot("hash-http", "s", goal="g")) is True
+            while p_infer.is_running or p_http.is_running:
+                await asyncio.sleep(0.005)
+
+            assert max_concurrent == 1
+            assert p_infer.calls_succeeded == 2
+            assert p_http.calls_succeeded == 1
+            assert len(events) == 4
+            assert events[0].startswith("start:")
+            assert events[1] == events[0].replace("start:", "end:", 1)
+            assert events[2].startswith("start:")
+            assert events[3] == events[2].replace("start:", "end:", 1)
+
+            # 3. Stale generation cancelled/consumed while queued on gateway_lock skips infer_fn.
+            called_after_stale = False
+
+            async def _skip_if_stale(_snap: PonderSnapshot) -> dict[str, Any]:
+                nonlocal called_after_stale
+                called_after_stale = True
+                return {"strategic_note": "should not run"}
+
+            p_stale = IdlePonderer(
+                stop_signal=stop,
+                infer_fn=_skip_if_stale,
+                gateway_lock=gateway_lock,
+            )
+            try:
+                async with gateway_lock:
+                    assert p_stale.start(PonderSnapshot("hash-queued", "s", goal="g")) is True
+                    await asyncio.sleep(0.01)
+                    assert p_stale.consume_fresh("hash-queued") == (None, "empty")
+                while p_stale.is_running:
+                    await asyncio.sleep(0.005)
+                assert called_after_stale is False
+                assert p_stale.calls_succeeded == 0
+                assert p_stale.latest_note is None
+            finally:
+                await p_stale.aclose()
+        finally:
+            await p_infer.aclose()
+            await p_http.aclose()
+
+
+# ---------------------------------------------------------------------------
+# 5. P1-5 Regression Tests: frame-to-frame motion & controls_absent_static
+# ---------------------------------------------------------------------------
+
+
+def test_turn_ready_static_b_after_baseline_a_wakes_controls_absent_static() -> None:
+    tok: GeometryToken = (1, (0, 0, 320, 180), (0, 0, 320, 180))
+    frame_a = np.full((180, 320, 3), 40, dtype=np.uint8)
+    frame_b = frame_a.copy()
+    _paint_block(frame_b, 12, 32, 14, 220)
+    _paint_block(frame_b, 12, 32, 15, 220)
+
+    clock = _FakeClock(0.0)
+    gate = VisualIdleGate()
+    out = run_turn_ready_wait(
+        gate,
+        baseline_bgr=frame_a,
+        capture_fn=lambda: (frame_b, tok),
+        stop_wait_fn=lambda dt: (clock.advance(dt), False)[1],
+        geometry_token=tok,
+        spec=TurnReadyWaitSpec(
+            watch_controls_appear=True,
+            max_wait_s=8.0,
+            poll_interval_s=0.2,
+            static_fallback_s=1.0,
+        ),
+        control_probe_fn=lambda _f: frozenset(),
+        clock_fn=clock,
+    )
+    assert out.wakeup_reason == "controls_absent_static"
+    # B differs strongly from baseline A, yet frame_motion_cells == 0 after poll 1.
+    assert out.changed_non_osc_cells > 0
+    assert out.idle_elapsed_ms == pytest.approx(1000.0, abs=1.0)
+    assert out.idle_elapsed_ms < 2000.0
+
+
+def test_turn_ready_subtle_shimmer_below_osc_threshold_does_not_block_static_fallback() -> None:
+    tok: GeometryToken = (1, (0, 0, 320, 180), (0, 0, 320, 180))
+    frame_lo = np.full((180, 320, 3), 60, dtype=np.uint8)
+    frame_hi = np.full((180, 320, 3), 65, dtype=np.uint8)
+
+    # Verify exact shimmer magnitude is in 3..7 (< osc_jump_threshold=8.0).
+    sig_lo = thumb_signature(frame_lo)
+    sig_hi = thumb_signature(frame_hi)
+    max_diff = float(np.max(np.abs(sig_hi - sig_lo)))
+    assert 3.0 <= max_diff <= 7.0
+
+    poll = [0]
+    clock = _FakeClock(0.0)
+    gate = VisualIdleGate()
+
+    def _capture() -> tuple[NDArray[np.uint8] | None, GeometryToken | None]:
+        poll[0] += 1
+        return (frame_hi if poll[0] % 2 == 1 else frame_lo), tok
+
+    out = run_turn_ready_wait(
+        gate,
+        baseline_bgr=frame_lo,
+        capture_fn=_capture,
+        stop_wait_fn=lambda dt: (clock.advance(dt), False)[1],
+        geometry_token=tok,
+        spec=TurnReadyWaitSpec(
+            watch_controls_appear=True,
+            max_wait_s=8.0,
+            poll_interval_s=0.2,
+            static_fallback_s=1.0,
+        ),
+        control_probe_fn=lambda _f: frozenset(),
+        clock_fn=clock,
+    )
+    assert out.wakeup_reason == "controls_absent_static"
+    assert out.oscillating_cells_masked == 0
+    assert out.idle_elapsed_ms == pytest.approx(1000.0, abs=1.0)
+
+
+def test_turn_ready_persistent_oscillation_auto_masks_and_reaches_static_fallback() -> None:
+    tok: GeometryToken = (1, (0, 0, 320, 180), (0, 0, 320, 180))
+    base = np.full((180, 320, 3), 40, dtype=np.uint8)
+    osc_alt = base.copy()
+    _paint_single_cell_dot(osc_alt, 10, 6, 140)
+
+    # Confirm the toggling region exceeds osc_jump_threshold=8.0.
+    sig_base = thumb_signature(base)
+    sig_alt = thumb_signature(osc_alt)
+    assert float(np.max(np.abs(sig_alt - sig_base))) >= 8.0
+
+    poll = [0]
+    clock = _FakeClock(0.0)
+    gate = VisualIdleGate()
+
+    def _capture() -> tuple[NDArray[np.uint8] | None, GeometryToken | None]:
+        poll[0] += 1
+        return (osc_alt if poll[0] % 2 == 1 else base), tok
+
+    out = run_turn_ready_wait(
+        gate,
+        baseline_bgr=base,
+        capture_fn=_capture,
+        stop_wait_fn=lambda dt: (clock.advance(dt), False)[1],
+        geometry_token=tok,
+        spec=TurnReadyWaitSpec(
+            watch_controls_appear=True,
+            max_wait_s=8.0,
+            poll_interval_s=0.25,
+            static_fallback_s=1.0,
+        ),
+        control_probe_fn=lambda _f: frozenset(),
+        clock_fn=clock,
+    )
+    assert out.wakeup_reason == "controls_absent_static"
+    assert out.oscillating_cells_masked > 0
+    assert gate.oscillating_cell_count > 0
+    # 3 jumps mask by poll 4 (t=0.75s, last unmasked motion at t=0.50s) -> wakes at t=1.50s.
+    assert out.idle_elapsed_ms == pytest.approx(1500.0, abs=1.0)
+    assert out.idle_elapsed_ms < 2500.0
+
+
+def test_turn_ready_moving_non_oscillating_animation_delays_static_fallback() -> None:
+    tok: GeometryToken = (1, (0, 0, 320, 180), (0, 0, 320, 180))
+    base = np.full((180, 320, 3), 40, dtype=np.uint8)
+
+    def _moving_frame(step_idx: int) -> NDArray[np.uint8]:
+        frame = base.copy()
+        col = (step_idx * 4) % 56
+        row = 4 + ((step_idx * 4) // 56) * 4
+        _paint_block(frame, col, col + 3, row, 220)
+        return frame
+
+    # Verify moving block exceeds base_diff_threshold=14.0.
+    assert float(np.max(np.abs(thumb_signature(_moving_frame(0)) - thumb_signature(base)))) >= 14.0
+
+    # Case 1: Animation moves across distinct regions for 10 polls (t=0.0..1.8s), then stops.
+    # static_fallback_s=1.0 MUST be delayed until 1.0s after last motion (~2.8s).
+    poll_1 = [0]
+    clock_1 = _FakeClock(0.0)
+    last_anim_frame = _moving_frame(9)
+
+    def _cap_stop_after_10() -> tuple[NDArray[np.uint8] | None, GeometryToken | None]:
+        idx = poll_1[0]
+        poll_1[0] += 1
+        if idx < 10:
+            return _moving_frame(idx), tok
+        return last_anim_frame, tok
+
+    out1 = run_turn_ready_wait(
+        VisualIdleGate(),
+        baseline_bgr=base,
+        capture_fn=_cap_stop_after_10,
+        stop_wait_fn=lambda dt: (clock_1.advance(dt), False)[1],
+        geometry_token=tok,
+        spec=TurnReadyWaitSpec(
+            watch_controls_appear=True,
+            max_wait_s=8.0,
+            poll_interval_s=0.2,
+            static_fallback_s=1.0,
+        ),
+        control_probe_fn=lambda _f: frozenset(),
+        clock_fn=clock_1,
+    )
+    assert out1.wakeup_reason == "controls_absent_static"
+    assert out1.idle_elapsed_ms >= 2600.0
+    assert out1.idle_elapsed_ms == pytest.approx(2800.0, abs=1.0)
+
+    # Case 2: Continuous non-oscillating animation across max_wait_s NEVER triggers static fallback.
+    poll_2 = [0]
+    clock_2 = _FakeClock(0.0)
+
+    def _cap_continuous() -> tuple[NDArray[np.uint8] | None, GeometryToken | None]:
+        idx = poll_2[0]
+        poll_2[0] += 1
+        return _moving_frame(idx), tok
+
+    out2 = run_turn_ready_wait(
+        VisualIdleGate(),
+        baseline_bgr=base,
+        capture_fn=_cap_continuous,
+        stop_wait_fn=lambda dt: (clock_2.advance(dt), False)[1],
+        geometry_token=tok,
+        spec=TurnReadyWaitSpec(
+            watch_controls_appear=True,
+            max_wait_s=3.0,
+            poll_interval_s=0.2,
+            static_fallback_s=0.8,
+        ),
+        control_probe_fn=lambda _f: frozenset(),
+        clock_fn=clock_2,
+    )
+    assert out2.wakeup_reason == "max_wait_timeout"
+    assert out2.idle_elapsed_ms == pytest.approx(3000.0, abs=1.0)
+
+
+def test_turn_ready_control_probe_exception_never_triggers_controls_absent_static() -> None:
+    tok: GeometryToken = (1, (0, 0, 320, 180), (0, 0, 320, 180))
+    static_frame = np.full((180, 320, 3), 65, dtype=np.uint8)
+
+    # Case 1: control_probe_fn raises on every poll -> _probe_controls_safe returns None ->
+    # MUST NOT trigger controls_absent_static.
+    def _always_raises(_f: NDArray[np.uint8]) -> frozenset[str]:
+        raise RuntimeError("detector crashed")
+
+    clock_1 = _FakeClock(0.0)
+    out1 = run_turn_ready_wait(
+        VisualIdleGate(),
+        baseline_bgr=static_frame,
+        capture_fn=lambda: (static_frame, tok),
+        stop_wait_fn=lambda dt: (clock_1.advance(dt), False)[1],
+        geometry_token=tok,
+        spec=TurnReadyWaitSpec(
+            watch_controls_appear=True,
+            max_wait_s=2.0,
+            poll_interval_s=0.2,
+            static_fallback_s=0.6,
+        ),
+        control_probe_fn=_always_raises,
+        clock_fn=clock_1,
+    )
+    assert out1.wakeup_reason == "max_wait_timeout"
+
+    # Case 2: First poll returns empty controls, then all subsequent polls raise ->
+    # controls_confirmed_absent resets to False, still NEVER triggers controls_absent_static.
+    calls = [0]
+
+    def _empty_then_raises(_f: NDArray[np.uint8]) -> frozenset[str]:
+        calls[0] += 1
+        if calls[0] == 1:
+            return frozenset()
+        raise RuntimeError("transient detector failure")
+
+    clock_2 = _FakeClock(0.0)
+    out2 = run_turn_ready_wait(
+        VisualIdleGate(),
+        baseline_bgr=static_frame,
+        capture_fn=lambda: (static_frame, tok),
+        stop_wait_fn=lambda dt: (clock_2.advance(dt), False)[1],
+        geometry_token=tok,
+        spec=TurnReadyWaitSpec(
+            watch_controls_appear=True,
+            max_wait_s=2.0,
+            poll_interval_s=0.2,
+            static_fallback_s=0.6,
+        ),
+        control_probe_fn=_empty_then_raises,
+        clock_fn=clock_2,
+    )
+    assert out2.wakeup_reason == "max_wait_timeout"

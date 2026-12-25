@@ -106,7 +106,8 @@ class LingPawSettings(BaseSettings):
     agent_enable_ocr: bool = True
     agent_ocr_mode: AgentOcrMode = "roi"
     agent_enable_skill_sandbox: bool = True
-    agent_enable_idle_ponder: bool = True
+    agent_enable_idle_ponder: bool = False
+    agent_enable_deep_turn_escalation: bool = False
     agent_memory_dir: Path = Field(
         default_factory=lambda: Path.home() / ".lingpaw" / "memory",
         validation_alias=AliasChoices("LINGPAW_MEMORY_DIR", "AGENT_MEMORY_DIR"),

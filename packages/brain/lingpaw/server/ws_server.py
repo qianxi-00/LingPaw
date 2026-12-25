@@ -355,6 +355,12 @@ class _V2ControlHub:
             )
         if self.current_grant_id() is not None and self.runtime.current_phase is MatchPhase.IDLE:
             return MatchPhase.AUTHORIZED.value
+        if (
+            self.runtime.current_phase is MatchPhase.AUTHORIZED
+            and self.current_grant_id() is None
+            and self.runtime.grant_manager.current_grant() is None
+        ):
+            return MatchPhase.IDLE.value
         return self.runtime.current_phase.value
 
     def has_active_core_or_task_session(self) -> bool:
@@ -934,6 +940,16 @@ def create_brain_app(
                 status=valid_status,
                 summary=summary[:512],
             )
+            if valid_status in ("completed", "failed", "cancelled", "paused"):
+                runtime.set_live_status(thought_pill="", active_batch=runtime.active_batch)
+                v2_hub.confirm_gate.cancel_all()
+                if (
+                    v2_hub.current_grant_id() is None
+                    and runtime.grant_manager.current_grant() is None
+                    and runtime.current_phase is MatchPhase.AUTHORIZED
+                ):
+                    runtime.on_phase_observed(MatchPhase.IDLE)
+                await v2_hub.broadcast_state(thought_pill="")
 
         async def _bridge_action_event(
             task_id: str,
@@ -1015,18 +1031,25 @@ def create_brain_app(
             yield
         finally:
             try:
-                if manage_runtime_lifecycle:
-                    try:
-                        if v3_bundle is not None:
-                            v3_bundle.stop_active_task()
-                            runner_task = v3_bundle.active_runner_task
-                            if runner_task is not None and not runner_task.done():
-                                await asyncio.gather(runner_task, return_exceptions=True)
+                try:
+                    if v3_bundle is not None:
+                        v3_bundle.stop_active_task("server_shutdown")
+                        runner_task = v3_bundle.active_runner_task
+                        if runner_task is not None and not runner_task.done():
+                            gather_fut = asyncio.gather(runner_task, return_exceptions=True)
+                            try:
+                                await asyncio.wait_for(asyncio.shield(gather_fut), timeout=5.0)
+                            except TimeoutError:
+                                logger.warning(
+                                    "Timed out waiting for active runner task during shutdown"
+                                )
+                        if manage_runtime_lifecycle:
                             if v3_bundle.orchestrator is not None:
                                 await v3_bundle.orchestrator.close()
                             elif v3_bundle.voice_adapter is not None:
                                 await v3_bundle.voice_adapter.close()
-                    finally:
+                finally:
+                    if manage_runtime_lifecycle:
                         try:
                             if core_started and effective_core_runtime is not None:
                                 await effective_core_runtime.stop()
@@ -1410,7 +1433,7 @@ def create_brain_app(
                     reason: str = msg_payload["reason"]
                     v2_hub.trigger_emergency_stop(reason, emit_flush_in_callback=False)
                     if v3_bundle is not None:
-                        v3_bundle.stop_active_task()
+                        v3_bundle.stop_active_task(reason)
                         if v3_bundle.voice_adapter is not None:
                             v3_bundle.voice_adapter.interrupt_playback()
                     await asyncio.gather(
