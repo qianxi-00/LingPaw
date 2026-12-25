@@ -43,6 +43,8 @@ TextCommandCallback = Callable[[str], Awaitable[None] | None]
 RunnerState = Literal["idle", "running", "cancelling"]
 ThoughtPillCallback = Callable[[str], Awaitable[None] | None]
 TaskProgressCallback = Callable[[str, str, str], Awaitable[None] | None]
+TerminalProgressCallback = Callable[[str, str, str, int | None], Awaitable[None] | None]
+TerminalCleanupCallback = Callable[[int | None], None]
 ActionEventCallback = Callable[[str, str, str, str, str | None], Awaitable[None] | None]
 
 
@@ -163,6 +165,7 @@ class V3RuntimeBundle:
     audio_hub: AudioHubLike | None = None
     voice_enabled: bool = False
     general_agent_runner: GeneralAgentRunner | None = None
+    secrets: tuple[str, ...] = ()
     _text_command_handler: TextCommandCallback | None = field(default=None, repr=False)
     _runner_state: RunnerState = field(default="idle", init=False)
     _active_runner_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
@@ -172,6 +175,12 @@ class V3RuntimeBundle:
     _runner_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _on_thought_pill: ThoughtPillCallback | None = field(default=None, init=False, repr=False)
     _on_task_progress: TaskProgressCallback | None = field(default=None, init=False, repr=False)
+    _on_task_progress_terminal: TerminalProgressCallback | None = field(
+        default=None, init=False, repr=False
+    )
+    _on_terminal_cleanup: TerminalCleanupCallback | None = field(
+        default=None, init=False, repr=False
+    )
     _on_action_event: ActionEventCallback | None = field(default=None, init=False, repr=False)
     _stop_cb_registered: bool = field(default=False, init=False, repr=False)
 
@@ -232,10 +241,14 @@ class V3RuntimeBundle:
         *,
         on_thought_pill: ThoughtPillCallback | None = None,
         on_task_progress: TaskProgressCallback | None = None,
+        on_task_progress_terminal: TerminalProgressCallback | None = None,
+        on_terminal_cleanup: TerminalCleanupCallback | None = None,
         on_action_event: ActionEventCallback | None = None,
     ) -> None:
         self._on_thought_pill = on_thought_pill
         self._on_task_progress = on_task_progress
+        self._on_task_progress_terminal = on_task_progress_terminal
+        self._on_terminal_cleanup = on_terminal_cleanup
         self._on_action_event = on_action_event
 
     def attach_general_agent_runner(self, runner: GeneralAgentRunner | None) -> None:
@@ -272,11 +285,16 @@ class V3RuntimeBundle:
         task_id: str,
         command_text: str,
         started: list[bool] | None = None,
+        *,
+        bound_grant_id: str | None = None,
+        bound_session: int | None = None,
     ) -> None:
-        if started is not None:
+        if started is None:
+            cur_grant = self.core_runtime.grant_manager.current_grant()
+            bound_grant_id = cur_grant.grant_id if cur_grant is not None else None
+            bound_session = self.core_runtime.stop_signal.session_counter
+        else:
             started[0] = True
-        cur_grant = self.core_runtime.grant_manager.current_grant()
-        bound_grant_id: str | None = cur_grant.grant_id if cur_grant is not None else None
         cached_terminal: tuple[str, str] | None = None
         stop_reason = "failed"
         final_status = "failed"
@@ -284,13 +302,24 @@ class V3RuntimeBundle:
 
         async def _emit_pill(text: str) -> None:
             if self._on_thought_pill is not None:
-                await _maybe_await(self._on_thought_pill(redact_text(text)[:80]))
+                await _maybe_await(self._on_thought_pill(redact_text(text, self.secrets)[:80]))
 
         async def _emit_progress(status: str, summary: str) -> None:
             if self._on_task_progress is not None:
                 await _maybe_await(
-                    self._on_task_progress(task_id, status, redact_text(summary)[:512])
+                    self._on_task_progress(
+                        task_id, status, redact_text(summary, self.secrets)[:512]
+                    )
                 )
+
+        async def _emit_terminal(status: str, summary: str, task_session: int | None) -> None:
+            safe_summary = redact_text(summary, self.secrets)[:512]
+            if self._on_task_progress_terminal is not None:
+                await _maybe_await(
+                    self._on_task_progress_terminal(task_id, status, safe_summary, task_session)
+                )
+            elif self._on_task_progress is not None:
+                await _maybe_await(self._on_task_progress(task_id, status, safe_summary))
 
         async def _intercept_progress(status: str, summary: str) -> None:
             nonlocal cached_terminal
@@ -312,9 +341,22 @@ class V3RuntimeBundle:
                     )
                 )
 
+        def _verify_bound_session_matches() -> None:
+            if (
+                bound_session is not None
+                and self.core_runtime.stop_signal.session_counter != bound_session
+            ):
+                raise asyncio.CancelledError("Session changed before task started")
+            cur = self.core_runtime.grant_manager.current_grant()
+            cur_id = cur.grant_id if cur is not None else None
+            if cur_id != bound_grant_id:
+                raise asyncio.CancelledError("Bound grant changed before task started")
+
         try:
+            _verify_bound_session_matches()
             await _emit_pill(command_text[:80])
             await _emit_progress("running", f"Running: {command_text}")
+            _verify_bound_session_matches()
             result = await runner.run_command(
                 command_text,
                 task_id=task_id,
@@ -371,22 +413,34 @@ class V3RuntimeBundle:
                 else f"Task failed: {type(exc).__name__}"
             )
         finally:
-            try:
-                if bound_grant_id is not None and stop_reason not in _PRECHECK_SKIP_SETTLE_REASONS:
-                    with contextlib.suppress(Exception):
-                        self.core_runtime.complete_grant_session(
-                            bound_grant_id, f"task_terminal:{stop_reason}"
-                        )
+            # 1. ALL synchronous local terminal cleanup runs BEFORE the first network await.
+            if bound_grant_id is not None and stop_reason not in _PRECHECK_SKIP_SETTLE_REASONS:
                 with contextlib.suppress(Exception):
-                    await _emit_progress(final_status, final_summary)
-            finally:
-                with self._runner_lock:
-                    if self._active_runner_task_id == task_id:
-                        self._active_runner_task = None
-                        self._active_runner_task_id = None
-                        self._active_runner_session = None
-                        self._runner_loop = None
-                        self._runner_state = "idle"
+                    self.core_runtime.complete_grant_session(
+                        bound_grant_id, f"task_terminal:{stop_reason}"
+                    )
+            if self._on_terminal_cleanup is not None:
+                with contextlib.suppress(Exception):
+                    self._on_terminal_cleanup(bound_session)
+            with self._runner_lock:
+                if self._active_runner_task_id == task_id:
+                    self._active_runner_task = None
+                    self._active_runner_task_id = None
+                    self._active_runner_session = None
+                    self._runner_loop = None
+                    self._runner_state = "idle"
+            # 2. Deliver the single terminal broadcast shielded against overlapping STOP cancels.
+            emit_task = asyncio.create_task(
+                _emit_terminal(final_status, final_summary, bound_session),
+                name=f"lingpaw-terminal-{task_id}",
+            )
+            try:
+                await asyncio.wait_for(asyncio.shield(emit_task), timeout=2.0)
+            except (TimeoutError, asyncio.CancelledError, Exception):
+                if not emit_task.done():
+                    emit_task.add_done_callback(
+                        lambda t: t.exception() if not t.cancelled() else None
+                    )
 
     async def user_text_command(self, text: str) -> str | None:
         cleaned = text.strip()
@@ -418,13 +472,23 @@ class V3RuntimeBundle:
                     )
                 task_id = f"task-{uuid4().hex[:8]}"
                 started = [False]
+                cur_grant = self.core_runtime.grant_manager.current_grant()
+                bound_grant_id: str | None = cur_grant.grant_id if cur_grant is not None else None
+                bound_session = self.core_runtime.stop_signal.session_counter
                 self._runner_state = "running"
                 self._active_runner_task_id = task_id
-                self._active_runner_session = self.core_runtime.stop_signal.session_counter
+                self._active_runner_session = bound_session
                 self._runner_loop = loop
                 # Schedule without awaiting so /v2/control heartbeat & STOP remain non-blocking.
                 created_task = asyncio.create_task(
-                    self._run_agent_slot(runner, task_id, cleaned, started),
+                    self._run_agent_slot(
+                        runner,
+                        task_id,
+                        cleaned,
+                        started,
+                        bound_grant_id=bound_grant_id,
+                        bound_session=bound_session,
+                    ),
                     name=f"lingpaw-agent-{task_id}",
                 )
                 self._active_runner_task = created_task
@@ -441,24 +505,49 @@ class V3RuntimeBundle:
                     if not finished.cancelled():
                         with contextlib.suppress(Exception):
                             finished.exception()
-                    if (
-                        finished.cancelled()
-                        and not started[0]
-                        and self._on_task_progress is not None
-                        and not loop.is_closed()
-                    ):
-                        cb = self._on_task_progress
-                        safe_summary = redact_text("Task cancelled before start")[:512]
-
-                        async def _emit_prestart_cancel() -> None:
+                    if finished.cancelled() and not started[0]:
+                        if bound_grant_id is not None:
                             with contextlib.suppress(Exception):
-                                await _maybe_await(cb(bound_task_id, "cancelled", safe_summary))
-
-                        with contextlib.suppress(RuntimeError):
-                            notify_task = loop.create_task(_emit_prestart_cancel())
-                            notify_task.add_done_callback(
-                                lambda t: t.exception() if not t.cancelled() else None
+                                self.core_runtime.complete_grant_session(
+                                    bound_grant_id, "task_cancelled_before_start"
+                                )
+                        if self._on_terminal_cleanup is not None:
+                            with contextlib.suppress(Exception):
+                                self._on_terminal_cleanup(bound_session)
+                        if (
+                            (
+                                self._on_task_progress_terminal is not None
+                                or self._on_task_progress is not None
                             )
+                            and not loop.is_closed()
+                        ):
+                            term_cb = self._on_task_progress_terminal
+                            prog_cb = self._on_task_progress
+                            safe_summary = redact_text("Task cancelled before start", self.secrets)[
+                                :512
+                            ]
+
+                            async def _emit_prestart_cancel() -> None:
+                                with contextlib.suppress(Exception):
+                                    if term_cb is not None:
+                                        await _maybe_await(
+                                            term_cb(
+                                                bound_task_id,
+                                                "cancelled",
+                                                safe_summary,
+                                                bound_session,
+                                            )
+                                        )
+                                    elif prog_cb is not None:
+                                        await _maybe_await(
+                                            prog_cb(bound_task_id, "cancelled", safe_summary)
+                                        )
+
+                            with contextlib.suppress(RuntimeError):
+                                notify_task = loop.create_task(_emit_prestart_cancel())
+                                notify_task.add_done_callback(
+                                    lambda t: t.exception() if not t.cancelled() else None
+                                )
 
                 created_task.add_done_callback(_on_runner_done)
 
@@ -673,6 +762,7 @@ def build_v3_runtime(
     router: ThreeWayMixedRouter | None = None,
     text_command_handler: TextCommandCallback | None = None,
     general_agent_runner: GeneralAgentRunner | None = None,
+    secrets: Sequence[str] = (),
 ) -> V3RuntimeBundle:
     """Build a cartridge-agnostic v3/v4 runtime bundle ready for ws_server wiring."""
     effective_core = (
@@ -721,6 +811,7 @@ def build_v3_runtime(
             else (effective_orchestrator.voice if effective_orchestrator is not None else None)
         ),
         general_agent_runner=general_agent_runner,
+        secrets=tuple(secrets),
         _text_command_handler=text_command_handler,
     )
     if initial_cartridge_id is not None:
@@ -759,6 +850,8 @@ __all__ = [
     "GeneralAgentRunner",
     "RunnerState",
     "TaskProgressCallback",
+    "TerminalCleanupCallback",
+    "TerminalProgressCallback",
     "TextCommandCallback",
     "ThoughtPillCallback",
     "UplinkFrameLike",

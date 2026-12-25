@@ -2050,12 +2050,60 @@ class UnifiedGeneralAgent:
         baseline_frame: TransportFrame,
         max_writes: int,
         packet: ScenePerceptionPacket | None = None,
+        batch_cancel_event: threading.Event | None = None,
+        expected_session: int | None = None,
     ) -> _BatchOutcome:
         outcome = _BatchOutcome()
+        batch_scope_fn = getattr(self._transport, "batch_scope", None)
+        scope_cm = (
+            batch_scope_fn(
+                cancel_event=batch_cancel_event,
+                expected_session=expected_session,
+            )
+            if callable(batch_scope_fn)
+            else contextlib.nullcontext()
+        )
         cursor_batch_fn = getattr(self._transport, "cursor_batch", None)
         batch_cm = cursor_batch_fn() if callable(cursor_batch_fn) else contextlib.nullcontext()
         base_bgr = baseline_frame.frame_bgr
         write_count = 0
+
+        def _is_aborted() -> bool:
+            if self._stop_signal.is_stopped:
+                return True
+            if batch_cancel_event is not None and batch_cancel_event.is_set():
+                return True
+            return (
+                expected_session is not None
+                and self._stop_signal.session_counter != expected_session
+            )
+
+        def _abort_reason() -> str:
+            if batch_cancel_event is not None and batch_cancel_event.is_set():
+                return self._stop_signal.last_reason or "task_cancelled"
+            if (
+                expected_session is not None
+                and self._stop_signal.session_counter != expected_session
+            ):
+                return "session_changed"
+            return self._stop_signal.last_reason or "stopped"
+
+        def _wait_interruptible(seconds: float) -> bool:
+            if _is_aborted():
+                return True
+            if seconds <= 0.0:
+                return False
+            if batch_cancel_event is None and expected_session is None:
+                return self._stop_signal.event.wait(seconds)
+            deadline = time.monotonic() + seconds
+            while True:
+                if _is_aborted():
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return _is_aborted()
+                if self._stop_signal.event.wait(min(0.015, remaining)):
+                    return True
 
         def _record_step(
             idx: int,
@@ -2085,12 +2133,12 @@ class UnifiedGeneralAgent:
                 last_mutating_pos = idx
                 mutating_seen += 1
 
-        with batch_cm:
+        with scope_cm, batch_cm:
             for step_pos, raw_step in enumerate(effective_steps):
                 step_num = step_pos + 1
-                if self._stop_signal.is_stopped:
+                if _is_aborted():
                     outcome.status = "stopped"
-                    outcome.error = self._stop_signal.last_reason or "stopped"
+                    outcome.error = _abort_reason()
                     _record_step(step_num, str(raw_step.get("op") or ""), "failed", "stopped")
                     break
                 op = str(raw_step.get("op") or "").strip().lower()
@@ -2105,10 +2153,10 @@ class UnifiedGeneralAgent:
                     if (
                         not self._config.dry_run
                         and clamped_ms > 0
-                        and self._stop_signal.event.wait(clamped_ms / 1000.0)
+                        and _wait_interruptible(clamped_ms / 1000.0)
                     ):
                         outcome.status = "stopped"
-                        outcome.error = self._stop_signal.last_reason or "stopped"
+                        outcome.error = _abort_reason()
                         _record_step(step_num, op, "failed", "stopped", ms=clamped_ms)
                         break
                     _record_step(step_num, op, "ok", "wait_ms", ms=clamped_ms)
@@ -2135,6 +2183,11 @@ class UnifiedGeneralAgent:
                             outcome.frame_before_last_action = pre_bgr
                     if outcome.action_points:
                         outcome.prev_action_norm = outcome.action_points[-1]
+                    if _is_aborted():
+                        outcome.status = "stopped"
+                        outcome.error = _abort_reason()
+                        _record_step(step_num, op, "failed", "stopped")
+                        break
                 elif outcome.action_points and step_pos == last_mutating_pos:
                     outcome.prev_action_norm = outcome.action_points[-1]
 
@@ -2177,12 +2230,17 @@ class UnifiedGeneralAgent:
                         and self._grounder is not None
                         and hasattr(self._grounder, "detect_strip_only")
                     ):
-                        if self._stop_signal.event.wait(0.09):
+                        if _wait_interruptible(0.09):
                             outcome.status = "stopped"
-                            outcome.error = self._stop_signal.last_reason or "stopped"
+                            outcome.error = _abort_reason()
                             _record_step(step_num, op, "failed", "stopped")
                             break
                         live_snap = self._transport.capture(encode_jpeg=False)
+                        if _is_aborted():
+                            outcome.status = "stopped"
+                            outcome.error = _abort_reason()
+                            _record_step(step_num, op, "failed", "stopped")
+                            break
                         if live_snap.frame_bgr is not None and not live_snap.error:
                             orig_x, orig_raised = initial_strip_raised[strip_mark_id]
                             try:
@@ -2414,10 +2472,10 @@ class UnifiedGeneralAgent:
                     step_pos < len(effective_steps) - 1
                     and not self._config.dry_run
                     and self._config.click_gap_ms > 0
-                    and self._stop_signal.event.wait(self._config.click_gap_ms / 1000.0)
+                    and _wait_interruptible(self._config.click_gap_ms / 1000.0)
                 ):
                     outcome.status = "stopped"
-                    outcome.error = self._stop_signal.last_reason or "stopped"
+                    outcome.error = _abort_reason()
                     break
 
         return outcome
@@ -3292,6 +3350,8 @@ class UnifiedGeneralAgent:
                         )
                     else:
                         t_exec0 = self._clock()
+                        batch_session = self._stop_signal.session_counter
+                        batch_cancel_event = threading.Event()
                         exec_task: asyncio.Task[_BatchOutcome] = asyncio.create_task(
                             asyncio.to_thread(
                                 self._execute_act_batch_sync,
@@ -3299,50 +3359,52 @@ class UnifiedGeneralAgent:
                                 baseline_frame=frame,
                                 max_writes=max_writes,
                                 packet=packet,
+                                batch_cancel_event=batch_cancel_event,
+                                expected_session=batch_session,
                             )
                         )
                         try:
                             batch_out = await asyncio.shield(exec_task)
                         except asyncio.CancelledError:
-                            if not self._stop_signal.is_stopped:
+                            batch_cancel_event.set()
+                            trigger_for_session = (
+                                getattr(self._core_runtime, "trigger_stop_for_session", None)
+                                if self._core_runtime is not None
+                                else None
+                            )
+                            if callable(trigger_for_session):
+                                trigger_for_session(batch_session, "task_cancelled")
+                            elif (
+                                self._stop_signal.session_counter == batch_session
+                                and not self._stop_signal.is_stopped
+                            ):
                                 self._stop_signal.trigger_stop("task_cancelled")
                             self._transport.release_all()
-                            drain_deadline = time.monotonic() + 2.0
                             while not exec_task.done():
-                                remaining_drain = drain_deadline - time.monotonic()
-                                if remaining_drain <= 0.0:
-                                    break
                                 try:
                                     await asyncio.wait_for(
                                         asyncio.shield(exec_task),
-                                        timeout=remaining_drain,
+                                        timeout=2.0,
                                     )
                                 except asyncio.CancelledError:
                                     continue
                                 except TimeoutError:
-                                    break
-                                except Exception:
-                                    break
-                            if exec_task.done():
-                                if not exec_task.cancelled():
-                                    with contextlib.suppress(Exception):
-                                        _ = exec_task.exception()
-                                with contextlib.suppress(Exception):
-                                    self._transport.release_all()
-                            else:
-                                with contextlib.suppress(Exception):
-                                    self._transport.release_all()
-
-                                def _harvest_late_exec(
-                                    done_task: asyncio.Task[_BatchOutcome],
-                                ) -> None:
-                                    if not done_task.cancelled():
-                                        with contextlib.suppress(Exception):
-                                            _ = done_task.exception()
+                                    logger.warning(
+                                        "Action batch worker still draining after 2.0s "
+                                        "(step=%d, session=%d); releasing inputs and waiting",
+                                        step_idx,
+                                        batch_session,
+                                    )
                                     with contextlib.suppress(Exception):
                                         self._transport.release_all()
-
-                                exec_task.add_done_callback(_harvest_late_exec)
+                                    continue
+                                except Exception:
+                                    break
+                            if not exec_task.cancelled():
+                                with contextlib.suppress(Exception):
+                                    _ = exec_task.exception()
+                            with contextlib.suppress(Exception):
+                                self._transport.release_all()
                             raise
 
                         self._beat()
@@ -3354,9 +3416,16 @@ class UnifiedGeneralAgent:
                         total_actions += step_actions
                         action_status = batch_out.status
                         action_err = batch_out.error
-                        if self._stop_signal.is_stopped:
+                        if (
+                            self._stop_signal.is_stopped
+                            or self._stop_signal.session_counter != batch_session
+                        ):
                             exec_ms = round((self._clock() - t_exec0) * 1000.0, 1)
-                            stop_reason = self._stop_signal.last_reason or "stopped"
+                            stop_reason = (
+                                self._stop_signal.last_reason or "stopped"
+                                if self._stop_signal.is_stopped
+                                else "session_changed"
+                            )
                             steps_completed = step_idx
                             await self._emit_action_event(
                                 f"step-{step_idx}",

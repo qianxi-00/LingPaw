@@ -2097,7 +2097,7 @@ class LiveGeneralAgentRunner:
                             await ponderer.aclose()
             return {
                 "ok": result.ok,
-                "summary": result.summary or result.stop_reason,
+                "summary": redact_text(result.summary or result.stop_reason, secrets),
                 "stop_reason": result.stop_reason,
                 "steps_completed": result.steps_completed,
                 "artifacts_dir": str(artifact_dir),

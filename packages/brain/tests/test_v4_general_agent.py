@@ -1331,3 +1331,173 @@ async def test_p04_stop_active_task_no_deadlock_and_stale_session_callback_ignor
         assert bundle.runner_state == "idle"
     finally:
         await bundle.stop()
+
+
+# ---------------------------------------------------------------------------
+# 8. v4.2 Slice 2 P0-4 edge regressions (#1, #2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_s2_01_cancel_after_reauthorize_does_not_stop_new_session() -> None:
+    """Re-authorizing mid-act -> cancelling old coroutine never stops or revokes new grant."""
+    from lingpaw.core.runtime.core_runtime import CoreSafetyRuntime
+
+    runtime = CoreSafetyRuntime(
+        takeover_mode="manual",
+        allow_stop_button_only=True,
+        heartbeat_timeout_s=30.0,
+    )
+    await runtime.start()
+    try:
+        grant1 = runtime.authorize("window_allowlist", "g1", allowed_windows=("DemoApp",))
+        entered_click = threading.Event()
+        allow_exit = threading.Event()
+
+        class _SlowClickTransport(_StubScreenTransport):
+            def click(
+                self,
+                nx: int,
+                ny: int,
+                *,
+                button: Literal["left", "right"] = "left",
+                clicks: int = 1,
+                hold_ms: int = 70,
+            ) -> ToolResult:
+                res = super().click(nx, ny, button=button, clicks=clicks, hold_ms=hold_ms)
+                entered_click.set()
+                allow_exit.wait(timeout=2.0)
+                return res
+
+        def _handler(_req: httpx.Request) -> httpx.Response:
+            return _tool_resp(
+                [
+                    _tc(
+                        "a1",
+                        "act",
+                        {
+                            "summary": "Click once",
+                            "thought": "t",
+                            "steps": [{"op": "click", "x": 300, "y": 500}],
+                        },
+                    )
+                ]
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+            agent = UnifiedGeneralAgent(
+                transport=_SlowClickTransport(),
+                stop_signal=runtime.stop_signal,
+                endpoint_url="https://mock.local/v1/chat/completions",
+                api_key="sk-test",
+                core_runtime=runtime,
+                grant_id=grant1.grant_id,
+                config=GeneralAgentConfig(
+                    enable_grounding=False,
+                    step_delay_s=0.0,
+                    click_gap_ms=0,
+                    post_batch_verify_wait_s=0.0,
+                ),
+                client=client,
+            )
+            run_task = asyncio.create_task(agent.run(goal="Reauth mid-act", max_steps=2))
+            await asyncio.to_thread(entered_click.wait, 2.0)
+            assert entered_click.is_set()
+
+            # Simulate human re-authorizing mid-act -> grant_replaced + reset + newer session.
+            grant2 = runtime.authorize("window_allowlist", "g2", allowed_windows=("DemoApp",))
+            grant2_session = runtime.stop_signal.session_counter
+            assert grant2.grant_id != grant1.grant_id
+
+            run_task.cancel()
+            allow_exit.set()
+            with pytest.raises(asyncio.CancelledError):
+                await run_task
+
+            assert runtime.stop_signal.session_counter == grant2_session
+            assert runtime.stop_signal.is_stopped is False
+            cur = runtime.grant_manager.current_grant()
+            assert cur is not None and cur.grant_id == grant2.grant_id
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_s2_02_cancel_drains_over_2s_and_batch_scope_blocks_stale_dispatch() -> None:
+    """Drain loop waits >2s until worker exits; batch_scope blocks step 2 after session reset."""
+    stop = StopSignal()
+    entered_click = threading.Event()
+    unblock_click = threading.Event()
+    worker_finished = threading.Event()
+
+    class _LongBlockTransport(_StubScreenTransport):
+        def click(
+            self,
+            nx: int,
+            ny: int,
+            *,
+            button: Literal["left", "right"] = "left",
+            clicks: int = 1,
+            hold_ms: int = 70,
+        ) -> ToolResult:
+            res = super().click(nx, ny, button=button, clicks=clicks, hold_ms=hold_ms)
+            if len(self.actions) == 1:
+                entered_click.set()
+                unblock_click.wait(timeout=4.0)
+                worker_finished.set()
+            return res
+
+    transport = _LongBlockTransport()
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return _tool_resp(
+            [
+                _tc(
+                    "a2",
+                    "act",
+                    {
+                        "summary": "Two clicks",
+                        "thought": "t",
+                        "steps": [
+                            {"op": "click", "x": 200, "y": 500},
+                            {"op": "click", "x": 400, "y": 500},
+                        ],
+                    },
+                )
+            ]
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        agent = UnifiedGeneralAgent(
+            transport=transport,
+            stop_signal=stop,
+            endpoint_url="https://mock.local/v1/chat/completions",
+            api_key="sk-test",
+            config=GeneralAgentConfig(
+                enable_grounding=False,
+                step_delay_s=0.0,
+                click_gap_ms=0,
+                post_batch_verify_wait_s=0.0,
+            ),
+            client=client,
+        )
+        run_task = asyncio.create_task(agent.run(goal="Drain >2s", max_steps=2))
+        await asyncio.to_thread(entered_click.wait, 2.0)
+        assert entered_click.is_set()
+
+        run_task.cancel()
+        # Stay blocked past the 2.0s warning interval to prove the drain loop does NOT break out.
+        await asyncio.sleep(2.15)
+        assert not run_task.done()
+        assert not worker_finished.is_set()
+
+        # Reset shared stop signal as if a new session started before the old worker unblocked.
+        stop.reset_for_new_session()
+        unblock_click.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(run_task, timeout=2.0)
+
+        assert worker_finished.is_set() is True
+        # Step 2 must NEVER execute even though shared stop_signal was reset!
+        assert len(transport.actions) == 1

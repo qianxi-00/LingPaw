@@ -1470,3 +1470,264 @@ async def test_p06_live_runner_shares_rate_limiter_across_sequential_commands(
     assert len(seen_limiters) == 2
     assert seen_limiters[0] is runner._shared_rate_limiter
     assert seen_limiters[1] is runner._shared_rate_limiter
+
+
+# --- 8. v4.2 Slice 2 P0-4/P0-6 edge regressions (#2, #3, #4, #5) ---
+
+
+def _make_s2_desktop_fakes(
+    *,
+    hwnd: int = 101,
+    title: str = "TargetApp",
+    pid_box: list[int] | None = None,
+    active_hwnd_box: list[int | None] | None = None,
+    get_cursor_hook: Any = None,
+    click_ts: list[float] | None = None,
+    now_box: list[float] | None = None,
+) -> tuple[Any, Any, list[tuple[str, Any]], dict[int, WindowGeometry]]:
+    geom = WindowGeometry(
+        hwnd=hwnd,
+        title=title,
+        class_name="AppCls",
+        client_rect=(0, 0, 1280, 720),
+        window_rect=(0, 0, 1280, 720),
+    )
+    geoms = {hwnd: geom}
+    ops: list[tuple[str, Any]] = []
+
+    class _Backend:
+        def ensure_pmv2(self) -> bool:
+            return True
+
+        def get_window_geometry(self, h: int) -> WindowGeometry:
+            return geoms[h]
+
+        def get_active_window(self) -> WindowGeometry | None:
+            active_h = hwnd if active_hwnd_box is None else active_hwnd_box[0]
+            if active_h is None:
+                return None
+            return WindowGeometry(
+                hwnd=active_h,
+                title=title,
+                class_name="AppCls",
+                client_rect=(0, 0, 1280, 720),
+                window_rect=(0, 0, 1280, 720),
+            )
+
+        def window_from_point(self, _x: int, _y: int) -> int:
+            return hwnd
+
+        def root_window(self, h: int) -> int:
+            return h
+
+        def print_window(self, _h: int, width: int, height: int) -> PrintWindowOutcome:
+            return PrintWindowOutcome(
+                frame_bgr=np.full((max(1, height), max(1, width), 3), 80, dtype=np.uint8),
+                api_ok=True,
+                is_all_black=False,
+            )
+
+        def screen_crop(self, _rect: tuple[int, int, int, int]) -> NDArray[np.uint8] | None:
+            return None
+
+    class _Driver:
+        def get_cursor_pos(self) -> tuple[int, int]:
+            if get_cursor_hook is not None:
+                get_cursor_hook()
+            return (10, 10)
+
+        def set_cursor_pos(self, x: int, y: int) -> None:
+            _ = (x, y)
+
+        def click(self, x: int, y: int, *, hold_ms: int = 70) -> None:
+            _ = hold_ms
+            if click_ts is not None and now_box is not None:
+                click_ts.append(now_box[0])
+            ops.append(("click", (x, y)))
+
+        def press_key(self, key: str) -> None:
+            ops.append(("press_key", key))
+
+        def hotkey(self, keys: list[str]) -> None:
+            ops.append(("hotkey", tuple(keys)))
+
+        def type_text(self, text: str) -> None:
+            ops.append(("type_text", text))
+
+        def release_all(self) -> None:
+            pass
+
+    _ = pid_box
+    return _Backend(), _Driver(), ops, geoms
+
+
+async def test_s2_02_batch_scope_blocks_stale_dispatch_after_session_reset() -> None:
+    """batch_scope(cancel_event, expected_session) blocks dispatch even after stop reset."""
+    backend, driver, ops, _ = _make_s2_desktop_fakes()
+    runtime = CoreSafetyRuntime(
+        takeover_mode="manual", allow_stop_button_only=True, heartbeat_timeout_s=30.0
+    )
+    await runtime.start()
+    try:
+        grant = runtime.authorize("window_allowlist", "s202", allowed_windows=("TargetApp",))
+        transport = WindowsDesktopTransport(
+            capturer=DesktopWindowCapturer(backend),
+            driver=driver,
+            core_runtime=runtime,
+            grant_id_provider=lambda: grant.grant_id,
+            target_hwnd=101,
+            pid_resolver=lambda _h: 1111,
+        )
+        old_session = runtime.stop_signal.session_counter
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        runtime.stop_signal.reset_for_new_session()
+        assert runtime.stop_signal.session_counter > old_session
+        assert runtime.stop_signal.is_stopped is False
+
+        with transport.batch_scope(cancel_event=cancel_ev, expected_session=old_session):
+            assert transport.click(500, 500).code == "stopped"
+            assert transport.press_key("enter").code == "stopped"
+            assert transport.type_text("stale").code == "stopped"
+
+        # Even with unset cancel_event, mismatched expected_session must block dispatch.
+        fresh_ev = threading.Event()
+        with transport.batch_scope(cancel_event=fresh_ev, expected_session=old_session):
+            assert transport.click(500, 500).code == "stopped"
+
+        assert ops == []
+        transport.close()
+    finally:
+        await runtime.stop()
+
+
+async def test_s2_03_keyboard_ops_require_matching_active_window_hwnd() -> None:
+    """press_key/hotkey/type_text verify get_active_window().hwnd and reject mismatch/0/None."""
+    active_hwnd_box: list[int | None] = [202]
+    backend, driver, ops, _ = _make_s2_desktop_fakes(active_hwnd_box=active_hwnd_box)
+    runtime = CoreSafetyRuntime(
+        takeover_mode="manual", allow_stop_button_only=True, heartbeat_timeout_s=30.0
+    )
+    await runtime.start()
+    try:
+        grant = runtime.authorize("window_allowlist", "s203", allowed_windows=("TargetApp",))
+        now = [100.0]
+
+        def _fast_wait(_stop: StopSignal, delay: float) -> bool:
+            now[0] += delay
+            return False
+
+        transport = WindowsDesktopTransport(
+            capturer=DesktopWindowCapturer(backend),
+            driver=driver,
+            core_runtime=runtime,
+            grant_id_provider=lambda: grant.grant_id,
+            target_hwnd=101,
+            rate_limiter=RollingActionRateLimiter(clock=lambda: now[0], wait_fn=_fast_wait),
+            pid_resolver=lambda _h: 1111,
+            clock=lambda: now[0],
+        )
+
+        for bad_fg in (202, 0, None):
+            active_hwnd_box[0] = bad_fg
+            assert transport.press_key("enter").code == "window_not_foreground"
+            assert transport.hotkey(["ctrl", "c"]).code == "window_not_foreground"
+            assert transport.type_text("hi").code == "window_not_foreground"
+        assert ops == []
+
+        active_hwnd_box[0] = 101
+        assert transport.press_key("enter").ok is True
+        assert transport.hotkey(["ctrl", "c"]).ok is True
+        assert transport.type_text("hi").ok is True
+        assert [name for name, _ in ops] == ["press_key", "hotkey", "type_text"]
+        transport.close()
+    finally:
+        await runtime.stop()
+
+
+async def test_s2_04_rate_limit_commits_after_120ms_cursor_drift_check() -> None:
+    """120ms GetCursorPos drift check runs before try_commit_slot; real spacing stays >=160ms."""
+    now = [200.0]
+    click_ts: list[float] = []
+
+    def _wait_fn(_stop: StopSignal, delay: float) -> bool:
+        now[0] += delay
+        return False
+
+    def _slow_cursor_probe() -> None:
+        now[0] += 0.120
+
+    backend, driver, _ops, _ = _make_s2_desktop_fakes(
+        get_cursor_hook=_slow_cursor_probe,
+        click_ts=click_ts,
+        now_box=now,
+    )
+    runtime = CoreSafetyRuntime(
+        takeover_mode="manual", allow_stop_button_only=True, heartbeat_timeout_s=30.0
+    )
+    await runtime.start()
+    try:
+        grant = runtime.authorize("window_allowlist", "s204", allowed_windows=("TargetApp",))
+        transport = WindowsDesktopTransport(
+            capturer=DesktopWindowCapturer(backend),
+            driver=driver,
+            core_runtime=runtime,
+            grant_id_provider=lambda: grant.grant_id,
+            target_hwnd=101,
+            rate_limiter=RollingActionRateLimiter(clock=lambda: now[0], wait_fn=_wait_fn),
+            pid_resolver=lambda _h: 1111,
+            clock=lambda: now[0],
+        )
+        for idx in range(8):
+            res = transport.click(100 + idx * 50, 300)
+            assert res.ok is True
+
+        assert len(click_ts) == 8
+        for idx in range(1, len(click_ts)):
+            assert click_ts[idx] - click_ts[idx - 1] >= 0.160 - 1e-6
+        for idx, ts in enumerate(click_ts):
+            in_win = sum(1 for prev in click_ts[: idx + 1] if prev > ts - 1.0)
+            assert in_win <= 6
+        transport.close()
+    finally:
+        await runtime.stop()
+
+
+async def test_s2_05_same_hwnd_title_pid_swap_rejected() -> None:
+    """PID swapping 1111->2222 on same HWND & title during wait rejects target_pid_changed."""
+    pid_box = [1111]
+    now = [300.0]
+    swap_on_wait = [False]
+
+    def _wait_fn(_stop: StopSignal, delay: float) -> bool:
+        now[0] += delay
+        if swap_on_wait[0]:
+            pid_box[0] = 2222
+        return False
+
+    backend, driver, ops, _ = _make_s2_desktop_fakes(pid_box=pid_box)
+    runtime = CoreSafetyRuntime(
+        takeover_mode="manual", allow_stop_button_only=True, heartbeat_timeout_s=30.0
+    )
+    await runtime.start()
+    try:
+        grant = runtime.authorize("window_allowlist", "s205", allowed_windows=("TargetApp",))
+        transport = WindowsDesktopTransport(
+            capturer=DesktopWindowCapturer(backend),
+            driver=driver,
+            core_runtime=runtime,
+            grant_id_provider=lambda: grant.grant_id,
+            target_hwnd=101,
+            rate_limiter=RollingActionRateLimiter(clock=lambda: now[0], wait_fn=_wait_fn),
+            pid_resolver=lambda _h: pid_box[0],
+            clock=lambda: now[0],
+        )
+        assert transport.click(200, 200).ok is True
+        ops.clear()
+        swap_on_wait[0] = True
+        res = transport.click(500, 500)
+        assert res.ok is False and res.code == "target_pid_changed"
+        assert ops == []
+        transport.close()
+    finally:
+        await runtime.stop()

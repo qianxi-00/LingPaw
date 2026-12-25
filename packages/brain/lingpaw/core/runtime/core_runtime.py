@@ -238,7 +238,31 @@ class CoreSafetyRuntime:
             self.input_guard.disarm()
             if self.strict_guard is not None and self.strict_guard is not self.input_guard:
                 self.strict_guard.disarm()
+            self.physical_leases.reset()
             return True
+
+    def settle_active_session(self, reason: str) -> bool:
+        """Revoke any active core grant and disarm guards/leases without triggering StopSignal."""
+        with self._lifecycle_lock:
+            had_grant = self.grant_manager.current_grant() is not None
+            if had_grant:
+                self.grant_manager.revoke(reason)
+            self.heartbeat_watchdog.disarm()
+            self.input_guard.disarm()
+            if self.strict_guard is not None and self.strict_guard is not self.input_guard:
+                self.strict_guard.disarm()
+            self.physical_leases.reset()
+            return had_grant
+
+    def trigger_stop_for_session(self, expected_session: int, reason: str) -> int | None:
+        """Trigger emergency stop only if `expected_session` is still current and active."""
+        with self._lifecycle_lock:
+            if (
+                self.stop_signal.session_counter != expected_session
+                or self.stop_signal.is_stopped
+            ):
+                return None
+            return self.stop_signal.trigger_stop(reason)
 
     def trigger_emergency_stop(self, reason: str) -> int:
         return self.stop_signal.trigger_stop(reason)

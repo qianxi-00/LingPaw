@@ -87,6 +87,7 @@ class WindowsDesktopTransport:
         self._bind_epoch = 0
         self._last_geometry: FrameGeometry | None = None
         self._active_cursor_session: SmartCursorSession | None = None
+        self._batch_local = threading.local()
         self._closed = False
         self._core.stop_signal.register_callback(self._on_stop)
 
@@ -203,106 +204,140 @@ class WindowsDesktopTransport:
             finally:
                 self._active_cursor_session = prev
 
+    @contextlib.contextmanager
+    def batch_scope(
+        self,
+        *,
+        cancel_event: threading.Event | None = None,
+        expected_session: int | None = None,
+    ) -> Iterator[None]:
+        """Bind a non-resettable cancel event and expected session for the current batch."""
+        prev = getattr(self._batch_local, "scope", None)
+        self._batch_local.scope = (cancel_event, expected_session)
+        try:
+            yield
+        finally:
+            self._batch_local.scope = prev
+
+    def _batch_aborted(self, stop: Any, initial_session: int | None = None) -> bool:
+        scope = getattr(self._batch_local, "scope", None)
+        if scope is not None:
+            cancel_event, expected_session = scope
+            if cancel_event is not None and cancel_event.is_set():
+                return True
+            if expected_session is not None and stop.session_counter != expected_session:
+                return True
+        if stop.is_stopped:
+            return True
+        return initial_session is not None and stop.session_counter != initial_session
+
     def _notify_cursor_move(
         self, px: int, py: int, local_session: SmartCursorSession | None
-    ) -> None:
+    ) -> tuple[SmartCursorSession | None, tuple[int, int] | None, bool]:
         active = self._active_cursor_session or local_session
-        if active is not None:
-            active.before_synthetic_move(px, py)
+        if active is None:
+            return None, None, False
+        prev_expected = active._expected_pos
+        prev_moved = active._synthetic_moved
+        active.before_synthetic_move(px, py)
+        return active, prev_expected, prev_moved
 
-    def _prepare_dispatch(
+    def _rollback_cursor_move(
+        self,
+        active: SmartCursorSession | None,
+        prev_expected: tuple[int, int] | None,
+        prev_moved: bool,
+    ) -> None:
+        if active is not None:
+            active._expected_pos = prev_expected
+            active._synthetic_moved = prev_moved
+
+    def _check_foreground_for_keyboard(self, initial_hwnd: int) -> bool:
+        """Return True iff the active foreground window matches `initial_hwnd`."""
+        try:
+            get_active = getattr(self._capturer.backend, "get_active_window", None)
+            if callable(get_active):
+                active_geom = get_active()
+                raw_hwnd = getattr(active_geom, "hwnd", None) if active_geom is not None else None
+                return type(raw_hwnd) is int and raw_hwnd > 0 and raw_hwnd == initial_hwnd
+            get_fg = getattr(self._capturer.backend, "get_foreground_hwnd", None)
+            if callable(get_fg):
+                raw_fg = get_fg()
+                return type(raw_fg) is int and raw_fg > 0 and raw_fg == initial_hwnd
+        except Exception:
+            return False
+        return False
+
+    def _dispatch_with_safety(
         self,
         *,
         norm_points: Sequence[tuple[int, int]] = (),
         use_rate_limit: bool = True,
         is_keyboard: bool = False,
-    ) -> tuple[FrameGeometry | None, list[tuple[int, int]], Any | None, ToolResult | None]:
+        use_cursor_session: bool = False,
+        invoke_driver: Callable[[list[tuple[int, int]], SmartCursorSession | None], None],
+        success_builder: Callable[[list[tuple[int, int]]], ToolResult],
+        interrupted_message: str,
+        value_error_code: str | None = None,
+    ) -> ToolResult:
         stop = self._core.stop_signal
-        if stop.is_stopped:
-            return None, [], None, ToolResult(ok=False, code="stopped", message="Transport stopped")
+        if self._batch_aborted(stop):
+            return ToolResult(ok=False, code="stopped", message="Transport stopped")
 
         with self._state_lock:
             initial_hwnd = self._target_hwnd
             initial_bind_epoch = self._bind_epoch
         if initial_hwnd <= 0:
-            return (
-                None,
-                [],
-                None,
-                ToolResult(ok=False, code="target_hwnd_unbound", message="No window bound"),
-            )
+            return ToolResult(ok=False, code="target_hwnd_unbound", message="No window bound")
 
         validated_pts: list[tuple[int, int]] = []
         for nx, ny in norm_points:
             valid = LetterboxCanvas.validate_norm_xy(nx, ny)
             if valid is None:
-                return (
-                    None,
-                    [],
-                    None,
-                    ToolResult(
-                        ok=False,
-                        code="invalid_coordinates",
-                        message="Normalized coordinates must be ints within 0..1000",
-                    ),
+                return ToolResult(
+                    ok=False,
+                    code="invalid_coordinates",
+                    message="Normalized coordinates must be ints within 0..1000",
                 )
             validated_pts.append(valid)
 
         initial_grant_id = self._grant_id_provider()
         initial_session = stop.session_counter
+        initial_pid = int(self._pid_resolver(initial_hwnd))
 
         while True:
-            # Wait outside _capture_lock and physical lease.
+            # Wait outside _capture_lock, physical lease, and cursor session.
             if use_rate_limit and not self._rate_limiter.wait_until_ready(stop):
-                return (
-                    None,
-                    [],
-                    None,
-                    ToolResult(
-                        ok=False,
-                        code="stopped",
-                        message="Stopped during rate-limit wait",
-                    ),
+                return ToolResult(
+                    ok=False,
+                    code="stopped",
+                    message="Stopped during rate-limit wait",
                 )
 
-            if stop.is_stopped or stop.session_counter != initial_session:
-                return (
-                    None,
-                    [],
-                    None,
-                    ToolResult(
-                        ok=False,
-                        code="stopped",
-                        message="Session stopped or changed during rate-limit wait",
-                    ),
+            if self._batch_aborted(stop, initial_session):
+                return ToolResult(
+                    ok=False,
+                    code="stopped",
+                    message="Session stopped or changed during rate-limit wait",
                 )
             with self._state_lock:
                 cur_hwnd = self._target_hwnd
                 cur_bind_epoch = self._bind_epoch
             if cur_hwnd != initial_hwnd or cur_bind_epoch != initial_bind_epoch:
-                return (
-                    None,
-                    [],
-                    None,
-                    ToolResult(
-                        ok=False,
-                        code="target_changed",
-                        message="Target window changed during rate-limit wait",
-                    ),
+                return ToolResult(
+                    ok=False,
+                    code="target_changed",
+                    message="Target window changed during rate-limit wait",
                 )
             if self._grant_id_provider() != initial_grant_id:
-                return (
-                    None,
-                    [],
-                    None,
-                    ToolResult(
-                        ok=False,
-                        code="grant_changed",
-                        message="Active grant changed during rate-limit wait",
-                    ),
+                return ToolResult(
+                    ok=False,
+                    code="grant_changed",
+                    message="Active grant changed during rate-limit wait",
                 )
 
             is_uac = False
+            pid_changed = False
             empty_rect = False
             not_foreground = False
             occluded = False
@@ -318,19 +353,13 @@ class WindowsDesktopTransport:
                     }
                 ):
                     is_uac = True
+                elif initial_pid > 0 and geom.pid != initial_pid:
+                    pid_changed = True
                 elif validated_pts and (geom.client_width <= 0 or geom.client_height <= 0):
                     empty_rect = True
                 else:
-                    if is_keyboard:
-                        get_fg = getattr(self._capturer.backend, "get_foreground_hwnd", None)
-                        if callable(get_fg):
-                            fg_hwnd = get_fg()
-                            if (
-                                type(fg_hwnd) is int
-                                and fg_hwnd != 0
-                                and fg_hwnd != initial_hwnd
-                            ):
-                                not_foreground = True
+                    if is_keyboard and not self._check_foreground_for_keyboard(initial_hwnd):
+                        not_foreground = True
                     if not not_foreground:
                         phys_pts = [
                             LetterboxCanvas.norm_to_client_physical_xy(nx, ny, geom.client_rect)
@@ -356,99 +385,119 @@ class WindowsDesktopTransport:
 
             if is_uac:
                 self._core.trigger_emergency_stop("uac_or_elevated_window")
-                return (
-                    None,
-                    [],
-                    None,
-                    ToolResult(
-                        ok=False,
-                        code="uac_or_elevated_window",
-                        message="Hard-stopped on UAC/elevated window",
-                    ),
+                return ToolResult(
+                    ok=False,
+                    code="uac_or_elevated_window",
+                    message="Hard-stopped on UAC/elevated window",
+                )
+            if pid_changed:
+                return ToolResult(
+                    ok=False,
+                    code="target_pid_changed",
+                    message="Target process PID changed for bound window",
                 )
             if empty_rect:
-                return (
-                    None,
-                    [],
-                    None,
-                    ToolResult(
-                        ok=False,
-                        code="invalid_window_geometry",
-                        message="Window client area is empty",
-                    ),
+                return ToolResult(
+                    ok=False,
+                    code="invalid_window_geometry",
+                    message="Window client area is empty",
                 )
             if not_foreground:
-                return (
-                    None,
-                    [],
-                    None,
-                    ToolResult(
-                        ok=False,
-                        code="target_not_foreground",
-                        message="Target window is not foreground for keyboard input",
-                    ),
+                return ToolResult(
+                    ok=False,
+                    code="window_not_foreground",
+                    message="Target window is not foreground for keyboard input",
                 )
             if occluded:
-                return (
-                    None,
-                    [],
-                    None,
-                    ToolResult(
-                        ok=False,
-                        code="target_occluded",
-                        message="Aborted pointer action because target is occluded",
-                    ),
+                return ToolResult(
+                    ok=False,
+                    code="target_occluded",
+                    message="Aborted pointer action because target is occluded",
                 )
 
             lease, lease_err = self._acquire_lease(geom)
             if lease_err is not None or lease is None:
-                return (
-                    None,
-                    [],
-                    None,
-                    lease_err or ToolResult(ok=False, code="lease_failed"),
-                )
+                return lease_err or ToolResult(ok=False, code="lease_failed")
 
-            if stop.is_stopped or stop.session_counter != initial_session:
-                lease.release()
-                return (
-                    None,
-                    [],
-                    None,
-                    ToolResult(ok=False, code="stopped", message="Stopped before dispatch"),
-                )
-            with self._state_lock:
-                cur_hwnd = self._target_hwnd
-                cur_bind_epoch = self._bind_epoch
-            if cur_hwnd != initial_hwnd or cur_bind_epoch != initial_bind_epoch:
-                lease.release()
-                return (
-                    None,
-                    [],
-                    None,
-                    ToolResult(
-                        ok=False,
-                        code="target_changed",
-                        message="Target window changed before dispatch",
-                    ),
-                )
-
-            if use_rate_limit and not self._rate_limiter.try_commit_slot(stop):
-                lease.release()
-                if stop.is_stopped or stop.session_counter != initial_session:
-                    return (
-                        None,
-                        [],
-                        None,
-                        ToolResult(
+            local_session = (
+                self._make_cursor_session()
+                if (use_cursor_session and self._active_cursor_session is None)
+                else None
+            )
+            if local_session is not None:
+                local_session.begin()
+            retry_needed = False
+            cursor_state: tuple[SmartCursorSession | None, tuple[int, int] | None, bool] = (
+                None,
+                None,
+                False,
+            )
+            try:
+                with lease:
+                    if use_cursor_session and phys_pts:
+                        cursor_state = self._notify_cursor_move(
+                            phys_pts[0][0], phys_pts[0][1], local_session
+                        )
+                    # Final guards and rate-limit commit run IMMEDIATELY before driver call.
+                    if self._batch_aborted(stop, initial_session) or not lease.active:
+                        self._rollback_cursor_move(*cursor_state)
+                        return ToolResult(
+                            ok=False, code="stopped", message="Stopped before dispatch"
+                        )
+                    with self._state_lock:
+                        cur_hwnd = self._target_hwnd
+                        cur_bind_epoch = self._bind_epoch
+                    if cur_hwnd != initial_hwnd or cur_bind_epoch != initial_bind_epoch:
+                        self._rollback_cursor_move(*cursor_state)
+                        return ToolResult(
                             ok=False,
-                            code="stopped",
-                            message="Stopped during rate-limit commit",
-                        ),
-                    )
-                continue
+                            code="target_changed",
+                            message="Target window changed before dispatch",
+                        )
+                    if self._grant_id_provider() != initial_grant_id:
+                        self._rollback_cursor_move(*cursor_state)
+                        return ToolResult(
+                            ok=False,
+                            code="grant_changed",
+                            message="Active grant changed before dispatch",
+                        )
+                    if use_rate_limit and not self._rate_limiter.try_commit_slot(stop):
+                        self._rollback_cursor_move(*cursor_state)
+                        if self._batch_aborted(stop, initial_session):
+                            return ToolResult(
+                                ok=False,
+                                code="stopped",
+                                message="Stopped during rate-limit commit",
+                            )
+                        retry_needed = True
+                    elif self._batch_aborted(stop, initial_session) or not lease.active:
+                        self._rollback_cursor_move(*cursor_state)
+                        return ToolResult(
+                            ok=False, code="stopped", message="Stopped before driver call"
+                        )
+                    else:
+                        invoke_driver(phys_pts, local_session)
+            except ValueError as exc:
+                self._rollback_cursor_move(*cursor_state)
+                if value_error_code is not None:
+                    return ToolResult(ok=False, code=value_error_code, message=str(exc))
+                raise
+            except InterruptedError as exc:
+                self._rollback_cursor_move(*cursor_state)
+                return ToolResult(ok=False, code="stopped", message=str(exc))
+            finally:
+                if (
+                    local_session is not None
+                    and not retry_needed
+                    and not self._batch_aborted(stop, initial_session)
+                ):
+                    local_session.finish()
 
-            return geom, phys_pts, lease, None
+            if retry_needed:
+                continue
+            if self._batch_aborted(stop, initial_session):
+                return ToolResult(ok=False, code="stopped", message=interrupted_message)
+            return success_builder(phys_pts)
 
     def _acquire_lease(self, geom: FrameGeometry) -> tuple[Any | None, ToolResult | None]:
         grant_id = self._grant_id_provider()
@@ -482,35 +531,27 @@ class WindowsDesktopTransport:
             return ToolResult(ok=False, code="invalid_button", message=f"Invalid button {button!r}")
         if type(clicks) is not int or clicks < 1 or clicks > 2:
             return ToolResult(ok=False, code="invalid_clicks", message="clicks must be 1 or 2")
-        geom, phys_pts, lease, err = self._prepare_dispatch(norm_points=((nx, ny),))
-        if err is not None or geom is None or lease is None:
-            return err or ToolResult(ok=False, code="prepare_failed")
-        px, py = phys_pts[0]
 
-        local_session = self._make_cursor_session() if self._active_cursor_session is None else None
-        if local_session is not None:
-            local_session.begin()
-        try:
-            with lease:
-                self._notify_cursor_move(px, py, local_session)
-                if button == "right":
-                    self._driver.right_click(px, py, hold_ms=hold_ms)
-                elif clicks == 2:
-                    self._driver.double_click(px, py, hold_ms=hold_ms)
-                else:
-                    self._driver.click(px, py, hold_ms=hold_ms)
-        except InterruptedError as exc:
-            return ToolResult(ok=False, code="stopped", message=str(exc))
-        finally:
-            if local_session is not None:
-                local_session.finish()
+        def _invoke(pts: list[tuple[int, int]], _local: SmartCursorSession | None) -> None:
+            px, py = pts[0]
+            if button == "right":
+                self._driver.right_click(px, py, hold_ms=hold_ms)
+            elif clicks == 2:
+                self._driver.double_click(px, py, hold_ms=hold_ms)
+            else:
+                self._driver.click(px, py, hold_ms=hold_ms)
 
-        if self._core.stop_signal.is_stopped:
-            return ToolResult(ok=False, code="stopped", message="Click interrupted by stop")
-        return ToolResult(
-            ok=True,
-            code="click_ok",
-            data={"x_phys": px, "y_phys": py, "button": button, "clicks": clicks},
+        return self._dispatch_with_safety(
+            norm_points=((nx, ny),),
+            use_rate_limit=True,
+            use_cursor_session=True,
+            invoke_driver=_invoke,
+            success_builder=lambda pts: ToolResult(
+                ok=True,
+                code="click_ok",
+                data={"x_phys": pts[0][0], "y_phys": pts[0][1], "button": button, "clicks": clicks},
+            ),
+            interrupted_message="Click interrupted by stop",
         )
 
     def drag(
@@ -524,141 +565,105 @@ class WindowsDesktopTransport:
         move_ms: int = 380,
         release_ms: int = 100,
     ) -> ToolResult:
-        geom, phys_pts, lease, err = self._prepare_dispatch(norm_points=((nx1, ny1), (nx2, ny2)))
-        if err is not None or geom is None or lease is None:
-            return err or ToolResult(ok=False, code="prepare_failed")
-        (x1, y1), (x2, y2) = phys_pts[0], phys_pts[1]
+        def _invoke(pts: list[tuple[int, int]], local_session: SmartCursorSession | None) -> None:
+            (x1, y1), (x2, y2) = pts[0], pts[1]
+            self._driver.drag(
+                x1,
+                y1,
+                x2,
+                y2,
+                hold_ms=hold_ms,
+                move_ms=move_ms,
+                release_ms=release_ms,
+            )
+            active = self._active_cursor_session or local_session
+            if active is not None and not self._batch_aborted(self._core.stop_signal):
+                active.record_synthetic_position(x2, y2)
 
-        local_session = self._make_cursor_session() if self._active_cursor_session is None else None
-        if local_session is not None:
-            local_session.begin()
-        try:
-            with lease:
-                self._notify_cursor_move(x1, y1, local_session)
-                self._driver.drag(
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    hold_ms=hold_ms,
-                    move_ms=move_ms,
-                    release_ms=release_ms,
-                )
-                active = self._active_cursor_session or local_session
-                if active is not None and not self._core.stop_signal.is_stopped:
-                    active.record_synthetic_position(x2, y2)
-        except InterruptedError as exc:
-            return ToolResult(ok=False, code="stopped", message=str(exc))
-        finally:
-            if local_session is not None:
-                local_session.finish()
-
-        if self._core.stop_signal.is_stopped:
-            return ToolResult(ok=False, code="stopped", message="Drag interrupted by stop")
-        return ToolResult(
-            ok=True,
-            code="drag_ok",
-            data={"from": [x1, y1], "to": [x2, y2]},
+        return self._dispatch_with_safety(
+            norm_points=((nx1, ny1), (nx2, ny2)),
+            use_rate_limit=True,
+            use_cursor_session=True,
+            invoke_driver=_invoke,
+            success_builder=lambda pts: ToolResult(
+                ok=True,
+                code="drag_ok",
+                data={"from": [pts[0][0], pts[0][1]], "to": [pts[1][0], pts[1][1]]},
+            ),
+            interrupted_message="Drag interrupted by stop",
         )
 
     def hover(self, nx: int, ny: int, *, duration_ms: int = 400) -> ToolResult:
-        geom, phys_pts, lease, err = self._prepare_dispatch(
-            norm_points=((nx, ny),), use_rate_limit=True
-        )
-        if err is not None or geom is None or lease is None:
-            return err or ToolResult(ok=False, code="prepare_failed")
-        px, py = phys_pts[0]
-
-        local_session = self._make_cursor_session() if self._active_cursor_session is None else None
-        if local_session is not None:
-            local_session.begin()
-        try:
-            with lease:
-                self._notify_cursor_move(px, py, local_session)
-                self._driver.hover(px, py, duration_ms=duration_ms)
-        except InterruptedError as exc:
-            return ToolResult(ok=False, code="stopped", message=str(exc))
-        finally:
-            if local_session is not None:
-                local_session.finish()
-
-        if self._core.stop_signal.is_stopped:
-            return ToolResult(ok=False, code="stopped", message="Hover interrupted by stop")
-        return ToolResult(
-            ok=True,
-            code="hover_ok",
-            data={"x_phys": px, "y_phys": py, "duration_ms": int(duration_ms)},
+        return self._dispatch_with_safety(
+            norm_points=((nx, ny),),
+            use_rate_limit=True,
+            use_cursor_session=True,
+            invoke_driver=lambda pts, _local: self._driver.hover(
+                pts[0][0], pts[0][1], duration_ms=duration_ms
+            ),
+            success_builder=lambda pts: ToolResult(
+                ok=True,
+                code="hover_ok",
+                data={
+                    "x_phys": pts[0][0],
+                    "y_phys": pts[0][1],
+                    "duration_ms": int(duration_ms),
+                },
+            ),
+            interrupted_message="Hover interrupted by stop",
         )
 
     def scroll(self, nx: int, ny: int, delta: int) -> ToolResult:
-        geom, phys_pts, lease, err = self._prepare_dispatch(norm_points=((nx, ny),))
-        if err is not None or geom is None or lease is None:
-            return err or ToolResult(ok=False, code="prepare_failed")
-        px, py = phys_pts[0]
-
-        local_session = self._make_cursor_session() if self._active_cursor_session is None else None
-        if local_session is not None:
-            local_session.begin()
-        try:
-            with lease:
-                self._notify_cursor_move(px, py, local_session)
-                self._driver.scroll(px, py, int(delta))
-        except InterruptedError as exc:
-            return ToolResult(ok=False, code="stopped", message=str(exc))
-        finally:
-            if local_session is not None:
-                local_session.finish()
-
-        if self._core.stop_signal.is_stopped:
-            return ToolResult(ok=False, code="stopped", message="Scroll interrupted by stop")
-        return ToolResult(
-            ok=True,
-            code="scroll_ok",
-            data={"x_phys": px, "y_phys": py, "delta": int(delta)},
+        return self._dispatch_with_safety(
+            norm_points=((nx, ny),),
+            use_rate_limit=True,
+            use_cursor_session=True,
+            invoke_driver=lambda pts, _local: self._driver.scroll(
+                pts[0][0], pts[0][1], int(delta)
+            ),
+            success_builder=lambda pts: ToolResult(
+                ok=True,
+                code="scroll_ok",
+                data={"x_phys": pts[0][0], "y_phys": pts[0][1], "delta": int(delta)},
+            ),
+            interrupted_message="Scroll interrupted by stop",
         )
 
     def press_key(self, key: str) -> ToolResult:
-        geom, _, lease, err = self._prepare_dispatch(is_keyboard=True)
-        if err is not None or geom is None or lease is None:
-            return err or ToolResult(ok=False, code="prepare_failed")
-        try:
-            with lease:
-                self._driver.press_key(key)
-        except ValueError as exc:
-            return ToolResult(ok=False, code="invalid_key", message=str(exc))
-        except InterruptedError as exc:
-            return ToolResult(ok=False, code="stopped", message=str(exc))
-        if self._core.stop_signal.is_stopped:
-            return ToolResult(ok=False, code="stopped", message="Key press interrupted by stop")
-        return ToolResult(ok=True, code="press_key_ok", data={"key": key})
+        return self._dispatch_with_safety(
+            use_rate_limit=True,
+            is_keyboard=True,
+            invoke_driver=lambda _pts, _local: self._driver.press_key(key),
+            success_builder=lambda _pts: ToolResult(
+                ok=True, code="press_key_ok", data={"key": key}
+            ),
+            interrupted_message="Key press interrupted by stop",
+            value_error_code="invalid_key",
+        )
 
     def hotkey(self, keys: Sequence[str]) -> ToolResult:
-        geom, _, lease, err = self._prepare_dispatch(is_keyboard=True)
-        if err is not None or geom is None or lease is None:
-            return err or ToolResult(ok=False, code="prepare_failed")
-        try:
-            with lease:
-                self._driver.hotkey(list(keys))
-        except ValueError as exc:
-            return ToolResult(ok=False, code="invalid_hotkey", message=str(exc))
-        except InterruptedError as exc:
-            return ToolResult(ok=False, code="stopped", message=str(exc))
-        if self._core.stop_signal.is_stopped:
-            return ToolResult(ok=False, code="stopped", message="Hotkey interrupted by stop")
-        return ToolResult(ok=True, code="hotkey_ok", data={"keys": list(keys)})
+        key_list = list(keys)
+        return self._dispatch_with_safety(
+            use_rate_limit=True,
+            is_keyboard=True,
+            invoke_driver=lambda _pts, _local: self._driver.hotkey(key_list),
+            success_builder=lambda _pts: ToolResult(
+                ok=True, code="hotkey_ok", data={"keys": key_list}
+            ),
+            interrupted_message="Hotkey interrupted by stop",
+            value_error_code="invalid_hotkey",
+        )
 
     def type_text(self, text: str) -> ToolResult:
-        geom, _, lease, err = self._prepare_dispatch(is_keyboard=True)
-        if err is not None or geom is None or lease is None:
-            return err or ToolResult(ok=False, code="prepare_failed")
-        try:
-            with lease:
-                self._driver.type_text(text)
-        except InterruptedError as exc:
-            return ToolResult(ok=False, code="stopped", message=str(exc))
-        if self._core.stop_signal.is_stopped:
-            return ToolResult(ok=False, code="stopped", message="Text typing interrupted by stop")
-        return ToolResult(ok=True, code="type_text_ok", data={"length": len(text)})
+        return self._dispatch_with_safety(
+            use_rate_limit=True,
+            is_keyboard=True,
+            invoke_driver=lambda _pts, _local: self._driver.type_text(text),
+            success_builder=lambda _pts: ToolResult(
+                ok=True, code="type_text_ok", data={"length": len(text)}
+            ),
+            interrupted_message="Text typing interrupted by stop",
+        )
 
     def release_all(self) -> None:
         """Idempotently release any held mouse buttons or keyboard keys (never rate-limited)."""

@@ -351,7 +351,7 @@ class _V2ControlHub:
             return (
                 MatchPhase.AUTHORIZED.value
                 if self.current_grant_id() is not None
-                else MatchPhase.IDLE.value
+                else self.runtime.current_phase.value
             )
         if self.current_grant_id() is not None and self.runtime.current_phase is MatchPhase.IDLE:
             return MatchPhase.AUTHORIZED.value
@@ -929,27 +929,55 @@ def create_brain_app(
             runtime.set_live_status(thought_pill=clamped, active_batch=runtime.active_batch)
             await v2_hub.broadcast_state(thought_pill=clamped)
 
-        async def _bridge_task_progress(task_id: str, status: str, summary: str) -> None:
+        def _is_same_or_stopped_session(task_session: int | None) -> tuple[bool, bool]:
+            cur_session = v2_hub._stop_signal.session_counter
+            exact = task_session is None or cur_session == task_session
+            stopped_after = (
+                task_session is not None
+                and v2_hub._stop_signal.is_stopped
+                and task_session < cur_session
+            )
+            return exact, (exact or stopped_after)
+
+        def _sync_terminal_cleanup(task_session: int | None) -> None:
+            exact, clear_pill = _is_same_or_stopped_session(task_session)
+            if clear_pill:
+                runtime.set_live_status(thought_pill="", active_batch=runtime.active_batch)
+            if not exact:
+                return
+            v2_hub.confirm_gate.cancel_all()
+            if (
+                v2_hub.current_grant_id() is None
+                and runtime.grant_manager.current_grant() is None
+                and runtime.current_phase is MatchPhase.AUTHORIZED
+            ):
+                runtime.on_phase_observed(MatchPhase.IDLE)
+
+        async def _bridge_task_progress_terminal(
+            task_id: str,
+            status: str,
+            summary: str,
+            task_session: int | None,
+        ) -> None:
             valid_status: v2.TaskStatus = (
                 status  # type: ignore[assignment]
                 if status in ("pending", "running", "paused", "completed", "failed", "cancelled")
                 else "running"
             )
+            is_terminal = valid_status in ("completed", "failed", "cancelled", "paused")
+            _, clear_pill = _is_same_or_stopped_session(task_session)
+            if is_terminal:
+                _sync_terminal_cleanup(task_session)
             await v2_hub.broadcast_task_progress(
                 task_id=task_id[:128],
                 status=valid_status,
                 summary=summary[:512],
             )
-            if valid_status in ("completed", "failed", "cancelled", "paused"):
-                runtime.set_live_status(thought_pill="", active_batch=runtime.active_batch)
-                v2_hub.confirm_gate.cancel_all()
-                if (
-                    v2_hub.current_grant_id() is None
-                    and runtime.grant_manager.current_grant() is None
-                    and runtime.current_phase is MatchPhase.AUTHORIZED
-                ):
-                    runtime.on_phase_observed(MatchPhase.IDLE)
+            if is_terminal and clear_pill:
                 await v2_hub.broadcast_state(thought_pill="")
+
+        async def _bridge_task_progress(task_id: str, status: str, summary: str) -> None:
+            await _bridge_task_progress_terminal(task_id, status, summary, None)
 
         async def _bridge_action_event(
             task_id: str,
@@ -969,6 +997,8 @@ def create_brain_app(
         v3_bundle.bind_stage_callbacks(
             on_thought_pill=_bridge_thought_pill,
             on_task_progress=_bridge_task_progress,
+            on_task_progress_terminal=_bridge_task_progress_terminal,
+            on_terminal_cleanup=_sync_terminal_cleanup,
             on_action_event=_bridge_action_event,
         )
     audio_hub.set_error_callback(v2_hub.send_error_to_session)
@@ -1199,6 +1229,10 @@ def create_brain_app(
                 elif msg_type == "grant_single_match":
                     match_label: str = msg_payload["match_label"]
                     try:
+                        if not match_label.strip():
+                            raise ValueError("match_label must not be blank")
+                        if effective_core_runtime is not None:
+                            effective_core_runtime.settle_active_session("v1_grant_replaced")
                         runtime.authorize_single_match(match_label)
                     except ValueError as exc:
                         await hub.send_json(
@@ -1722,6 +1756,7 @@ def main() -> None:
     bundle = build_v3_runtime(
         takeover_mode=settings.desktop_default_takeover_mode,
         escape_hotkey=settings.escape_hotkey,
+        secrets=(*settings.all_secrets(), owner_token),
     )
     bundle.attach_general_agent_runner(
         LiveGeneralAgentRunner(

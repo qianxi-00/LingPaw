@@ -140,6 +140,13 @@ class PhysicalInputLeaseManager:
                 self._change(self._base)
             self._mode = self._base
 
+    def reset(self) -> None:
+        """Clear active leases, cancel any tail timer, and restore base takeover mode."""
+        with self._lock:
+            self._cancel_timer()
+            self._leases.clear()
+            self._restore()
+
     def _on_stop(self, _reason: str, session: int) -> None:
         with self._lock:
             if self._session < session:

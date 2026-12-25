@@ -1581,3 +1581,434 @@ async def test_p05_preflight_failures_do_not_revoke_active_grant(stop_reason: st
         assert bundle.runner_state == "idle"
     finally:
         await bundle.stop()
+
+
+# ---------------------------------------------------------------------------
+# v4.2 Slice 2 P0-4/5/6 edge regressions (#6-#12)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_s2_06_bound_grant_at_enqueue_and_prestart_cancel_settles_grant() -> None:
+    """Enqueue with no grant never settles a later grant; pre-start cancel settles bound grant."""
+    from lingpaw.core.runtime.v3_bootstrap import build_v3_runtime
+
+    called: list[str] = []
+    progress_events: list[tuple[str, str]] = []
+
+    class _SimpleRunner:
+        async def run_command(
+            self,
+            command_text: str,
+            *,
+            task_id: str,
+            on_thought_pill: Any = None,
+            on_task_progress: Any = None,
+            on_action_event: Any = None,
+        ) -> dict[str, Any]:
+            _ = (task_id, on_thought_pill, on_task_progress, on_action_event)
+            called.append(command_text)
+            return {"ok": True, "stop_reason": "goal_completed", "summary": "ok"}
+
+    bundle = build_v3_runtime(
+        takeover_mode="manual",
+        allow_stop_button_only=True,
+        general_agent_runner=_SimpleRunner(),
+    )
+    bundle.bind_stage_callbacks(
+        on_task_progress=lambda _tid, status, _summary: progress_events.append((_tid, status))
+    )
+    await bundle.start()
+    try:
+        # Part A: queued with no grant -> grant issued before start is NOT touched or revoked.
+        tid1 = await bundle.user_text_command("No grant yet")
+        assert tid1 is not None
+        grant_later = bundle.core_runtime.authorize(
+            "window_allowlist", "later", allowed_windows=("Demo",)
+        )
+        assert bundle.active_runner_task is not None
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(bundle.active_runner_task, timeout=1.0)
+        assert called == []
+        cur = bundle.core_runtime.grant_manager.current_grant()
+        assert cur is not None and cur.grant_id == grant_later.grant_id
+
+        # Part B: pre-start cancel with an active bound grant settles it & disarms guards.
+        progress_events.clear()
+        tid2 = await bundle.user_text_command("Prestart cancel")
+        assert tid2 is not None
+        assert bundle.active_runner_task is not None
+        bundle.active_runner_task.cancel()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
+
+        assert bundle.core_runtime.grant_manager.current_grant() is None
+        assert bundle.core_runtime.heartbeat_watchdog.is_armed is False
+        assert bundle.core_runtime.input_guard.is_armed is False
+        assert bundle.runner_state == "idle"
+        assert [st for tid, st in progress_events if tid == tid2] == ["cancelled"]
+    finally:
+        await bundle.stop()
+
+
+@pytest.mark.asyncio
+async def test_s2_07_summary_secrets_redacted_in_live_runner_and_v3_bundle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unstructured secrets in result.summary are redacted in LiveRunner and V3RuntimeBundle."""
+    import lingpaw.cartridges.windows_desktop.live_runner as lr
+    from lingpaw.core.runtime.v3_bootstrap import build_v3_runtime
+
+    runner_secret = "sk-super-secret-live-runner-xyz999"
+    bundle_secret = "bundle-secret-token-888"
+
+    class _FakeSandbox:
+        def __init__(self, *, stop_signal: Any) -> None:
+            _ = stop_signal
+
+        async def warmup(self) -> bool:
+            return True
+
+        async def aclose(self) -> None:
+            pass
+
+    class _FakeTransport:
+        transport_kind = "windows_desktop"
+
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class _LeakyAgent:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        async def run(self, *, goal: str, max_steps: int) -> Any:
+            _ = (goal, max_steps)
+            return type(
+                "_Res",
+                (),
+                {
+                    "ok": True,
+                    "stop_reason": "goal_completed",
+                    "summary": f"leaked {runner_secret}",
+                    "steps_completed": 1,
+                    "actions_executed": 0,
+                    "total_llm_calls": 1,
+                },
+            )()
+
+    monkeypatch.setattr(lr, "WarmComputeSandbox", _FakeSandbox)
+    monkeypatch.setattr(lr, "UnifiedGeneralAgent", _LeakyAgent)
+    monkeypatch.setattr(lr, "WindowsDesktopTransport", _FakeTransport)
+    monkeypatch.setattr(
+        lr,
+        "find_visible_window",
+        lambda title: lr.MatchedWindow(hwnd=123, title=title, class_name="Cls", pid=55),
+    )
+    monkeypatch.setattr(lr, "focus_hwnd_soft", lambda _hwnd: True)
+    monkeypatch.setattr(lr, "Win32CaptureBackend", lambda: object())
+    monkeypatch.setattr(lr, "DesktopWindowCapturer", lambda _b: object())
+    monkeypatch.setattr(lr, "Win32SendInputDriver", lambda **_kw: object())
+
+    # Part A: LiveGeneralAgentRunner.run_command
+    runtime = CoreSafetyRuntime(
+        takeover_mode="manual", allow_stop_button_only=True, heartbeat_timeout_s=30.0
+    )
+    await runtime.start()
+    try:
+        settings = LingPawSettings(
+            _env_file=None,
+            llm_base_url="https://mock.local/v1",
+            llm_api_key=runner_secret,
+            agent_memory_dir=tmp_path / "mem",
+            lingpaw_captures_dir=tmp_path / "caps" / "m0a",
+        )
+        live_runner = lr.LiveGeneralAgentRunner(
+            settings=settings, core_runtime=runtime, max_steps=1
+        )
+        runtime.authorize("window_allowlist", "redact", allowed_windows=("DemoApp",))
+        out = await live_runner.run_command("Test", task_id="task-redact")
+        assert runner_secret not in str(out["summary"])
+        assert REDACTED in str(out["summary"])
+    finally:
+        await runtime.stop()
+
+    # Part B: V3RuntimeBundle(secrets=...)
+    seen_summaries: list[str] = []
+
+    class _BundleLeakyRunner:
+        async def run_command(
+            self,
+            command_text: str,
+            *,
+            task_id: str,
+            on_thought_pill: Any = None,
+            on_task_progress: Any = None,
+            on_action_event: Any = None,
+        ) -> dict[str, Any]:
+            _ = (command_text, task_id, on_thought_pill, on_task_progress, on_action_event)
+            return {
+                "ok": True,
+                "stop_reason": "goal_completed",
+                "summary": f"oops {bundle_secret}",
+            }
+
+    bundle = build_v3_runtime(
+        takeover_mode="manual",
+        allow_stop_button_only=True,
+        general_agent_runner=_BundleLeakyRunner(),
+        secrets=(bundle_secret,),
+    )
+    bundle.bind_stage_callbacks(
+        on_task_progress=lambda _tid, status, summary: (
+            seen_summaries.append(summary) if status == "completed" else None
+        )
+    )
+    await bundle.start()
+    try:
+        bundle.core_runtime.authorize("window_allowlist", "b_redact", allowed_windows=("Demo",))
+        await bundle.user_text_command("Leak check")
+        assert bundle.active_runner_task is not None
+        await asyncio.wait_for(bundle.active_runner_task, timeout=1.0)
+        assert len(seen_summaries) == 1
+        assert bundle_secret not in seen_summaries[0]
+        assert REDACTED in seen_summaries[0]
+    finally:
+        await bundle.stop()
+
+
+@pytest.mark.asyncio
+async def test_s2_08_09_shielded_terminal_broadcast_on_stop_and_stale_terminal_isolated() -> None:
+    """STOP mid-terminal send still completes cleanup + shielded send; stale terminal ignored."""
+    from lingpaw.core.runtime.v3_bootstrap import build_v3_runtime, create_v3_app
+
+    send_entered = asyncio.Event()
+    release_send = asyncio.Event()
+
+    class _QuickRunner:
+        async def run_command(
+            self,
+            command_text: str,
+            *,
+            task_id: str,
+            on_thought_pill: Any = None,
+            on_task_progress: Any = None,
+            on_action_event: Any = None,
+        ) -> dict[str, Any]:
+            _ = (command_text, task_id, on_task_progress, on_action_event)
+            if on_thought_pill is not None:
+                await on_thought_pill("Working pill")
+            return {"ok": True, "stop_reason": "goal_completed", "summary": "Done"}
+
+    bundle = build_v3_runtime(
+        takeover_mode="manual",
+        allow_stop_button_only=True,
+        general_agent_runner=_QuickRunner(),
+    )
+    app = create_v3_app(TEST_OWNER_TOKEN, v3_bundle=bundle, manage_runtime_lifecycle=True)
+
+    orig_broadcast = app.v2_hub.broadcast_task_progress
+
+    async def _delayed_broadcast(
+        *, task_id: str, status: v2.TaskStatus, summary: str
+    ) -> int:
+        if status == "completed":
+            send_entered.set()
+            await release_send.wait()
+        return await orig_broadcast(task_id=task_id, status=status, summary=summary)
+
+    app.v2_hub.broadcast_task_progress = _delayed_broadcast  # type: ignore[method-assign]
+
+    async with (
+        _run_uvicorn(app) as port,
+        websockets.connect(f"ws://127.0.0.1:{port}/v2/control") as ws,
+    ):
+        await ws.send(json.dumps(v2.build_hello(TEST_OWNER_TOKEN, seq=0)))
+        _ = await ws.recv()
+        _ = await ws.recv()
+
+        # Part A (#8): STOP arriving while terminal send is suspended.
+        await ws.send(
+            json.dumps(
+                v2.build_grant_task_scope(
+                    seq=1,
+                    policy="window_allowlist",
+                    label="s208",
+                    allowed_windows=("DemoApp",),
+                )
+            )
+        )
+        _ = await ws.recv()
+        await ws.send(json.dumps(v2.build_user_text_command(seq=2, text="Run s208")))
+        await asyncio.wait_for(send_entered.wait(), timeout=2.0)
+
+        # Sync local cleanup MUST already be finished before terminal network await completes!
+        assert bundle.core_runtime.grant_manager.current_grant() is None
+        assert bundle.runner_state == "idle"
+        assert app.state.runtime.thought_pill == ""
+
+        await ws.send(json.dumps(v2.build_emergency_stop(seq=3, reason="stop_during_terminal")))
+        await asyncio.sleep(0.03)
+        release_send.set()
+
+        seen_terminal: list[dict[str, Any]] = []
+        seen_cleared_pill = False
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not (seen_terminal and seen_cleared_pill):
+            msg = v2.validate_message(
+                json.loads(await asyncio.wait_for(ws.recv(), timeout=1.0)),
+                channel="/v2/control",
+            )
+            if msg["type"] == "task_progress" and msg["payload"]["status"] == "completed":
+                seen_terminal.append(msg)
+            elif msg["type"] == "state_update" and msg["payload"]["thought_pill"] == "":
+                seen_cleared_pill = True
+        assert len(seen_terminal) == 1
+        assert seen_cleared_pill is True
+
+        # Part B (#9): Stale terminal callback from old session never touches new session.
+        old_session = bundle.core_runtime.stop_signal.session_counter
+        await ws.send(
+            json.dumps(
+                v2.build_grant_task_scope(
+                    seq=4,
+                    policy="window_allowlist",
+                    label="s209_new",
+                    allowed_windows=("DemoApp",),
+                )
+            )
+        )
+        reauth: dict[str, Any] | None = None
+        reauth_deadline = time.monotonic() + 2.0
+        while time.monotonic() < reauth_deadline:
+            candidate = v2.validate_message(
+                json.loads(await asyncio.wait_for(ws.recv(), timeout=1.0)),
+                channel="/v2/control",
+            )
+            if candidate["type"] == "state_update" and candidate["payload"]["grant_active"] is True:
+                reauth = candidate
+                break
+        assert reauth is not None
+        assert reauth["payload"]["grant_active"] is True
+        assert bundle.core_runtime.stop_signal.session_counter > old_session
+
+        confirm_queue: asyncio.Queue[Any] = asyncio.Queue()
+        confirm_waiter = asyncio.create_task(
+            app.v2_hub.confirm_gate.request_and_wait(
+                cartridge_id="windows_desktop",
+                action_summary="Keep confirm alive",
+                risk_reason="New session confirm",
+                roi_norm_box=(100, 100, 300, 200),
+                on_request=confirm_queue.put_nowait,
+                timeout_s=5.0,
+            )
+        )
+        req = await asyncio.wait_for(confirm_queue.get(), timeout=1.0)
+        app.state.runtime.set_live_status(thought_pill="New session pill", active_batch="")
+
+        # Fire stale resumed terminal from old_session!
+        assert bundle._on_task_progress_terminal is not None
+        await bundle._on_task_progress_terminal("old-task", "failed", "stale", old_session)
+
+        assert not confirm_waiter.done()
+        assert app.state.runtime.thought_pill == "New session pill"
+        # Clean up pending confirmation cleanly.
+        app.v2_hub.confirm_gate.decide(req.confirm_id, approved=False, source="ui_click")
+        assert await asyncio.wait_for(confirm_waiter, timeout=1.0) == "denied"
+
+
+@pytest.mark.asyncio
+async def test_s2_10_complete_grant_session_resets_strict_tail_for_next_manual_auth() -> None:
+    """Settling during the 300ms strict tail resets mode to manual for the next authorization."""
+    runtime = CoreSafetyRuntime(
+        takeover_mode="manual",
+        escalate_to_strict=True,
+        allow_stop_button_only=True,
+        tail_settle_s=0.35,
+        heartbeat_timeout_s=30.0,
+    )
+    await runtime.start()
+    try:
+        g1 = runtime.authorize("window_allowlist", "g1", allowed_windows=("Demo",))
+        with runtime.physical_input(g1.grant_id, "Demo") as lease1:
+            assert lease1.active is True
+        # Immediately after exiting lease1 we are inside the 350ms strict tail window.
+        assert runtime.physical_leases.effective_mode == "strict"
+
+        assert runtime.complete_grant_session(g1.grant_id, "finish:completed") is True
+        assert runtime.physical_leases.effective_mode == "manual"
+        assert runtime.strict_guard_armed is False
+
+        # Next authorization within the tail window must succeed cleanly.
+        g2 = runtime.authorize("window_allowlist", "g2", allowed_windows=("Demo",))
+        with runtime.physical_input(g2.grant_id, "Demo") as lease2:
+            assert lease2.active is True
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_s2_11_v1_grant_single_match_settles_core_grant_and_disarms_watchdog() -> None:
+    """/v1/session grant_single_match settles active core grant and disarms core watchdog."""
+    runtime = _make_runtime()
+    core_runtime = CoreSafetyRuntime(
+        takeover_mode="manual",
+        allow_stop_button_only=True,
+        heartbeat_timeout_s=0.15,
+    )
+    app = create_brain_app(runtime, TEST_OWNER_TOKEN, core_runtime=core_runtime)
+    await runtime.start()
+    await core_runtime.start()
+    try:
+        core_runtime.authorize("window_allowlist", "core_old", allowed_windows=("Demo",))
+        assert core_runtime.heartbeat_watchdog.is_armed is True
+
+        async with (
+            _run_uvicorn(app) as port,
+            websockets.connect(f"ws://127.0.0.1:{port}/v1/session") as v1_ws,
+        ):
+            await v1_ws.send(json.dumps(v1.build_hello(TEST_OWNER_TOKEN, seq=0)))
+            _ = await v1_ws.recv()
+            _ = await v1_ws.recv()
+
+            await v1_ws.send(
+                json.dumps(
+                    {
+                        "version": "1.0",
+                        "type": "grant_single_match",
+                        "seq": 1,
+                        "ts_ms": v1.now_ts_ms(),
+                        "payload": {"match_label": "v1_match_after_core"},
+                    }
+                )
+            )
+            granted = v1.validate_message(json.loads(await v1_ws.recv()))
+            assert granted["payload"]["grant_active"] is True
+            assert core_runtime.grant_manager.current_grant() is None
+            assert core_runtime.heartbeat_watchdog.is_armed is False
+
+            # Sleep past core heartbeat_timeout_s=0.15s: no phantom timeout may stop the v1 grant!
+            await asyncio.sleep(0.25)
+            assert core_runtime.stop_signal.is_stopped is False
+            assert runtime.grant_manager.current_grant() is not None
+    finally:
+        await core_runtime.stop()
+        await runtime.stop()
+
+
+def test_s2_12_v2_current_phase_preserves_explicit_stopped_and_hard_stopped() -> None:
+    """_V2ControlHub.current_phase() preserves explicit STOPPED/HARD_STOPPED without grant."""
+    runtime = _make_runtime()
+    app = create_brain_app(runtime, TEST_OWNER_TOKEN)
+    assert runtime.stop_signal.is_stopped is False
+    assert app.v2_hub.current_grant_id() is None
+
+    runtime.on_phase_observed(MatchPhase.STOPPED)
+    assert app.v2_hub.current_phase() == MatchPhase.STOPPED.value
+
+    runtime.on_phase_observed(MatchPhase.HARD_STOPPED)
+    assert app.v2_hub.current_phase() == MatchPhase.HARD_STOPPED.value
