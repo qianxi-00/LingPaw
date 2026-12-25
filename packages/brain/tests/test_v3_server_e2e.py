@@ -1846,13 +1846,15 @@ async def test_s2_08_09_shielded_terminal_broadcast_on_stop_and_stale_terminal_i
         await ws.send(json.dumps(v2.build_user_text_command(seq=2, text="Run s208")))
         await asyncio.wait_for(send_entered.wait(), timeout=2.0)
 
-        # Sync local cleanup MUST already be finished before terminal network await completes!
+        # Sync local cleanup MUST already be finished before terminal network await completes,
+        # while the runner slot remains held until the terminal emit finishes or is cancelled.
         assert bundle.core_runtime.grant_manager.current_grant() is None
-        assert bundle.runner_state == "idle"
+        assert bundle.runner_state == "running"
         assert app.state.runtime.thought_pill == ""
 
         await ws.send(json.dumps(v2.build_emergency_stop(seq=3, reason="stop_during_terminal")))
         await asyncio.sleep(0.03)
+        assert bundle.runner_state == "idle"
         release_send.set()
 
         seen_terminal: list[dict[str, Any]] = []
@@ -1919,6 +1921,352 @@ async def test_s2_08_09_shielded_terminal_broadcast_on_stop_and_stale_terminal_i
         # Clean up pending confirmation cleanly.
         app.v2_hub.confirm_gate.decide(req.confirm_id, approved=False, source="ui_click")
         assert await asyncio.wait_for(confirm_waiter, timeout=1.0) == "denied"
+
+
+@pytest.mark.asyncio
+async def test_s2_08b_hung_terminal_broadcast_never_overwrites_new_task_pill() -> None:
+    """Hung terminal send resuming after re-auth/new task never overwrites B_NEW_PILL with ''."""
+    from lingpaw.core.runtime.v3_bootstrap import build_v3_runtime, create_v3_app
+
+    async def _run_scenario(mode: str) -> None:
+        hang_first_terminal = asyncio.Event()
+        release_first_terminal = asyncio.Event()
+        second_pill_emitted = asyncio.Event()
+        release_second_task = asyncio.Event()
+        first_task_id_box: list[str] = []
+        run_count = [0]
+
+        class _SequencedRunner:
+            async def run_command(
+                self,
+                command_text: str,
+                *,
+                task_id: str,
+                on_thought_pill: Any = None,
+                on_task_progress: Any = None,
+                on_action_event: Any = None,
+            ) -> dict[str, Any]:
+                _ = (command_text, on_task_progress, on_action_event)
+                run_count[0] += 1
+                if run_count[0] == 1:
+                    first_task_id_box.append(task_id)
+                    if on_thought_pill is not None:
+                        await on_thought_pill("A_OLD_PILL")
+                    return {"ok": True, "stop_reason": "goal_completed", "summary": "A done"}
+                if on_thought_pill is not None:
+                    await on_thought_pill("B_NEW_PILL")
+                second_pill_emitted.set()
+                await release_second_task.wait()
+                return {"ok": True, "stop_reason": "goal_completed", "summary": "B done"}
+
+        bundle = build_v3_runtime(
+            takeover_mode="manual",
+            allow_stop_button_only=True,
+            general_agent_runner=_SequencedRunner(),
+        )
+        bundle.terminal_emit_timeout_s = 0.05
+        app = create_v3_app(TEST_OWNER_TOKEN, v3_bundle=bundle, manage_runtime_lifecycle=True)
+
+        orig_broadcast = app.v2_hub.broadcast_task_progress
+
+        async def _hanging_first_broadcast(
+            *, task_id: str, status: v2.TaskStatus, summary: str
+        ) -> int:
+            if (
+                status == "completed"
+                and first_task_id_box
+                and task_id == first_task_id_box[0]
+                and not hang_first_terminal.is_set()
+            ):
+                hang_first_terminal.set()
+                await release_first_terminal.wait()
+            return await orig_broadcast(task_id=task_id, status=status, summary=summary)
+
+        app.v2_hub.broadcast_task_progress = (  # type: ignore[method-assign]
+            _hanging_first_broadcast
+        )
+
+        async with (
+            _run_uvicorn(app) as port,
+            websockets.connect(f"ws://127.0.0.1:{port}/v2/control") as ws,
+        ):
+            seq = 0
+            await ws.send(json.dumps(v2.build_hello(TEST_OWNER_TOKEN, seq=seq)))
+            seq += 1
+            _ = await ws.recv()
+            _ = await ws.recv()
+
+            await ws.send(
+                json.dumps(
+                    v2.build_grant_task_scope(
+                        seq=seq,
+                        policy="window_allowlist",
+                        label=f"grant_a_{mode}",
+                        allowed_windows=("DemoApp",),
+                    )
+                )
+            )
+            seq += 1
+            _ = await ws.recv()
+
+            await ws.send(json.dumps(v2.build_user_text_command(seq=seq, text="Task A")))
+            seq += 1
+            await asyncio.wait_for(hang_first_terminal.wait(), timeout=2.0)
+
+            # Defect #8: memory pill already cleared before hung network await resumes.
+            assert app.state.runtime.thought_pill == ""
+            assert bundle.core_runtime.grant_manager.current_grant() is None
+
+            # Wait for emit_task timeout to release the runner slot (leaving emit_task pending).
+            deadline = time.monotonic() + 2.0
+            while bundle.runner_state != "idle" and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert bundle.runner_state == "idle"
+            assert len(bundle._pending_emit_tasks) == 1
+
+            session_before_b = bundle.core_runtime.stop_signal.session_counter
+            if mode == "stop_cross_session":
+                await ws.send(
+                    json.dumps(v2.build_emergency_stop(seq=seq, reason="stop_before_b"))
+                )
+                seq += 1
+                await ws.send(
+                    json.dumps(
+                        v2.build_grant_task_scope(
+                            seq=seq,
+                            policy="window_allowlist",
+                            label="grant_b_cross",
+                            allowed_windows=("DemoApp",),
+                        )
+                    )
+                )
+                seq += 1
+            elif mode == "normal_reauth":
+                await ws.send(
+                    json.dumps(
+                        v2.build_grant_task_scope(
+                            seq=seq,
+                            policy="window_allowlist",
+                            label="grant_b_reauth",
+                            allowed_windows=("DemoApp",),
+                        )
+                    )
+                )
+                seq += 1
+            else:
+                # Literal same session_counter (no STOP, no reset_for_new_session):
+                # issue a fresh grant directly in the same session before starting Task B.
+                bundle.core_runtime.grant_manager.issue(
+                    "window_allowlist",
+                    "grant_b_same_session",
+                    allowed_windows=("DemoApp",),
+                )
+                assert bundle.core_runtime.stop_signal.session_counter == session_before_b
+
+            # Start Task B and wait until client has received state_update("B_NEW_PILL").
+            await ws.send(json.dumps(v2.build_user_text_command(seq=seq, text="Task B")))
+            seq += 1
+            await asyncio.wait_for(second_pill_emitted.wait(), timeout=2.0)
+
+            received_pills: list[str] = []
+            seen_b_pill = False
+            poll_deadline = time.monotonic() + 2.0
+            while time.monotonic() < poll_deadline and not seen_b_pill:
+                msg = v2.validate_message(
+                    json.loads(await asyncio.wait_for(ws.recv(), timeout=1.0)),
+                    channel="/v2/control",
+                )
+                if msg["type"] == "state_update":
+                    pill = msg["payload"]["thought_pill"]
+                    if isinstance(pill, str):
+                        received_pills.append(pill)
+                    if pill == "B_NEW_PILL":
+                        seen_b_pill = True
+            assert seen_b_pill is True
+
+            # Release Task A's hung terminal broadcast and drain wire messages.
+            release_first_terminal.set()
+            seen_a_terminal = False
+            drain_deadline = time.monotonic() + 2.0
+            while time.monotonic() < drain_deadline:
+                try:
+                    raw = await asyncio.wait_for(
+                        ws.recv(),
+                        timeout=0.08 if seen_a_terminal else 1.0,
+                    )
+                except TimeoutError:
+                    if seen_a_terminal:
+                        break
+                    continue
+                msg = v2.validate_message(json.loads(raw), channel="/v2/control")
+                if (
+                    msg["type"] == "task_progress"
+                    and msg["payload"]["task_id"] == first_task_id_box[0]
+                    and msg["payload"]["status"] == "completed"
+                ):
+                    seen_a_terminal = True
+                elif msg["type"] == "state_update":
+                    pill = msg["payload"]["thought_pill"]
+                    if isinstance(pill, str):
+                        received_pills.append(pill)
+
+            assert seen_a_terminal is True
+            assert received_pills[-1] == "B_NEW_PILL", (
+                f"[{mode}] stale terminal overwrote B_NEW_PILL: {received_pills!r}"
+            )
+            assert app.state.runtime.thought_pill == "B_NEW_PILL"
+
+            # Finish Task B cleanly.
+            release_second_task.set()
+            if bundle.active_runner_task is not None:
+                await asyncio.wait_for(bundle.active_runner_task, timeout=2.0)
+
+    await _run_scenario("stop_cross_session")
+    await _run_scenario("normal_reauth")
+    await _run_scenario("normal_same_session")
+
+
+@pytest.mark.asyncio
+async def test_s2_09b_runner_cancel_preserves_cancelled_and_stop_cleans_pending_emit_tasks() -> (
+    None
+):
+    """Cancelling runner_task keeps task.cancelled() True; stop() drains timed-out emit tasks."""
+    from lingpaw.core.runtime.v3_bootstrap import build_v3_runtime
+
+    # Part A1: External task.cancel() mid-run_command preserves task.cancelled() True.
+    run_started = asyncio.Event()
+    never_finish = asyncio.Event()
+    seen_cancel_terminal: list[tuple[str, str]] = []
+
+    class _SlowRunner:
+        async def run_command(
+            self,
+            command_text: str,
+            *,
+            task_id: str,
+            on_thought_pill: Any = None,
+            on_task_progress: Any = None,
+            on_action_event: Any = None,
+        ) -> dict[str, Any]:
+            _ = (command_text, task_id, on_thought_pill, on_task_progress, on_action_event)
+            run_started.set()
+            await never_finish.wait()
+            return {"ok": True, "stop_reason": "goal_completed", "summary": "unreachable"}
+
+    bundle_mid = build_v3_runtime(
+        takeover_mode="manual",
+        allow_stop_button_only=True,
+        general_agent_runner=_SlowRunner(),
+    )
+    bundle_mid.bind_stage_callbacks(
+        on_task_progress_terminal=lambda tid, status, _summary, _sess: seen_cancel_terminal.append(
+            (tid, status)
+        )
+    )
+    await bundle_mid.start()
+    try:
+        tid_mid = await bundle_mid.user_text_command("Cancel mid-run")
+        assert tid_mid is not None
+        mid_task = bundle_mid.active_runner_task
+        assert mid_task is not None
+        await asyncio.wait_for(run_started.wait(), timeout=1.0)
+        mid_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(mid_task, timeout=1.0)
+        assert mid_task.cancelled() is True
+        assert bundle_mid.runner_state == "idle"
+        assert seen_cancel_terminal == [(tid_mid, "cancelled")]
+    finally:
+        await bundle_mid.stop()
+
+    # Part A2: External task.cancel() while emit_task is suspended preserves task.cancelled() True.
+    emit_entered = asyncio.Event()
+    release_emit = asyncio.Event()
+
+    class _FastRunner:
+        async def run_command(
+            self,
+            command_text: str,
+            *,
+            task_id: str,
+            on_thought_pill: Any = None,
+            on_task_progress: Any = None,
+            on_action_event: Any = None,
+        ) -> dict[str, Any]:
+            _ = (command_text, task_id, on_thought_pill, on_task_progress, on_action_event)
+            return {"ok": True, "stop_reason": "goal_completed", "summary": "done"}
+
+    async def _blocking_terminal(
+        _tid: str, _status: str, _summary: str, _session: int | None
+    ) -> None:
+        emit_entered.set()
+        await release_emit.wait()
+
+    bundle_a = build_v3_runtime(
+        takeover_mode="manual",
+        allow_stop_button_only=True,
+        general_agent_runner=_FastRunner(),
+    )
+    bundle_a.bind_stage_callbacks(on_task_progress_terminal=_blocking_terminal)
+    await bundle_a.start()
+    try:
+        tid = await bundle_a.user_text_command("Cancel during emit")
+        assert tid is not None
+        runner_task = bundle_a.active_runner_task
+        assert runner_task is not None
+        await asyncio.wait_for(emit_entered.wait(), timeout=1.0)
+        # Slot must NOT be released before emit completes/cancels/times out.
+        assert bundle_a.runner_state == "running"
+        assert len(bundle_a._pending_emit_tasks) == 1
+
+        runner_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(runner_task, timeout=1.0)
+        assert runner_task.cancelled() is True
+        assert bundle_a.runner_state == "idle"
+        assert bundle_a.active_runner_task is None
+        # Shielded emit_task stays tracked until released or bundle.stop().
+        assert len(bundle_a._pending_emit_tasks) == 1
+        release_emit.set()
+        await asyncio.sleep(0.02)
+        assert len(bundle_a._pending_emit_tasks) == 0
+    finally:
+        await bundle_a.stop()
+
+    # Part B: Timed-out emit_task stays tracked and is cancelled + drained by bundle.stop().
+    hung_emit_entered = asyncio.Event()
+    never_release = asyncio.Event()
+
+    async def _hung_terminal(
+        _tid: str, _status: str, _summary: str, _session: int | None
+    ) -> None:
+        hung_emit_entered.set()
+        await never_release.wait()
+
+    bundle_b = build_v3_runtime(
+        takeover_mode="manual",
+        allow_stop_button_only=True,
+        general_agent_runner=_FastRunner(),
+    )
+    bundle_b.terminal_emit_timeout_s = 0.05
+    bundle_b.bind_stage_callbacks(on_task_progress_terminal=_hung_terminal)
+    await bundle_b.start()
+    await bundle_b.user_text_command("Hung terminal")
+    runner_task_b = bundle_b.active_runner_task
+    assert runner_task_b is not None
+    await asyncio.wait_for(hung_emit_entered.wait(), timeout=1.0)
+    assert bundle_b.runner_state == "running"
+
+    await asyncio.wait_for(runner_task_b, timeout=1.0)
+    assert bundle_b.runner_state == "idle"
+    assert len(bundle_b._pending_emit_tasks) == 1
+    pending_task = next(iter(bundle_b._pending_emit_tasks))
+    assert not pending_task.done()
+
+    await bundle_b.stop()
+    assert pending_task.done() is True
+    assert pending_task.cancelled() is True
+    assert len(bundle_b._pending_emit_tasks) == 0
 
 
 @pytest.mark.asyncio

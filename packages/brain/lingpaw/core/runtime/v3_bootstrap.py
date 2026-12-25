@@ -166,6 +166,7 @@ class V3RuntimeBundle:
     voice_enabled: bool = False
     general_agent_runner: GeneralAgentRunner | None = None
     secrets: tuple[str, ...] = ()
+    terminal_emit_timeout_s: float = 2.0
     _text_command_handler: TextCommandCallback | None = field(default=None, repr=False)
     _runner_state: RunnerState = field(default="idle", init=False)
     _active_runner_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
@@ -173,6 +174,9 @@ class V3RuntimeBundle:
     _active_runner_session: int | None = field(default=None, init=False, repr=False)
     _runner_loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False)
     _runner_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _pending_emit_tasks: set[asyncio.Task[Any]] = field(
+        default_factory=set, init=False, repr=False
+    )
     _on_thought_pill: ThoughtPillCallback | None = field(default=None, init=False, repr=False)
     _on_task_progress: TaskProgressCallback | None = field(default=None, init=False, repr=False)
     _on_task_progress_terminal: TerminalProgressCallback | None = field(
@@ -227,6 +231,24 @@ class V3RuntimeBundle:
         elif loop is not None and not loop.is_closed():
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(task.cancel)
+
+    def _track_emit_task(self, emit_task: asyncio.Task[Any]) -> None:
+        self._pending_emit_tasks.add(emit_task)
+
+        def _on_emit_done(done_task: asyncio.Task[Any]) -> None:
+            self._pending_emit_tasks.discard(done_task)
+            if not done_task.cancelled():
+                with contextlib.suppress(Exception):
+                    done_task.exception()
+
+        emit_task.add_done_callback(_on_emit_done)
+
+    async def cancel_pending_emit_tasks(self) -> None:
+        pending = [t for t in list(self._pending_emit_tasks) if not t.done()]
+        for emit_task in pending:
+            emit_task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     def _on_stop_signal(self, _reason: str, session: int) -> None:
         """Cancel any active GeneralAgentRunner task in <50ms on StopSignal from any thread."""
@@ -422,25 +444,31 @@ class V3RuntimeBundle:
             if self._on_terminal_cleanup is not None:
                 with contextlib.suppress(Exception):
                     self._on_terminal_cleanup(bound_session)
-            with self._runner_lock:
-                if self._active_runner_task_id == task_id:
-                    self._active_runner_task = None
-                    self._active_runner_task_id = None
-                    self._active_runner_session = None
-                    self._runner_loop = None
-                    self._runner_state = "idle"
             # 2. Deliver the single terminal broadcast shielded against overlapping STOP cancels.
+            #    Hold the runner slot until emit completes or times out, then ALWAYS release it.
             emit_task = asyncio.create_task(
                 _emit_terminal(final_status, final_summary, bound_session),
                 name=f"lingpaw-terminal-{task_id}",
             )
+            self._track_emit_task(emit_task)
             try:
-                await asyncio.wait_for(asyncio.shield(emit_task), timeout=2.0)
-            except (TimeoutError, asyncio.CancelledError, Exception):
-                if not emit_task.done():
-                    emit_task.add_done_callback(
-                        lambda t: t.exception() if not t.cancelled() else None
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(emit_task),
+                        timeout=self.terminal_emit_timeout_s,
                     )
+                except asyncio.CancelledError:
+                    raise
+                except (TimeoutError, Exception):
+                    pass
+            finally:
+                with self._runner_lock:
+                    if self._active_runner_task_id == task_id:
+                        self._active_runner_task = None
+                        self._active_runner_task_id = None
+                        self._active_runner_session = None
+                        self._runner_loop = None
+                        self._runner_state = "idle"
 
     async def user_text_command(self, text: str) -> str | None:
         cleaned = text.strip()
@@ -545,9 +573,7 @@ class V3RuntimeBundle:
 
                             with contextlib.suppress(RuntimeError):
                                 notify_task = loop.create_task(_emit_prestart_cancel())
-                                notify_task.add_done_callback(
-                                    lambda t: t.exception() if not t.cancelled() else None
-                                )
+                                self._track_emit_task(notify_task)
 
                 created_task.add_done_callback(_on_runner_done)
 
@@ -733,6 +759,7 @@ class V3RuntimeBundle:
             task = self.active_runner_task
             if task is not None and not task.done():
                 await asyncio.gather(task, return_exceptions=True)
+            await self.cancel_pending_emit_tasks()
             if self.orchestrator is not None:
                 await self.orchestrator.close()
             elif self.voice_adapter is not None:

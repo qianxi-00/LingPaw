@@ -1693,6 +1693,105 @@ async def test_s2_04_rate_limit_commits_after_120ms_cursor_drift_check() -> None
         await runtime.stop()
 
 
+async def test_s2_04b_try_commit_slot_contention_rolls_back_cursor_and_releases_lease() -> None:
+    """First try_commit_slot failure rolls back cursor state without clicking, then retries."""
+    now = [250.0]
+    events: list[str] = []
+    rolled_back_states: list[tuple[tuple[int, int] | None, bool]] = []
+
+    def _wait_fn(_stop: StopSignal, delay: float) -> bool:
+        now[0] += delay
+        return False
+
+    backend, driver, ops, _ = _make_s2_desktop_fakes()
+    orig_driver_click = driver.click
+
+    def _traced_click(x: int, y: int, *, hold_ms: int = 70) -> None:
+        events.append("driver.click")
+        orig_driver_click(x, y, hold_ms=hold_ms)
+
+    driver.click = _traced_click  # type: ignore[method-assign]
+
+    runtime = CoreSafetyRuntime(
+        takeover_mode="manual", allow_stop_button_only=True, heartbeat_timeout_s=30.0
+    )
+    await runtime.start()
+    try:
+        grant = runtime.authorize("window_allowlist", "s204b", allowed_windows=("TargetApp",))
+        limiter = RollingActionRateLimiter(clock=lambda: now[0], wait_fn=_wait_fn)
+        orig_try_commit = limiter.try_commit_slot
+        commit_attempts = [0]
+
+        def _contended_try_commit(stop: StopSignal) -> bool:
+            commit_attempts[0] += 1
+            if commit_attempts[0] == 1:
+                events.append("try_commit_slot:false")
+                return False
+            ok = orig_try_commit(stop)
+            events.append(f"try_commit_slot:{str(ok).lower()}")
+            return ok
+
+        limiter.try_commit_slot = _contended_try_commit  # type: ignore[method-assign]
+
+        transport = WindowsDesktopTransport(
+            capturer=DesktopWindowCapturer(backend),
+            driver=driver,
+            core_runtime=runtime,
+            grant_id_provider=lambda: grant.grant_id,
+            target_hwnd=101,
+            rate_limiter=limiter,
+            pid_resolver=lambda _h: 1111,
+            clock=lambda: now[0],
+        )
+
+        orig_notify = transport._notify_cursor_move
+        orig_rollback = transport._rollback_cursor_move
+        notified_states: list[tuple[tuple[int, int] | None, bool]] = []
+
+        def _traced_notify(px: int, py: int, local_session: Any) -> Any:
+            events.append("notify_cursor_move")
+            state = orig_notify(px, py, local_session)
+            active = state[0]
+            assert active is not None
+            notified_states.append((active._expected_pos, active._synthetic_moved))
+            return state
+
+        def _traced_rollback(
+            active: Any,
+            prev_expected: tuple[int, int] | None,
+            prev_moved: bool,
+        ) -> None:
+            events.append("rollback_cursor_move")
+            orig_rollback(active, prev_expected, prev_moved)
+            assert active is not None
+            rolled_back_states.append((active._expected_pos, active._synthetic_moved))
+
+        transport._notify_cursor_move = _traced_notify  # type: ignore[method-assign]
+        transport._rollback_cursor_move = _traced_rollback  # type: ignore[method-assign]
+
+        res = transport.click(400, 300)
+        assert res.ok is True
+        assert events == [
+            "notify_cursor_move",
+            "try_commit_slot:false",
+            "rollback_cursor_move",
+            "notify_cursor_move",
+            "try_commit_slot:true",
+            "driver.click",
+        ]
+        # Before rollback, _notify_cursor_move updated expected_pos & _synthetic_moved=True;
+        # rollback restored initial saved cursor pos (10, 10) and _synthetic_moved=False.
+        assert len(notified_states) == 2
+        assert notified_states[0][1] is True and notified_states[0][0] != (10, 10)
+        assert rolled_back_states == [((10, 10), False)]
+        assert len(ops) == 1 and ops[0][0] == "click"
+        assert len(runtime.physical_leases._leases) == 0
+        assert transport._active_cursor_session is None
+        transport.close()
+    finally:
+        await runtime.stop()
+
+
 async def test_s2_05_same_hwnd_title_pid_swap_rejected() -> None:
     """PID swapping 1111->2222 on same HWND & title during wait rejects target_pid_changed."""
     pid_box = [1111]

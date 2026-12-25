@@ -18,11 +18,44 @@ Pass ``LINGPAW_LIVE_WIN32_INPUT=1`` or mark a test with
 
 from __future__ import annotations
 
+import atexit
+import getpass
 import os
+import shutil
+import tempfile
+from pathlib import Path
 
 import pytest
 
 from lingpaw.safety.native_input_guard import NativeInputGuard, _Win32Api
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config: pytest.Config) -> None:
+    """Fall back to a writable basetemp if default pytest-of-<user> has broken ACLs."""
+    if getattr(config.option, "basetemp", None) is not None:
+        return
+    try:
+        user = getpass.getuser() or "unknown"
+    except (OSError, KeyError):
+        user = "unknown"
+    temproot = Path(os.environ.get("PYTEST_DEBUG_TEMPROOT") or tempfile.gettempdir())
+    default_root = temproot / f"pytest-of-{user}"
+    try:
+        if not default_root.exists():
+            return
+        if not os.access(default_root, os.R_OK | os.W_OK | os.X_OK):
+            raise PermissionError(f"Inaccessible pytest temp root: {default_root}")
+        next(default_root.iterdir(), None)
+        probe_dir = tempfile.mkdtemp(prefix=".lingpaw-probe-", dir=default_root)
+        os.rmdir(probe_dir)
+    except OSError:
+        fallback = tempfile.mkdtemp(prefix=f"lingpaw-pytest-{user}-", dir=temproot)
+        atexit.register(shutil.rmtree, fallback, True)
+        config.option.basetemp = fallback
+        factory = getattr(config, "_tmp_path_factory", None)
+        if factory is not None and getattr(factory, "_basetemp", None) is None:
+            factory._given_basetemp = Path(os.path.abspath(fallback))
 
 
 @pytest.fixture(autouse=True)

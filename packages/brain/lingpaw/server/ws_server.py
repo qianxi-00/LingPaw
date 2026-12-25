@@ -277,6 +277,7 @@ class _V2ControlHub:
         self._clients: set[WebSocket] = set()
         self._clients_by_session: dict[str, WebSocket] = {}
         self._seq: int = 0
+        self._pill_epoch: int = 0
         self._flush_local = threading.local()
         self.cartridge_id: str | None = initial_cartridge_id
         self.embodiment_level: v2.EmbodimentLevel = initial_embodiment_level
@@ -296,6 +297,14 @@ class _V2ControlHub:
         seq = self._seq
         self._seq += 1
         return seq
+
+    @property
+    def pill_epoch(self) -> int:
+        return self._pill_epoch
+
+    def bump_pill_epoch(self) -> int:
+        self._pill_epoch += 1
+        return self._pill_epoch
 
     @property
     def active_client_count(self) -> int:
@@ -449,6 +458,7 @@ class _V2ControlHub:
                 MatchPhase.HARD_STOPPED,
             ):
                 self.runtime.on_phase_observed(MatchPhase.AUTHORIZED)
+            self.bump_pill_epoch()
             return grant
         if self.runtime.grant_manager.current_grant() is not None:
             self.runtime.grant_manager.revoke("grant_replaced")
@@ -462,6 +472,7 @@ class _V2ControlHub:
         self.runtime.on_phase_observed(MatchPhase.AUTHORIZED)
         self.runtime.heartbeat_watchdog.arm()
         self.runtime.input_guard.arm()
+        self.bump_pill_epoch()
         return grant
 
     def authorize_single_match(self, match_label: str) -> str:
@@ -473,8 +484,10 @@ class _V2ControlHub:
                 MatchPhase.HARD_STOPPED,
             ):
                 self.runtime.on_phase_observed(MatchPhase.AUTHORIZED)
+            self.bump_pill_epoch()
             return grant.grant_id
         token = self.runtime.authorize_single_match(match_label)
+        self.bump_pill_epoch()
         return token.grant_id
 
     def build_current_state_message(
@@ -926,6 +939,7 @@ def create_brain_app(
 
         async def _bridge_thought_pill(pill: str) -> None:
             clamped = pill[:80]
+            v2_hub.bump_pill_epoch()
             runtime.set_live_status(thought_pill=clamped, active_batch=runtime.active_batch)
             await v2_hub.broadcast_state(thought_pill=clamped)
 
@@ -939,7 +953,19 @@ def create_brain_app(
             )
             return exact, (exact or stopped_after)
 
-        def _sync_terminal_cleanup(task_session: int | None) -> None:
+        def _another_task_active(task_id: str | None) -> bool:
+            if task_id is None:
+                return False
+            active_id = v3_bundle.active_runner_task_id
+            return active_id is not None and active_id != task_id
+
+        def _sync_terminal_cleanup(
+            task_session: int | None,
+            *,
+            task_id: str | None = None,
+        ) -> None:
+            if _another_task_active(task_id):
+                return
             exact, clear_pill = _is_same_or_stopped_session(task_session)
             if clear_pill:
                 runtime.set_live_status(thought_pill="", active_batch=runtime.active_batch)
@@ -965,16 +991,27 @@ def create_brain_app(
                 else "running"
             )
             is_terminal = valid_status in ("completed", "failed", "cancelled", "paused")
-            _, clear_pill = _is_same_or_stopped_session(task_session)
-            if is_terminal:
-                _sync_terminal_cleanup(task_session)
+            _, pre_clear_pill = _is_same_or_stopped_session(task_session)
+            pre_another_task = _another_task_active(task_id)
+            pre_epoch = v2_hub.pill_epoch
+            pre_grant_id = v2_hub.current_grant_id()
+            if is_terminal and not pre_another_task:
+                _sync_terminal_cleanup(task_session, task_id=task_id)
             await v2_hub.broadcast_task_progress(
                 task_id=task_id[:128],
                 status=valid_status,
                 summary=summary[:512],
             )
-            if is_terminal and clear_pill:
-                await v2_hub.broadcast_state(thought_pill="")
+            if is_terminal and pre_clear_pill and not pre_another_task:
+                _, post_clear_pill = _is_same_or_stopped_session(task_session)
+                if (
+                    post_clear_pill
+                    and v2_hub.pill_epoch == pre_epoch
+                    and v2_hub.current_grant_id() == pre_grant_id
+                    and not _another_task_active(task_id)
+                    and runtime.thought_pill == ""
+                ):
+                    await v2_hub.broadcast_state()
 
         async def _bridge_task_progress(task_id: str, status: str, summary: str) -> None:
             await _bridge_task_progress_terminal(task_id, status, summary, None)
@@ -1073,6 +1110,7 @@ def create_brain_app(
                                 logger.warning(
                                     "Timed out waiting for active runner task during shutdown"
                                 )
+                        await v3_bundle.cancel_pending_emit_tasks()
                         if manage_runtime_lifecycle:
                             if v3_bundle.orchestrator is not None:
                                 await v3_bundle.orchestrator.close()
@@ -1234,6 +1272,7 @@ def create_brain_app(
                         if effective_core_runtime is not None:
                             effective_core_runtime.settle_active_session("v1_grant_replaced")
                         runtime.authorize_single_match(match_label)
+                        v2_hub.bump_pill_epoch()
                     except ValueError as exc:
                         await hub.send_json(
                             websocket,
@@ -1599,13 +1638,15 @@ def create_brain_app(
                     text: str = msg_payload["text"]
                     if v3_bundle is not None:
                         try:
-                            await v3_bundle.user_text_command(text)
+                            enqueued_task_id = await v3_bundle.user_text_command(text)
                         except AgentBusyError as exc:
                             await v2_hub.send_json(
                                 websocket,
                                 _safe_v2_error(v2_hub.next_seq(), "agent_busy", str(exc)),
                             )
                             continue
+                        if enqueued_task_id is not None:
+                            v2_hub.bump_pill_epoch()
                     if on_user_text_command is not None:
                         await _maybe_await(on_user_text_command(text))
                 elif msg_type == "voice_control":
