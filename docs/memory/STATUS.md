@@ -3,8 +3,8 @@
 > **维护铁律**：每次会话开工第一顺位先读本文件；每完成一个里程碑、新增权威文件或敲定关键决策，必须先更新本文件再结束交接。
 
 - **最后更新**：2026-12-25
-- **当前阶段**：`v4.2 Wave 1 全部代码落地且全仓双跑门禁全绿（1299 Python×2 + 80 Electron + mypy 129 文件 0 错 + 零游戏词 rg 0 命中），进入远程双路 Codex 代码复审与真机成对复测（ADR-013/014 维持 Proposed）`
-- **当前活跃分支**：`feat/v42-p0-fixes`（基于 `origin/agent/v414-codex-review` @ `03d8b2f`；默认开发分支 `dev`，远程：`https://github.com/qianxi-00/LingPaw`）
+- **当前阶段**：`已完成 Orca → Alma 高并行双机军团迁移冻存（feat/v42-p0-fixes 检查点 62543c6 含 Slice 2 12 处缺陷修补与回归测试）；交由 Alma 新主控 zongguan 接棒跑通全仓双跑门禁 + kimi 快审 + 后台 winbox codex 切片深审与真机复测（ADR-013/014 维持 Proposed）`
+- **当前活跃分支**：`feat/v42-p0-fixes`（检查点 `62543c6`，已推送 `origin/feat/v42-p0-fixes`；默认开发分支 `dev`，远程：`https://github.com/qianxi-00/LingPaw`）
 - **当前主航道（2026-12-25 `ADR-013` + `ADR-014` `v4.2 Wave 1` 校准）**：Windows 10/11 **纯通用零样本神经符号具身 AI 伙伴**（100% 零游戏词通用 OpenCV 网格/重叠条带抬起态及残局 1–2 项跟踪/按钮 SoM + Apache-2.0 RapidOCR `roi`/`full` + 竖排角标旋转兜底、常驻 `Win32JobObject` 纯计算沙箱与自测准入 `~/.lingpaw/memory/skills/<slug>/analyzer.{py,json}`、单脑基线 `auto/kimi-k3.2-flash (low, 1 帧, 精简 6 工具)` + 共享单飞 `_gateway_lock`、`TurnReadyIdleGate` 零空转、`agent_enable_idle_ponder` 与 `agent_enable_deep_turn_escalation` 默认 `False` opt-in、`<=6/s (160ms)` 原子提交限流、`hover` 入限流、单局原子结算 `complete_grant_session` 与 `Ctrl+F12` `<50ms` 纯按键急停、四层本地记忆与右下角紧凑折叠桌宠）。`ADR-012` 已标记 `Superseded by ADR-013`，`cartridges/jcc_s19/` 冻结归档待通用 Agent 跑通金铲铲后再清理。
 
 ---
@@ -196,11 +196,14 @@ Python + Electron 跨进程实连与双端门禁 100% 通过（Python `pytest` *
 
 ---
 
-## 下一步执行计划（`v4.2 Wave 1` 收口门禁 → 远程复审 → 真机成对复测与 `ADR-013`/`ADR-014` 转正）
+## 下一步执行计划（Alma `zongguan` 接棒 `feat/v42-p0-fixes` `62543c6` → 全仓门禁 + 双速异构复审 → 真机成对复测与 `ADR-013`/`ADR-014` 转正）
 
-1. **`v4.2 Wave 1` 全仓双跑门禁与远程复审**：
-   - 补齐并跑通 P0-1..P0-6 / P1-5 / P1-15 回归单测与全仓门禁（`uv run --no-sync pytest -q` ×2、`ruff check .`、`mypy --strict lingpaw`、Electron `pnpm test`、5 路径零游戏词 `rg`、`git diff --check`），将真实输出回填本文件；
-   - 同步评审分支并交由远程 `codex`（`xingchiapi/gpt-6.3-astra` / `persistent`）复审验收；核对 `.env` 无陈旧覆写后热重启 Brain + Electron（ToDesk 可见 `Affinity=0x0`）。
+> **跨工具交接入口**：Orca 冻存基线、Slice 2 12 处实锤缺陷清单与首轮续跑命令已完整归档于 [`handoffs/2026-12-25-orca-to-alma-migration.md`](handoffs/2026-12-25-orca-to-alma-migration.md)；Alma 多 Agent 协作与双速异构复审规范见 [`docs/workflow/ALMA_COLLAB_PROTOCOL.md`](../workflow/ALMA_COLLAB_PROTOCOL.md)。
+
+1. **`v4.2 Wave 1` 检查点 `62543c6` 门禁验收与双速异构复审**：
+   - 在 Alma Herdr `LingPaw` 工作区由 `zongguan` 跑通 `62543c6` 全仓双跑门禁（`uv run --no-sync pytest -q` ×2、`ruff check .`、`mypy --strict lingpaw`、Electron `pnpm test`、5 路径零游戏词 `rg`、`git diff --check`），将真实输出回填本文件；
+   - **快轨同步复审**：派本机 `kimi`（`claude --model auto/kimi-k3.2-flash --effort high`）核验 `62543c6` 对 Slice 2 全部 12 处缺陷的修补与回归测试；
+   - **慢轨后台异步深审**：推送全绿分支后，在后台并行派远程 `winbox codex`（`group/xingchi-loop` + `ultra`）执行 Slice 1（编排/视觉）与 Slice 2（安全生命周期复验）只读深审，实锤问题写 GitHub Issues（`codex-audit` + `p0/p1/p2`）；主线核对 `.env` 无陈旧覆写后即可热重启 Brain + Electron（ToDesk 可见 `Affinity=0x0`）。
 2. **三款游戏真机渐进实战闭环验收（审阅 `captures/live_desktop/<run_id>/review.md` 分阶段耗时与失误清单）**：
    - **第一关（优先攻克）— 微信小程序《腾讯斗地主》**：实战 `>= 2` 局，验证单脑基线时延、`S*`/`B*` 符号直点与残局 1–2 项检测、对手回合 `wait_screen` 不再死等 10s、`finish` 单局原子结算无幽灵 `heartbeat_timeout` 及 `Ctrl+F12` `<50 ms` 无残留急停；
    - **第二关（零改动横向验证）— 《天天象棋 / 腾讯象棋》**：验证 `GridLatticeDetector` `9×10` 交点、`LocalOcrBridge` 棋子识别与 `act(grid=...)` 0 偏移落子、`python_calc`/自建 `analyzer.py` 规则遵从；

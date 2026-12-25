@@ -10,7 +10,7 @@ LingPaw is an open-source embodied AI desktop pet inspired by `saadkamal/opensky
 
 This repository is developed agent-first across multiple tools (Codex, Claude Code, Antigravity/Gemini). Follow this protocol strictly:
 
-1. **On session start:** Read [`docs/memory/STATUS.md`](docs/memory/STATUS.md) first to load the active phase, blockers, and next verified step.
+1. **On session start:** Read [`docs/memory/STATUS.md`](docs/memory/STATUS.md) first to load the active phase, blockers, and next verified step. When orchestrating multi-agent / cross-machine work in Alma Herdr, follow [`docs/workflow/ALMA_COLLAB_PROTOCOL.md`](docs/workflow/ALMA_COLLAB_PROTOCOL.md).
 2. **Before ending any session or milestone:**
    - Update [`docs/memory/STATUS.md`](docs/memory/STATUS.md) (completed work, empirical findings, changed assumptions, exact next step).
    - Whenever an architectural choice is approved, modified, or superseded, update [`docs/adr/DECISIONS.md`](docs/adr/DECISIONS.md).
@@ -30,6 +30,7 @@ This repository is developed agent-first across multiple tools (Codex, Claude Co
 | `docs/adr/` | **Architecture Decisions.** `DECISIONS.md` records `Accepted` / `Proposed` / `Deferred` / `Superseded` ADRs. | Read before changing stacks or boundaries; append/update ADRs on decisions. |
 | `docs/plans/` | **Implementation Plans.** `phase1-mvp-plan.md` (`v2.1`) is the canonical engineering blueprint & M0–M6 milestone gate matrix. | Read before implementing M0–M6 tasks; update version header on plan revisions. |
 | `docs/research/` | **Research & Empirical Reports.** `ecosystem-research.md` holds upstream source audits; `reports/` stores M0–M6 probe & benchmark outputs. | Read when integrating upstream tools; write measured probe/eval reports to `reports/`. |
+| `docs/workflow/` | **Multi-Agent Collaboration Protocol.** `ALMA_COLLAB_PROTOCOL.md` defines the 9-unit Alma Herdr Legion roster, harness concurrency/effort caps, and dual-speed heterogeneous review SOP. | Read before spawning subagents/threads across local & `winbox` in Alma Herdr. |
 | `protocol/` | *(M1+)* Cross-process JSON Schema contracts (`lingpaw-protocol.v1.json`) between Python Brain and Electron Stage. | Treat as strict contract; validate both sides on any schema bump. |
 | `profiles/` | *(M2+)* Deterministic resolution ROI tables (`jcc_16_9.json`) and locked-season minimal rule snapshots (`jcc_<season>_rules_snapshot.json`). | Version-tag every game profile (`game/region/season/patch/mode/source/updated_at`). |
 | `packages/brain/` | *(M0+)* Python (`uv` + FastAPI/WS) sidecar: emulator drivers, native input guard, single-consumer safety gate, OCR/CV pipelines, rule engine, and LLM router. | Enforce 5-unit thread isolation (`AsyncIO` / `InputGuard` / `VisualPool` / `Planner` / `SingleExecutor`) and offline `pytest`/`ruff`/`mypy` gates. |
